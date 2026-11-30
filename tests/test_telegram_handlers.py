@@ -13,8 +13,10 @@ Unit tests for Module C Part 1 (src/modules/telegram_bot/):
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -31,11 +33,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from src.core.config import settings
 from src.core.crypto import decrypt
 from src.core.exceptions import DigisellerAPIError
+from src.core.schemas import CompetitorListing, XboxGameData
 from src.db.models import (
     Base,
     DigisellerListing,
     MSAccount,
     MSAccountStatus,
+    MarketOpportunity,
+    OpportunityStatus,
     Order,
     OrderStatus,
     SystemSetting,
@@ -162,12 +167,17 @@ def build_test_app(
     session_factory,
     *,
     digiseller_client=None,
+    plati_analyzer=None,
+    xbox_catalog=None,
 ) -> tuple[RecordingBot, Dispatcher]:
     bot = RecordingBot()
     _, dp = create_bot_and_dispatcher(
         bot=bot,  # type: ignore[arg-type]
         session_factory=session_factory,
         digiseller_client=digiseller_client,
+        plati_analyzer=plati_analyzer,
+        xbox_catalog=xbox_catalog,
+        enable_scheduler=False,
     )
     return bot, dp
 
@@ -958,3 +968,230 @@ async def test_refill_plan_and_retire_acc_commands(db_setup, configured_settings
         a2 = await session.get(MSAccount, zero_id)
         assert a1 is not None and a1.status == MSAccountStatus.disabled.value and a1.notes == "retired_manual"
         assert a2 is not None and a2.status == MSAccountStatus.disabled.value and a2.notes == "retired_zeroed"
+
+
+# ------------------------------------------------------------------ #
+#  7. Instant On-Demand /check <game title> Command Tests              #
+# ------------------------------------------------------------------ #
+
+
+async def test_check_command_usage_and_non_admin_blocked(db_setup, configured_settings):
+    bot, dp = build_test_app(db_setup)
+
+    # Non-admin cannot trigger /check
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/check Elden Ring", user_id=NON_ADMIN_ID, update_id=1),
+    )
+    assert bot.sent_messages == []
+
+    # Admin sending /check without args gets usage instructions
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/check", user_id=ADMIN_ID, update_id=2),
+    )
+    assert len(bot.sent_messages) == 1
+    assert "Usage: /check <game title>" in bot.sent_messages[-1]
+
+
+async def test_check_command_profitable_stages_deal_card_with_active_account_rate(
+    db_setup, configured_settings
+):
+    from src.core.crypto import encrypt
+    from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+
+    fernet_key = configured_settings
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="rate79@outlook.com",
+                encrypted_password=encrypt("Pass!79", key=fernet_key),
+                encrypted_totp_secret=encrypt('{"type": "manual"}', key=fernet_key),
+                proxy_url="direct://rate79@outlook.com",
+                balance_usd=250.0,
+                funding_rate=0.79,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+    sale_end = datetime.now(tz=timezone.utc) + timedelta(days=2)
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+    mock_xbox.search_xbox_product_by_title = AsyncMock(
+        return_value=XboxGameData(
+            product_id="9NWITCHER3US",
+            title="The Witcher 3: Wild Hunt — Remastered",
+            edition="Standard",
+            us_list_price_usd=Decimal("39.99"),
+            us_sale_price_usd=Decimal("14.99"),
+            is_on_sale=True,
+            sale_end_at=sale_end,
+            is_giftable=True,
+        )
+    )
+    mock_plati = MagicMock(spec=PlatiAnalyzer)
+    mock_plati.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=9001,
+                title="The Witcher 3: Wild Hunt XBOX KEY",
+                price_usd=Decimal("22.99"),
+                sales_count=48,
+                seller_name="IgorDeRish",
+                seller_id=701,
+            ),
+            CompetitorListing(
+                product_id=9002,
+                title="The Witcher 3: Wild Hunt Xbox Key US",
+                price_usd=Decimal("24.50"),
+                sales_count=15,
+                seller_name="Seller2",
+                seller_id=702,
+            ),
+            CompetitorListing(
+                product_id=9003,
+                title="The Witcher 3: Wild Hunt Xbox Key Global",
+                price_usd=Decimal("26.00"),
+                sales_count=9,
+                seller_name="Seller3",
+                seller_id=703,
+            ),
+        ]
+    )
+
+    bot, dp = build_test_app(
+        db_setup,
+        xbox_catalog=mock_xbox,
+        plati_analyzer=mock_plati,
+    )
+
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/check The Witcher 3: Wild Hunt", update_id=10),
+    )
+
+    mock_xbox.search_xbox_product_by_title.assert_awaited_once_with("The Witcher 3: Wild Hunt")
+    mock_plati.find_key_competitors.assert_awaited_once_with(
+        "The Witcher 3: Wild Hunt — Remastered",
+        edition="Standard",
+        limit=3,
+    )
+
+    assert len(bot.calls) == 1
+    card_msg = bot.calls[-1].text
+    markup = bot.calls[-1].reply_markup
+    assert markup is not None
+    # Net cost: 14.99 * 0.79 = 11.8421 -> $11.84; Sell: 22.99 - 0.10 = $22.89;
+    # Net profit: 22.89 - 14.99*0.79 - 22.89*0.05 = 22.89 - 11.8421 - 1.1445 = 9.9034 -> $9.90
+    assert "The Witcher 3: Wild Hunt — Remastered" in card_msg
+    assert "0.79" in card_msg
+    assert "$11.84" in card_msg
+    assert "#1: $22.99 (IgorDeRish, 48 sales) | #2: $24.50 | #3: $26.00" in card_msg
+    assert "$22.89" in card_msg
+    assert "$9.90" in card_msg
+
+    async with db_setup() as session:
+        game = await session.get(XboxGame, "9NWITCHER3US")
+        opp = await session.scalar(
+            select(MarketOpportunity).where(
+                MarketOpportunity.xbox_product_id == "9NWITCHER3US"
+            )
+        )
+        assert game is not None
+        assert opp is not None
+        assert opp.status == OpportunityStatus.pending_approval.value
+        assert opp.effective_funding_rate == pytest.approx(0.79)
+        assert opp.lowest_plati_key_price_usd == pytest.approx(22.99)
+        assert opp.suggested_sell_price_usd == pytest.approx(22.89)
+        assert opp.expected_net_profit_usd == pytest.approx(9.90)
+
+
+async def test_check_command_unprofitable_and_no_match_show_breakdown_without_staging(
+    db_setup, configured_settings
+):
+    from src.core.crypto import encrypt
+    from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+
+    fernet_key = configured_settings
+    # Even with low balance ($5.00), active DB account rate (0.79) is used for /check math
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="lowbal79@outlook.com",
+                encrypted_password=encrypt("Pass!79", key=fernet_key),
+                encrypted_totp_secret=encrypt('{"type": "manual"}', key=fernet_key),
+                proxy_url="direct://lowbal79@outlook.com",
+                balance_usd=5.0,
+                funding_rate=0.79,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+    mock_xbox.search_xbox_product_by_title = AsyncMock(
+        return_value=XboxGameData(
+            product_id="9NRDR2ULT001",
+            title="Red Dead Redemption 2: Ultimate Edition",
+            edition="Ultimate",
+            us_list_price_usd=Decimal("99.99"),
+            us_sale_price_usd=Decimal("19.99"),
+            is_on_sale=True,
+            is_giftable=True,
+        )
+    )
+    mock_plati = MagicMock(spec=PlatiAnalyzer)
+    mock_plati.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=7101,
+                title="Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY",
+                price_usd=Decimal("15.98"),
+                sales_count=42,
+                seller_name="NeMeNi",
+                seller_id=901,
+            ),
+            CompetitorListing(
+                product_id=7102,
+                title="RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY",
+                price_usd=Decimal("16.15"),
+                sales_count=31,
+                seller_name="SellerB",
+                seller_id=902,
+            ),
+        ]
+    )
+
+    bot, dp = build_test_app(
+        db_setup,
+        xbox_catalog=mock_xbox,
+        plati_analyzer=mock_plati,
+    )
+
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/check Red Dead Redemption 2: Ultimate Edition", update_id=20),
+    )
+
+    reply = bot.sent_messages[-1]
+    # 19.99 * 0.79 = 15.7921 -> $15.79; Suggested = 15.88; Net profit = 15.88 - 15.7921 - 0.794 = -0.7061 -> $-0.71
+    # Min sell price for $3.50 profit = (15.7921 + 3.50) / 0.95 = 20.3074 -> $20.31
+    assert "Red Dead Redemption 2: Ultimate Edition" in reply
+    assert "0.79" in reply
+    assert "$15.79" in reply
+    assert "$20.31" in reply
+    assert "#1: $15.98 (NeMeNi, 42 sales) | #2: $16.15" in reply
+    assert "$15.88" in reply
+    assert "$-0.71" in reply
+    assert "Not Profitable" in reply
+
+    async with db_setup() as session:
+        assert (await session.scalars(select(MarketOpportunity))).all() == []
+
+    # No Xbox match case
+    mock_xbox.search_xbox_product_by_title = AsyncMock(return_value=None)
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/check Unknown Nonexistent Game", update_id=21),
+    )
+    assert "No matching giftable Xbox US game found" in bot.sent_messages[-1]

@@ -245,6 +245,20 @@ def build_price_confirm_keyboard(
     )
 
 
+def format_competitor_ladder(competitors: list[CompetitorListing]) -> str:
+    """Format top-3 Plati Xbox key competitors as ``#1: $X.XX (Seller, N sales) | #2: ...``."""
+    ladder_parts: list[str] = []
+    for rank, comp in enumerate(competitors[:3], start=1):
+        comp_price = _d2(comp.price_usd)
+        if rank == 1:
+            seller = (comp.seller_name or "").strip() or "?"
+            sales = int(comp.sales_count or 0)
+            ladder_parts.append(f"#{rank}: ${comp_price:.2f} ({seller}, {sales} sales)")
+        else:
+            ladder_parts.append(f"#{rank}: ${comp_price:.2f}")
+    return " | ".join(ladder_parts)
+
+
 def format_deal_card(
     opportunity: MarketOpportunity,
     game: XboxGame | XboxGameInfo,
@@ -303,16 +317,7 @@ def format_deal_card(
         else getattr(opportunity, "_top_competitors", None)
     )
     if resolved_competitors:
-        ladder_parts = []
-        for rank, comp in enumerate(resolved_competitors[:3], start=1):
-            comp_price = _d2(comp.price_usd)
-            if rank == 1:
-                seller = (comp.seller_name or "").strip() or "?"
-                sales = int(comp.sales_count or 0)
-                ladder_parts.append(f"#{rank}: ${comp_price:.2f} ({seller}, {sales} sales)")
-            else:
-                ladder_parts.append(f"#{rank}: ${comp_price:.2f}")
-        competitors_line = " | ".join(ladder_parts)
+        competitors_line = format_competitor_ladder(resolved_competitors)
     else:
         competitors_line = f"${competitor_price:.2f} | Sales Count: {sales_count}"
 

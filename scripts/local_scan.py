@@ -15,7 +15,7 @@ complementing the fast 24/7 Vercel portal/repricer/expiry-guard runtime:
       * Pre-filters ``us_list_price_usd >= $14.99``
       * Sorts candidates by dollar discount descending (``list - sale``)
       * Evaluates up to ``max_games_per_cycle=100`` games with no 40s timeout
-      * Searches Plati.market with ``search_rows=100`` sorted by USD price asc
+      * Searches Plati.market with ``search_rows=500`` sorted by USD price asc
       * Prints live progress in the terminal and sends Deal Cards immediately
 
 Usage:
@@ -88,7 +88,7 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 DEFAULT_LOCAL_MAX_GAMES = 100
 DEFAULT_LOCAL_MIN_LIST_PRICE_USD = Decimal("14.99")
-DEFAULT_LOCAL_SEARCH_ROWS = 100
+DEFAULT_LOCAL_SEARCH_ROWS = 500
 DEFAULT_LOCAL_MAX_ITEMS_PER_LIST = 200
 DEFAULT_LOCAL_CATALOG_MAX_ITEMS = 400
 DEFAULT_LOCAL_LEASE_SECONDS = 600
@@ -152,8 +152,21 @@ async def run_local_scan(
     if not skip_init_db and session_factory is None:
         await init_db()
 
-    db_label = _mask_database_url(settings.DATABASE_URL)
+    db_raw = (settings.DATABASE_URL or "").strip()
+    db_label = _mask_database_url(db_raw)
     mode_label = "DRY_RUN (simulation)" if settings.DRY_RUN else "LIVE"
+    if db_raw.lower().startswith("sqlite"):
+        print("!" * 74, flush=True)
+        print("  ⚠️  WARNING: DATABASE_URL points to local SQLite!", flush=True)
+        print(
+            "  Local scan results WILL NOT sync with Vercel or Supabase!",
+            flush=True,
+        )
+        print(
+            "  Set DATABASE_URL to your Supabase PostgreSQL URI in .env to sync.",
+            flush=True,
+        )
+        print("!" * 74, flush=True)
     print("=" * 74, flush=True)
     print("  Plati Arbitrage — Local Full-Catalog Scanner", flush=True)
     print(f"  DB: {db_label} | Mode: {mode_label} | Admin ID: {target_admin}", flush=True)
@@ -205,7 +218,7 @@ async def run_local_scan(
             plati_analyzer = PlatiAnalyzer(
                 client_http,
                 search_rows=search_rows,
-                max_detail_fetches=30,
+                max_detail_fetches=10,
                 top_n=5,
                 max_concurrency=8,
                 min_delay_s=0.05,

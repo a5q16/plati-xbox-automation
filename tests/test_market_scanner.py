@@ -502,8 +502,15 @@ class TestPlatiAnalyzer:
             ("Elden Ring (Аренда / P1 / Offline)", "Play offline from shared home account", False),
             ("Elden Ring Home Console Activation Xbox", "Сделать домашней консолью", False),
             ("Elden Ring Xbox Турция Покупка с заходом", "Login and password required", False),
-            ("Elden Ring Xbox Key", "Активация на ваш аккаунт Турция", False),
+            ("Elden Ring Xbox Key", "Требуются данные от аккаунта и вход в ваш аккаунт", False),
+            ("Elden Ring Xbox Key", "Please provide your login and password", False),
             ("Elden Ring Xbox Key", "We purchase on your Microsoft account with login", False),
+            # Bonus gift ("подарок"), VPN activation & region change instructions are ALLOWED
+            (
+                "Elden Ring Xbox Key",
+                "25-digit key. Активация через VPN Аргентина, смена региона аккаунта. Подарок за отзыв!",
+                True,
+            ),
             # Competing platforms / DLCs
             ("Elden Ring Steam Key Global", "PC Steam key", False),
             ("Elden Ring Shadow of the Erdtree DLC Xbox Key", "Expansion key", False),
@@ -1679,12 +1686,14 @@ async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_fil
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
-        assert analyzer._max_detail_fetches == 12
+        assert analyzer._max_detail_fetches == 10
         listings = await analyzer.find_key_competitors("Halo Infinite Standard Edition", edition="Standard Edition")
 
     assert len(captured_params) == 1
-    assert int(captured_params[0]["pagesize"]) >= 100
+    assert int(captured_params[0]["pagesize"]) == 500
+    assert captured_params[0]["query"] == "Halo Infinite"
     assert "standard" not in captured_params[0]["query"].lower()
+    assert "xbox" not in captured_params[0]["query"].lower()
     # Own seller & OOS must be excluded before detail hydration; cheapest valid #4001 MUST be fetched first
     assert 4099 not in fetched_detail_ids
     assert 4098 not in fetched_detail_ids
@@ -2241,14 +2250,14 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
 @pytest.mark.asyncio
 async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_defaults():
     """
-    Verify fast client defaults (`max_detail_fetches=12`, `max_concurrency=8`, `min_delay_s=0.05`)
+    Verify fast client defaults (`search_rows=500`, `max_detail_fetches=10`, `max_concurrency=8`, `min_delay_s=0.05`)
     and immediate early-exit in `find_key_competitors` as soon as 3 valid digital key
     competitors are confirmed in ascending `price_usd` order.
     """
     async with httpx.AsyncClient() as plain_client:
         default_plati = PlatiAnalyzer(plain_client)
-        assert default_plati._search_rows == 100
-        assert default_plati._max_detail_fetches == 12
+        assert default_plati._search_rows == 500
+        assert default_plati._max_detail_fetches == 10
         assert default_plati._http._semaphore._value == 8
         assert default_plati._http._min_delay_s == 0.05
         assert default_plati._http._timeout_s == 8.0
@@ -2842,11 +2851,11 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
 ):
     """
     Verify `scripts/local_scan.py` & `ScannerService` unrestricted full-accuracy scan:
-      1. CLI defaults match `max_games=100`, `min_list_price=14.99`, `search_rows=100`, `cooldown=0`.
+      1. CLI defaults match `max_games=100`, `min_list_price=14.99`, `search_rows=500`, `cooldown=0`.
       2. Fetches BOTH `Deal` and `TopPaid` lists from Xbox Store.
       3. Pre-filters `us_list_price_usd >= 14.99` (excludes $12.99 indie game despite 85% off).
       4. Sorts remaining candidates by dollar discount descending ($40 off beats $15 off).
-      5. Queries Plati `search.ashx` with `pagesize=100` & `currency=USD`, sorts by USD price asc.
+      5. Queries Plati `search.ashx` with `pagesize=500` & `currency=USD` (base title, no 'xbox'), sorts by USD price asc.
       6. Sends Deal Cards directly to `TELEGRAM_ADMIN_ID` without starting polling and prints live progress.
     """
     from contextlib import asynccontextmanager
@@ -2857,7 +2866,7 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
     args = _parse_args([])
     assert args.max_games == 100
     assert args.min_list_price == Decimal("14.99")
-    assert args.search_rows == 100
+    assert args.search_rows == 500
     assert args.cooldown_hours == 0
     assert args.use_cache is False
 
@@ -3049,8 +3058,8 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
         )
 
     assert set(seen_browse) == {"Deal", "TopPaid"}
-    assert plati_query_order == ["TopPaid AAA Blockbuster xbox", "Mid Price Deal xbox"]
-    assert all(ps == 100 for ps in search_pagesizes)
+    assert plati_query_order == ["TopPaid AAA Blockbuster", "Mid Price Deal"]
+    assert all(ps == 500 for ps in search_pagesizes)
     assert result.games_scanned == 3
     assert result.games_evaluated == 2
     assert len(result.opportunities) == 2
@@ -3139,20 +3148,20 @@ def test_punctuation_normalization_and_edition_keywords_without_edition_word():
 
 
 @pytest.mark.asyncio
-async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail_limit():
+async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_10_detail_limit():
     """
     Verify PlatiAnalyzer finds actual lowest-price Xbox Ultimate keys ($15.98 & $16.15)
     instead of higher-priced ($21.27) listings:
-      - Strips colons/punctuation and appends `" xbox"` -> `"Red Dead Redemption 2 Ultimate Edition xbox"`
-      - Passes `"order": "price"` and `"pagesize": 100` to `search.ashx`
-      - Pre-sorts candidates by USD price ascending and inspects up to 12 detail candidates
-        (surviving >8 sneaky rejections before hitting the 3 valid keys).
+      - Strips colons/edition noise and does NOT append `"xbox"` -> `"Red Dead Redemption 2"`
+      - Passes `"order": "price"`, `"pagesize": 500`, and `"currency": "USD"` to `search.ashx`
+      - Pre-sorts ALL matching candidates by USD price ascending and hydrates top 10 cheapest
+        (surviving 7 sneaky rejections before hitting the 3 valid keys).
     """
     captured_search_params: list[dict[str, str]] = []
     fetched_detail_ids: list[int] = []
 
-    # Include non-Xbox platforms, Standard edition, 9 sneaky account-activation Ultimate Xbox
-    # listings ($11.00-$14.50) to verify up to 12 detail fetches are allowed, then the two
+    # Include non-Xbox platforms, Standard edition, 7 sneaky account-activation Ultimate Xbox
+    # listings ($11.00-$12.50) to verify up to 10 detail fetches are allowed, then the two
     # genuine cheap Xbox keys ($15.98 and $16.15) plus $21.27.
     sneaky_listings = [
         {
@@ -3162,7 +3171,7 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail
             "price_usd": f"{11.00 + i * 0.25:.2f}",
             "is_available": 1,
         }
-        for i in range(9)
+        for i in range(7)
     ]
 
     search_products = [
@@ -3229,7 +3238,7 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail
         if "/api/products/" in url_str and "/data" in url_str:
             pid = int(url_str.split("/api/products/")[1].split("/data")[0])
             fetched_detail_ids.append(pid)
-            if 7000 <= pid < 7009:
+            if 7000 <= pid < 7007:
                 idx = pid - 7000
                 return httpx.Response(
                     200,
@@ -3251,7 +3260,12 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail
                         price_usd="15.98",
                         sells=42,
                         seller_id=901,
-                        info="25-digit Xbox US/Global digital key code",
+                        seller_name="NeMeNi",
+                        info=(
+                            "25-digit Xbox US/Global digital key code. "
+                            "Подарок за отзыв! Смена региона аккаунта и VPN активация. "
+                            "Без входа в ваш аккаунт."
+                        ),
                     ),
                 )
             if pid == 7102:
@@ -3289,20 +3303,21 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail
 
     assert len(captured_search_params) == 1
     params = captured_search_params[0]
-    assert params["query"] == "Red Dead Redemption 2 Ultimate Edition xbox"
+    assert params["query"] == "Red Dead Redemption 2"
     assert params["order"] == "price"
-    assert params["pagesize"] == "100"
+    assert params["pagesize"] == "500"
     assert params["currency"] == "USD"
 
-    # 9 sneaky ($11..$13) + 3 genuine ($15.98, $16.15, $21.27) = 12 detail fetches
-    assert len(fetched_detail_ids) == 12
-    assert stats.detail_fetched == 12
+    # 7 sneaky ($11..$12.50) + 3 genuine ($15.98, $16.15, $21.27) = 10 detail fetches
+    assert len(fetched_detail_ids) == 10
+    assert stats.detail_fetched == 10
     assert [r.product_id for r in results] == [7101, 7102, 7200]
     assert [r.price_usd for r in results] == [
         Decimal("15.98"),
         Decimal("16.15"),
         Decimal("21.27"),
     ]
+    assert results[0].seller_name == "NeMeNi"
     assert results[0].title == "Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY"
     assert results[1].title == "RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY"
 
@@ -3482,3 +3497,188 @@ async def test_format_deal_card_displays_top_3_competitor_ladder_and_scanner_int
     )
     assert "#1: $15.98 (NeMeNi, 42 sales) | #2: $16.15" in card_two
     assert "#3:" not in card_two
+
+
+@pytest.mark.asyncio
+async def test_plati_analyzer_witcher3_remastered_base_query_500_and_igor_derish():
+    """
+    Verify `"The Witcher 3: Wild Hunt — Remastered"` queries Plati with base title
+    `"The Witcher 3 Wild Hunt"` (`pagesize=500`, `currency=USD`, NO `"xbox"` appended),
+    pre-filters wrong platforms / missing `"xbox"` / Complete / Bundle / accounts in Python,
+    sorts ALL matches by USD price ASC, and finds `$19.99 IgorDeRish` as #1.
+    """
+    captured_params: list[dict[str, str]] = []
+    fetched_detail_ids: list[int] = []
+
+    search_products = [
+        # Pre-filtered out before /data:
+        {"id": 8101, "name": "The Witcher 3: Wild Hunt Steam Key", "price_usd": "5.00", "is_available": 1},
+        {"id": 8102, "name": "The Witcher 3: Wild Hunt GOG Key", "price_usd": "6.00", "is_available": 1},
+        {"id": 8103, "name": "The Witcher 3: Wild Hunt Series X|S Key", "price_usd": "9.00", "is_available": 1},  # missing 'xbox'
+        {"id": 8104, "name": "The Witcher 3: Wild Hunt Xbox Offline Rent P1", "price_usd": "7.00", "is_available": 1},
+        {"id": 8105, "name": "The Witcher 3: Wild Hunt Complete Edition Xbox Key", "price_usd": "14.99", "is_available": 1},
+        {"id": 8106, "name": "The Witcher 3: Wild Hunt Bundle Xbox Key", "price_usd": "16.00", "is_available": 1},
+        {"id": 8107, "name": "The Witcher 3: Wild Hunt Expansion Pass DLC Xbox Key", "price_usd": "8.00", "is_available": 1},
+        # Expensive valid listing appearing BEFORE cheapest in raw search results:
+        {"id": 8204, "name": "The Witcher 3: Wild Hunt Xbox Series X|S Key", "price_usd": "29.99", "is_available": 1},
+        {"id": 8203, "name": "The Witcher 3: Wild Hunt Xbox Key Global", "price_usd": "24.99", "is_available": 1},
+        {"id": 8202, "name": "The Witcher 3: Wild Hunt Xbox One Key US", "price_usd": "22.50", "is_available": 1},
+        # True #1 cheapest valid Xbox key at $19.99 (no literal 'Remastered' in Plati title):
+        {"id": 8201, "name": "The Witcher 3: Wild Hunt XBOX ONE / SERIES X|S KEY", "price_usd": "19.99", "is_available": 1},
+    ]
+
+    detail_map = {
+        8201: make_digiseller_detail(
+            product_id=8201,
+            name="The Witcher 3: Wild Hunt XBOX ONE / SERIES X|S KEY",
+            price_usd="19.99",
+            sells=65,
+            seller_id=44401,
+            seller_name="IgorDeRish",
+            info=(
+                "25-значный цифровой ключ Xbox. Активация через VPN Аргентина. "
+                "Смените регион аккаунта на redeem.microsoft.com. Подарок за отзыв! "
+                "Без входа в ваш аккаунт."
+            ),
+        ),
+        8202: make_digiseller_detail(
+            product_id=8202,
+            name="The Witcher 3: Wild Hunt Xbox One Key US",
+            price_usd="22.50",
+            sells=30,
+            seller_id=44402,
+            seller_name="SellerTwo",
+            info="Official 25-digit Xbox key.",
+        ),
+        8203: make_digiseller_detail(
+            product_id=8203,
+            name="The Witcher 3: Wild Hunt Xbox Key Global",
+            price_usd="24.99",
+            sells=18,
+            seller_id=44403,
+            seller_name="SellerThree",
+            info="25-digit Xbox digital key.",
+        ),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/search.ashx" in url_str:
+            captured_params.append(dict(request.url.params))
+            return httpx.Response(200, json={"products": search_products})
+        if "/api/products/" in url_str and "/data" in url_str:
+            pid = int(url_str.split("/api/products/")[1].split("/data")[0])
+            fetched_detail_ids.append(pid)
+            assert pid in detail_map, f"Unexpected detail fetch for pid={pid}"
+            return httpx.Response(200, json=detail_map[pid])
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
+        results = await analyzer.find_key_competitors(
+            "The Witcher 3: Wild Hunt — Remastered",
+            edition="Standard",
+        )
+
+    assert len(captured_params) == 1
+    assert captured_params[0]["query"] == "The Witcher 3 Wild Hunt"
+    assert captured_params[0]["pagesize"] == "500"
+    assert captured_params[0]["currency"] == "USD"
+    assert "xbox" not in captured_params[0]["query"].lower()
+
+    # Early-exit stops after top 3 cheapest (8201, 8202, 8203) without fetching 8204
+    assert fetched_detail_ids == [8201, 8202, 8203]
+    assert [r.product_id for r in results] == [8201, 8202, 8203]
+    assert results[0].price_usd == Decimal("19.99")
+    assert results[0].seller_name == "IgorDeRish"
+
+
+def test_description_credential_rejection_vs_gift_vpn_region_allowed():
+    """
+    Only explicit buyer credential/login/account-purchase descriptions are rejected.
+    Bonus gifts ('подарок'), VPN activation, and region change instructions are allowed.
+    """
+    for bad_desc in [
+        "Для активации передайте данные от аккаунта Microsoft.",
+        "Нужен логин и пароль от Xbox.",
+        "После оплаты требуется вход в ваш аккаунт.",
+        "Быстрая покупка на ваш аккаунт Xbox.",
+        "Please provide your login after checkout.",
+    ]:
+        ok, _ = is_valid_xbox_key_listing(
+            xbox_title="The Witcher 3: Wild Hunt",
+            xbox_edition="Standard",
+            listing_title="The Witcher 3: Wild Hunt Xbox Key",
+            listing_description=bad_desc,
+        )
+        assert ok is False, f"Must reject credential/login description: {bad_desc!r}"
+
+    for safe_desc in [
+        "25-digit Xbox key. Подарок за положительный отзыв!",
+        "Цифровой ключ 25 символов. Активация через VPN Аргентина.",
+        "Смените регион вашего аккаунта на account.microsoft.com и введите ключ.",
+        "Change region on your Microsoft account using VPN, then redeem code.",
+        "Без входа в ваш аккаунт, данные от аккаунта не нужны, логин и пароль не требуются!",
+    ]:
+        ok, reason = is_valid_xbox_key_listing(
+            xbox_title="The Witcher 3: Wild Hunt",
+            xbox_edition="Standard",
+            listing_title="The Witcher 3: Wild Hunt Xbox Key",
+            listing_description=safe_desc,
+        )
+        assert ok is True, f"False rejection on safe key description {safe_desc!r}: {reason}"
+
+
+@pytest.mark.asyncio
+async def test_local_scan_warns_prominently_when_database_url_is_sqlite(
+    tmp_path, monkeypatch, capsys
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from scripts.local_scan import run_local_scan
+    from src.modules.market_scanner.scanner_service import ScanResult
+    from tests.test_telegram_deals_scheduler import ADMIN_ID, RecordingBot
+
+    @asynccontextmanager
+    async def noop_session_factory():
+        yield MagicMock()
+
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock(return_value=ScanResult(games_scanned=0))
+
+    # 1. SQLite DATABASE_URL prints prominent sync warning
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'local.db'}")
+    await run_local_scan(
+        session_factory=noop_session_factory,  # type: ignore[arg-type]
+        bot=RecordingBot(),
+        digiseller_client=MagicMock(),
+        scanner_service=mock_scanner,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))),
+        admin_id=ADMIN_ID,
+        skip_init_db=True,
+    )
+    sqlite_out = capsys.readouterr().out
+    assert "WARNING" in sqlite_out
+    assert "SQLite" in sqlite_out
+    assert "Supabase" in sqlite_out
+    assert "Vercel" in sqlite_out
+
+    # 2. PostgreSQL / Supabase DATABASE_URL suppresses the SQLite warning & masks credentials
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql+asyncpg://postgres:supersecret@db.example.supabase.co:5432/postgres",
+    )
+    await run_local_scan(
+        session_factory=noop_session_factory,  # type: ignore[arg-type]
+        bot=RecordingBot(),
+        digiseller_client=MagicMock(),
+        scanner_service=mock_scanner,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))),
+        admin_id=ADMIN_ID,
+        skip_init_db=True,
+    )
+    pg_out = capsys.readouterr().out
+    assert "SQLite" not in pg_out
+    assert "supersecret" not in pg_out
+    assert "***@db.example.supabase.co:5432" in pg_out

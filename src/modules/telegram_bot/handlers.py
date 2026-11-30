@@ -18,6 +18,7 @@ Part 1 implements operational admin commands:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import math
@@ -42,10 +43,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.config import settings
 from src.core.crypto import encrypt, get_encryption_key
 from src.core.pricing import calculate_min_sell_price, calculate_net_profit
+from src.core.schemas import CompetitorListing
 from src.db.models import (
     DigisellerListing,
     MSAccount,
     MSAccountStatus,
+    MarketOpportunity,
     OpportunityStatus,
     Order,
     OrderStatus,
@@ -69,6 +72,7 @@ from src.modules.market_scanner.scanner_service import (
     acquire_scan_lease,
     compute_effective_funding_rate,
     release_scan_lease,
+    score_deal,
     upsert_xbox_games,
 )
 from src.modules.market_scanner.xbox_catalog import (
@@ -98,7 +102,18 @@ from src.modules.telegram_bot._helpers import (
     resolve_session_factory,
     send_telegram_text,
 )
-from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts, send_deal_card
+from src.modules.telegram_bot.deal_cards import (
+    _format_fee_pct_label,
+    _format_sale_countdown,
+    build_deal_card_keyboard,
+    build_plati_item_url,
+    build_plati_search_url,
+    build_xbox_store_url,
+    format_competitor_ladder,
+    format_deal_card,
+    pause_listings_from_alerts,
+    send_deal_card,
+)
 from src.modules.telegram_bot.guards import AdminOnlyFilter
 
 OPEN_ORDER_STATUSES: tuple[str, ...] = (
@@ -551,6 +566,7 @@ async def cmd_start_or_help(
         f"• /refill_plan — Calculate smallest gift card top-up to drain dust accounts | خطة تصفير الرصيد المتبقي\n"
         f"• /retire_acc <account_id> — Retire/disable an MS account manually | إيقاف وتقاعد الحساب\n"
         f"• /scan [refresh] — Run immediate market scan (add 'refresh' to re-fetch Xbox Store) | فحص السوق الآن\n"
+        f"• /check <game title> — Instant check 1 game on Xbox US vs Plati.market | فحص لعبة محددة الآن\n"
         f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
         f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
@@ -2024,6 +2040,299 @@ async def cmd_scan(
             logger.warning("Failed releasing SCAN_LOCK_UNTIL after /scan: {}", exc)
 
 
+def _resolve_check_funding_rate(
+    accounts: list[MSAccount],
+    xbox_cost: Decimal,
+    default_rate: Decimal,
+) -> Decimal:
+    """
+    Resolve effective funding rate for ``/check`` from active DB accounts.
+
+    Uses ``compute_effective_funding_rate`` for eligible accounts covering
+    ``xbox_cost`` first; if none cover the full amount yet, uses the max active
+    account rate from DB before falling back to ``default_rate``.
+    """
+    if not accounts:
+        return default_rate
+    rate = compute_effective_funding_rate(accounts, xbox_cost, default_rate=Decimal("0"))
+    if rate > Decimal("0"):
+        return rate
+    return max(Decimal(str(acc.funding_rate)) for acc in accounts)
+
+
+def _format_top_competitors_ladder(top_competitors: list[CompetitorListing]) -> str:
+    """Format top-3 Plati Xbox key competitors identically to Deal Cards."""
+    if not top_competitors:
+        return "None found (no valid 25-digit Xbox key listings)"
+    return format_competitor_ladder(top_competitors)
+
+
+def _format_check_breakdown(
+    *,
+    xbox_match: Any,
+    xbox_cost: Decimal,
+    eff_rate: Decimal,
+    net_cost_usd: Decimal,
+    min_safe_sell: Decimal,
+    min_profit: Decimal,
+    top_competitors: list[CompetitorListing],
+    deal: Any = None,
+    existing_listing: Optional[DigisellerListing] = None,
+) -> str:
+    """Render an exact price breakdown for ``/check`` when no new Deal Card is staged."""
+    now_utc = datetime.now(tz=timezone.utc)
+    edition = getattr(xbox_match, "edition", None) or "Standard"
+    list_price = Decimal(str(xbox_match.us_list_price_usd)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    price_line = f"${xbox_cost:.2f}"
+    if bool(getattr(xbox_match, "is_on_sale", False)) and list_price > xbox_cost:
+        price_line = f"${xbox_cost:.2f} (List: ${list_price:.2f})"
+
+    sale_countdown = _format_sale_countdown(getattr(xbox_match, "sale_end_at", None), now_utc)
+    fee_label = _format_fee_pct_label(settings.total_fee_decimal)
+    mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
+
+    lines = [
+        f"🔎 Quick Deal Check{mode_tag} | فحص فوري للعبة",
+        f"🎮 {xbox_match.title} | Edition: {edition}",
+        f"🆔 Xbox Store ID: {xbox_match.product_id}\n",
+        f"💵 Xbox US Price: {price_line}",
+        f"⏰ Sale End UTC: {sale_countdown}",
+        f"💳 Effective Funding Rate: {format_rate(float(eff_rate))} | Your Net Cost: ${net_cost_usd:.2f}",
+        f"🛡️ Min Sell Price (for ${min_profit:.2f} profit): ${min_safe_sell:.2f}",
+        f"🏷 Top Plati Competitors: {_format_top_competitors_ladder(top_competitors)}",
+    ]
+
+    if top_competitors and deal is not None:
+        lines.append(f"💰 Suggested Undercut Price: ${deal.suggested_sell_price_usd:.2f}")
+        lines.append(
+            f"📈 Expected Net Profit: ${deal.expected_net_profit_usd:.2f} "
+            f"(after {fee_label}% WMT/Digiseller fees)"
+        )
+        if existing_listing is not None:
+            lines.append(
+                f"ℹ️ Already tracked on Plati: #{existing_listing.digiseller_product_id} "
+                f"(active={existing_listing.is_active}, price=${existing_listing.current_price_usd:.2f})."
+            )
+        else:
+            lines.append(
+                f"❌ Not Profitable: Net profit ${deal.expected_net_profit_usd:.2f} < "
+                f"minimum ${min_profit:.2f} (not staged)."
+            )
+    else:
+        lines.append("ℹ️ No active valid Plati Xbox key competitors found.")
+
+    link_lines = [f"• Xbox US Store: {build_xbox_store_url(xbox_match.product_id)}"]
+    if top_competitors:
+        link_lines.append(
+            f"• Lowest Plati Competitor: {build_plati_item_url(top_competitors[0].product_id)}"
+        )
+    link_lines.append(f"• Plati Search: {build_plati_search_url(xbox_match.title)}")
+    lines.append("\n🔗 Inspection Links | روابط الفحص اليدوي:\n" + "\n".join(link_lines))
+    return "\n".join(lines)
+
+
+async def cmd_check(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """
+    /check <game title>: instant on-demand 1-game check (fast on Vercel ~3s).
+
+    Searches Xbox US Store via ``search_xbox_product_by_title``, fetches top 3 Plati
+    Xbox key competitors, computes net cost & profit using active DB accounts' rate,
+    and sends either a full Deal Card (staging ``pending_approval`` if profitable)
+    or the exact price breakdown if not profitable / no competitors found.
+    """
+    query_title = _extract_command_args(message, command)
+    if not query_title:
+        await message.answer(
+            "ℹ️ Usage: /check <game title>\n"
+            "Example: /check Red Dead Redemption 2: Ultimate Edition\n"
+            "أرسل اسم اللعبة بعد الأمر، مثال: /check The Witcher 3"
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    bot_obj = bot or getattr(message, "bot", None)
+    target_chat_id = (
+        int(message.chat.id)
+        if getattr(message, "chat", None) is not None and isinstance(message.chat.id, int)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+
+    owns_http = http_client is None and (xbox_catalog is None or plati_analyzer is None)
+    active_http = (
+        httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=True,
+            headers={"Accept": "application/json", "User-Agent": "PlatiCheckCommand/1.0"},
+        )
+        if owns_http
+        else http_client
+    )
+
+    try:
+        try:
+            if xbox_catalog is not None:
+                xbox_match = await xbox_catalog.search_xbox_product_by_title(query_title)
+            else:
+                xbox_match = await search_xbox_product_by_title(
+                    query_title, httpx_client=active_http
+                )
+        except Exception as exc:
+            logger.exception("/check Xbox Store lookup failed for {!r}: {}", query_title, exc)
+            await message.answer(
+                f"❌ Failed searching Xbox US Store for {query_title!r}: {exc}"
+            )
+            return
+
+        if xbox_match is None:
+            await message.answer(
+                f"❌ No matching giftable Xbox US game found for: {query_title}\n"
+                "لم يتم العثور على لعبة Xbox US قابلة للإهداء بهذا الاسم."
+            )
+            return
+
+        try:
+            analyzer = (
+                plati_analyzer
+                if plati_analyzer is not None
+                else PlatiAnalyzer(active_http, top_n=3)  # type: ignore[arg-type]
+            )
+            competitors = await analyzer.find_key_competitors(
+                xbox_match.title,
+                edition=xbox_match.edition,
+                limit=3,
+            )
+        except Exception as exc:
+            logger.exception("/check Plati lookup failed for {!r}: {}", xbox_match.title, exc)
+            await message.answer(
+                f"❌ Failed checking Plati.market for {xbox_match.title}: {exc}"
+            )
+            return
+    finally:
+        if owns_http and active_http is not None:
+            await active_http.aclose()
+
+    top3 = list(competitors[:3])
+    raw_cost = (
+        xbox_match.us_sale_price_usd
+        if xbox_match.is_on_sale and xbox_match.us_sale_price_usd is not None
+        else xbox_match.us_list_price_usd
+    )
+    xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    min_profit = settings.min_net_profit_decimal
+    total_fee = settings.total_fee_decimal
+
+    staged_opp: Optional[MarketOpportunity] = None
+    db_game: Optional[XboxGame] = None
+    existing_listing: Optional[DigisellerListing] = None
+    deal = None
+
+    async with sf() as session:
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = list(
+            (
+                await session.scalars(
+                    select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                )
+            ).all()
+        )
+        eff_rate = _resolve_check_funding_rate(accounts, xbox_cost, default_rate)
+        net_cost_usd = (xbox_cost * eff_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        min_safe_sell = calculate_min_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            min_profit_usd=min_profit,
+            total_fee_pct=total_fee,
+        )
+        existing_listing = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.xbox_product_id == xbox_match.product_id
+            )
+        )
+
+        if top3:
+            lowest = top3[0]
+            total_sales = sum(c.sales_count for c in top3)
+            deal = score_deal(
+                game=xbox_match,
+                competitor_price_usd=lowest.price_usd,
+                competitor_product_id=str(lowest.product_id),
+                competitor_sales_count=total_sales,
+                funding_rate=eff_rate,
+                min_profit_usd=min_profit,
+                total_fee_pct=total_fee,
+            )
+            if deal.is_viable and existing_listing is None:
+                await upsert_xbox_games(session, [xbox_match])
+                pending_opp = await session.scalar(
+                    select(MarketOpportunity).where(
+                        MarketOpportunity.xbox_product_id == xbox_match.product_id,
+                        MarketOpportunity.status == OpportunityStatus.pending_approval.value,
+                    )
+                )
+                if pending_opp is None:
+                    staged_opp = MarketOpportunity(
+                        xbox_product_id=xbox_match.product_id,
+                        lowest_plati_key_price_usd=float(lowest.price_usd),
+                        competitor_product_id=str(lowest.product_id),
+                        competitor_sales_count=total_sales,
+                        suggested_sell_price_usd=float(deal.suggested_sell_price_usd),
+                        expected_net_profit_usd=float(deal.expected_net_profit_usd),
+                        effective_funding_rate=float(eff_rate),
+                        status=OpportunityStatus.pending_approval.value,
+                    )
+                    session.add(staged_opp)
+                else:
+                    pending_opp.lowest_plati_key_price_usd = float(lowest.price_usd)
+                    pending_opp.competitor_product_id = str(lowest.product_id)
+                    pending_opp.competitor_sales_count = total_sales
+                    pending_opp.suggested_sell_price_usd = float(deal.suggested_sell_price_usd)
+                    pending_opp.expected_net_profit_usd = float(deal.expected_net_profit_usd)
+                    pending_opp.effective_funding_rate = float(eff_rate)
+                    staged_opp = pending_opp
+                await session.flush()
+                db_game = await session.get(XboxGame, xbox_match.product_id)
+
+    if staged_opp is not None:
+        card_game = db_game or xbox_match
+        if bot_obj is not None:
+            await send_deal_card(
+                bot_obj,
+                staged_opp,
+                card_game,
+                chat_id=target_chat_id,
+                top_competitors=top3,
+            )
+        else:
+            await message.answer(
+                format_deal_card(staged_opp, card_game, top_competitors=top3),
+                reply_markup=build_deal_card_keyboard(int(staged_opp.id)),
+            )
+        return
+
+    breakdown = _format_check_breakdown(
+        xbox_match=xbox_match,
+        xbox_cost=xbox_cost,
+        eff_rate=eff_rate,
+        net_cost_usd=net_cost_usd,
+        min_safe_sell=min_safe_sell,
+        min_profit=min_profit,
+        top_competitors=top3,
+        deal=deal,
+        existing_listing=existing_listing,
+    )
+    await message.answer(breakdown)
+
+
 async def cmd_listings(
     message: Message,
     session_factory: Optional[SessionFactory] = None,
@@ -3446,6 +3755,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_refill_plan, Command("refill_plan"))
     router.message.register(cmd_retire_acc, Command("retire_acc"))
     router.message.register(cmd_scan, Command("scan"))
+    router.message.register(cmd_check, Command("check"))
     router.message.register(cmd_listings, Command("listings"))
     router.message.register(cmd_auto_sync, Command("auto_sync"))
     router.message.register(cmd_sync_listings, Command("sync_listings"))

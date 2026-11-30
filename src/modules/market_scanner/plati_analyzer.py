@@ -58,13 +58,10 @@ _WORD_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _STOPWORDS = frozenset({"the", "a", "an", "of", "and", "or", "for", "in", "on", "to", "with"})
 
 # Positive signals
-_XBOX_PLATFORM_RE = re.compile(
-    r"(?:\bxbox\b|x\|s|x/s|\bxsx\b|\bxss\b|\bseries\s*[xs]\b|\bхбокс\b|\bиксбокс\b)",
-    re.IGNORECASE,
-)
+_XBOX_PLATFORM_RE = re.compile(r"xbox", re.IGNORECASE)
 _DIGITAL_KEY_SIGNAL_RE = re.compile(
     r"(?:"
-    r"\bkey\b|\bkeys\b|ключ\w*|(?:\b|\s)код(?:\b|\s|а|ы)|"
+    r"\bkey\b|\bkeys\b|ключ\w*|(?:\b|\s)код(?:а|у|ом|е|ы)?(?=\b|\s|[.,!?:;)]|$)|"
     r"\bcode\b|25[\s\-]*(?:digit\w*|знач\w*|знак\w*|символ\w*|char\w*)|"
     r"\bredeem\b|цифров\w*\s+(?:ключ|код)"
     r")",
@@ -73,16 +70,18 @@ _DIGITAL_KEY_SIGNAL_RE = re.compile(
 
 # Competing non-Xbox storefront tokens in listing title (checked outside game title)
 _OTHER_PLATFORM_TITLE_RE = re.compile(
-    r"(?:\bsteam\b|\bps[345]\b|\bplaystation\b|\bpsn\b|\bnintendo\b|\bswitch\b|"
-    r"\bepic(?:\s*games?)?\b|\brockstar\b|\buplay\b|\bgog\b|\bbattle\.?net\b|\bpc\s*only\b)",
+    r"(?:\bsteam\b|\bстим\b|\bps[345]\b|\bplaystation\b|\bpsn\b|\bnintendo\b|\bswitch\b|"
+    r"\bepic(?:\s*games?)?\b|\begs\b|\brockstar\b|\bsocial\s*club\b|\buplay\b|\bubisoft\s*connect\b|"
+    r"\bgog\b|\bbattle\.?net\b|\borigin\b|\bea\s*app\b|\bpc\s*only\b)",
     re.IGNORECASE,
 )
 
 # DLC / Cosmetic Packs / Currency / Subscription markers that must not match a base full game
 _DLC_OR_SUB_RE = re.compile(
-    r"(?:\bdlc\b|\badd-?ons?\b|\bexpansion\b|\bseason\s*pass\b|дополнени\w*|сезонн\w*\s+пропуск|"
-    r"\bcosmetic\w*\b|\bpacks?\b|\bupgrade\b|апгрейд|\bgame\s*pass\b|\bea\s*play\b|"
-    r"\bpoints\b|\bcoins\b|\bcurrenc(?:y|ies)\b|\bcredits\b)",
+    r"(?:\bdlc\b|\badd-?ons?\b|\bexpansion\b|\bseason\s*pass\b|дополнени\w*|\bаддон\w*\b|сезонн\w*\s+пропуск|"
+    r"\bcosmetic\w*\b|\bpacks?\b|\bupgrade\b|апгрейд|\bgame\s*pass\b|\bea\s*play\b|\bsubscription\b|подписк\w*|"
+    r"\bpoints\b|\bcoins\b|\bcurrenc(?:y|ies)\b|\bcredits\b|\bv-?bucks\b|в-?бакс\w*|\bshark\s*(?:cash\s*)?card\b|"
+    r"\btrial\b|\bsoundtrack\b|\bartbook\b|саундтрек)",
     re.IGNORECASE,
 )
 
@@ -94,9 +93,9 @@ _DLC_OR_SUB_RE = re.compile(
 # We only hard-reject account-sharing, rent, offline, home, platform, and DLC-type listings.
 _STRICT_TITLE_REJECT_RE = re.compile(
     r"(?:"
-    r"аккаунт\w*|покупка\s+на\s+аккаунт|покупка\s+на\s+(?:ваш|свой)|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|"
+    r"аккаунт\w*|\bакк\b|покупка\s+на\s+аккаунт|покупка\s+на\s+(?:ваш|свой)|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|"
     r"с\s+заходом|\baccounts?\b|\blogin\b|логин|пароль|вход\s+в\s+аккаунт|"
-    r"аренда|\brent\b|\bshared\b|\bобщ(?:ий|ая|ее|ие|его|ему|им|ем|ей|ую|их|ими)\b|"
+    r"аренда|\brent(?:al)?\b|\bshared\b|\bобщ(?:ий|ая|ее|ие|его|ему|им|ем|ей|ую|их|ими)\b|"
     r"\boffline\b|офф?лайн|\bp[123]\b|\bп[123]\b|"
     r"домашн\w*\s+(?:консол\w*|аккаунт\w*)|сделать\s+домашней"
     r")",
@@ -104,18 +103,44 @@ _STRICT_TITLE_REJECT_RE = re.compile(
 )
 _REJECTED_TITLE_RE = _STRICT_TITLE_REJECT_RE
 
-# Strictly rejected in description (unconditional, even if negation appears elsewhere)
-# Region tokens (Argentina, Turkey, VPN activation, etc.) are intentionally NOT rejected here.
-# Only account-sharing, rent, offline, home-console-sharing patterns are hard-rejected.
+# Safe negations stripped before checking explicit credential/login/account-purchase phrases.
+# Key listings commonly say "без входа в ваш аккаунт", "данные от аккаунта не нужны",
+# "подарок за отзыв", "смена региона аккаунта", or "активация через VPN" and MUST stay valid.
+_SAFE_DESC_NEGATIONS_RE = re.compile(
+    r"(?:"
+    r"без\s+(?:входа(?:\s+(?:в|на)\s+(?:ваш\s+|свой\s+)?аккаунт\w*)?|захода|"
+    r"(?:передачи|предоставления)\s+(?:данных\s+от\s+)?аккаунт\w*|"
+    r"данных\s+от\s+аккаунта|логин\w*\s+и\s+парол\w*|логин\w*|парол\w*)|"
+    r"(?:данные\s+от\s+аккаунта|логин\s+и\s+пароль)\s+не\s+(?:нужны|требуются|присылать)|"
+    r"не\s+(?:нужно|надо|требуется)\s+(?:передавать|предоставлять|давать|сообщать)\s+"
+    r"(?:данные\s+от\s+аккаунта|логин(?:\s+и\s+пароль)?)|"
+    r"не\s+(?:покупка\s+на\s+(?:ваш\s+|свой\s+)?аккаунт\w*|вход\s+(?:в|на)\s+(?:ваш\s+|свой\s+)?аккаунт\w*)|"
+    r"\b(?:no|without)\s+(?:account\s+)?(?:login(?:\s+(?:and|or)\s+password)?|password|credentials)\b|"
+    r"\bnot\s+(?:an?\s+)?account(?:\s+login)?\b|"
+    r"\b(?:do\s+not|don't|never)\s+(?:need|require|provide|send|share|give)\s+"
+    r"(?:your\s+)?(?:account\s+)?(?:login|password|credentials)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Only reject descriptions that explicitly require buyer account credentials/login,
+# account-purchase/sharing, rent, offline, or home-console sharing.
+# Region changes, VPN activation, and bonus gifts ("подарок") are intentionally allowed.
 _STRICT_DESC_REJECT_RE = re.compile(
     r"(?:"
-    r"покупка\s+на\s+аккаунт|покупка\s+на\s+(?:ваш|свой)|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|на\s+новый\s+аккаунт|"
-    r"с\s+заходом|активация\s+на\s+аккаунт|общий\s+аккаунт|домашний\s+аккаунт|"
-    r"выдача\s+аккаунта|данные\s+от\s+аккаунта|"
-    r"(?<!без\s)(?<!no\s)(?<!without\s)логин\s+и\s+пароль|"
-    r"\bshared\s+account\b|\baccount\s+activation\b|(?<!\bno )(?<!\bnot )(?<!\bwithout )\baccount\s+login\b|"
+    r"данные\s+от\s+(?:вашего\s+|своего\s+)?аккаунт\w*|"
+    r"логин\s+и\s+пароль|"
+    r"вход\s+(?:в|на)\s+(?:ваш\s+|свой\s+)?аккаунт\w*|"
+    r"покупка\s+(?:игры\s+)?на\s+(?:ваш\s+|свой\s+)?аккаунт\w*|"
+    r"покупка\s+на\s+(?:ваш|свой)\s+(?:профиль|xbox)|"
+    r"с\s+заходом|"
+    r"(?:выдача|передача|предоставление)\s+(?:данных\s+от\s+)?аккаунта|"
+    r"общий\s+аккаунт|домашний\s+аккаунт|"
+    r"\b(?:provide|send|give|share)\s+(?:us\s+)?(?:your\s+)?(?:account\s+)?(?:login|credentials|password)\b|"
+    r"\blogin\s+and\s+password(?:\s+required)?\b|"
+    r"\b(?:shared\s+account|account\s+login)\b|"
     r"\b(?:buy|purchase|acquire)\s+(?:on|to)\s+your\s+(?:microsoft\s+)?account\b|"
-    r"аренда|\brent\b|\bshared\b|\bобщий\b|\boffline\b|офф?лайн|"
+    r"аренда|\brent(?:al)?\b|\bshared\b|\bобщ(?:ий|ая|ее|ие)\b|\boffline\b|офф?лайн|"
     r"\bp[123]\b|\bп[123]\b|"
     r"\bhome\s+(?:console|xbox|account|activation|share|sharing)\b|\bmake\s+home\b|\bset\s+(?:as\s+)?home\b|"
     r"домашн\w*\s+консол\w*|сделать\s+домашней"
@@ -123,37 +148,21 @@ _STRICT_DESC_REJECT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Safe negations and harmless buyer-redemption disclaimers seen in real Plati key listings
-# (e.g. 5957900.json, 5997931.json, 5996570, 6392836)
-_NEGATED_SAFE_PHRASES_RE = re.compile(
+_BARE_HOME_RE = re.compile(r"\bhome\b", re.IGNORECASE)
+
+_SEARCH_PUNCT_RE = re.compile(r"(?<!\d),(?!\d)|[;!?()[\]{}\"]+")
+_PAREN_XBOX_RE = re.compile(r"[\(\[]\s*xbox[^\]\)]*[\)\]]", re.IGNORECASE)
+_SUBTITLE_NOISE_RE = re.compile(
     r"(?:"
-    r"без\s+(?:входа\s+(?:в|на)\s+(?:ваш\s+|свой\s+)?|передачи\s+|предоставления\s+)?аккаунт\w*|не\s+аккаунт\w*|"
-    r"\bnot\s+(?:an?\s+)?account(?:\s+login)?\b|\bno\s+account(?:\s+login|\s+sharing)?\b|\bwithout\s+account(?:\s+login|\s+sharing)?\b|"
-    r"без\s+(?:входа|логин\w*\s+и\s+парол\w*|логин\w*|парол\w*)|"
-    r"\b(?:no|without)\s+(?:login\s+(?:and|or)\s+password|login|password)\b|"
-    r"без\s+(?:vpn|впн)|\b(?:no|without)\s+vpn\b|"
-    r"\b(?:forever\s+)?(?:associated|linked|bound|added|tied|stays?)\s+(?:with|inside|to)\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
-    r"\bkey\s+activation\s+service\s+to\s+your\s+account\b|"
-    r"\b(?:log|sign)\s+in\s+to\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
-    r"\b(?:redeem|activate)\s+(?:the\s+|this\s+)?(?:25[\s\-]*digit\s+)?(?:key|code)\s+(?:on|in|to)\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
-    r"\bchange\s+(?:the\s+)?region\s*:\s*https?://account\.microsoft\.com\b|"
-    r"(?:https?://)?(?:account|redeem|login)\.microsoft\.com(?:/\S*)?\b|"
-    r"\bactivation\s+(?:happens|occurs)\s+on\s+your\s+account\s*-\s*with\s+the\s+region\b"
+    r"\bremastered\b|\bremaster\b|ремастер\w*|"
+    r"\benhanced\b|\bnext[\s\-]*gen\b|\bcross[\s\-]*gen(?:\s+bundle)?\b|"
+    r"\bfor\s+xbox(?:\s+one|\s+series\s*[xs])?\b|"
+    r"\bxbox\s+series\s+x\s*[/|&]?\s*s\b|\bxbox\s+series\s+[xs]\b|\bxbox\s+one\b|"
+    r"\bseries\s+x\s*[/|&]?\s*s\b|\bseries\s+xs\b"
     r")",
     re.IGNORECASE,
 )
-_BARE_ACCOUNT_RE = re.compile(
-    r"(?:\baccount\b|аккаунт\w*|\blogin\b|логин|\bpassword\b|парол\w*)",
-    re.IGNORECASE,
-)
-_BARE_HOME_RE = re.compile(r"\bhome\b", re.IGNORECASE)
-
-
-_SEARCH_PUNCT_RE = re.compile(r"(?<!\d),(?!\d)|[;!?()[\]{}\"]+")
-_STANDARD_QUERY_TOKEN_RE = re.compile(
-    r"\bstandard(?:\s+edition)?\b|\bстандарт\w*(?:\s+издани\w*)?",
-    re.IGNORECASE,
-)
+_PROMO_NUMBER_RE = re.compile(r"\b24\s*/\s*7\b|\b100\s*%", re.IGNORECASE)
 
 
 def _strip_html(raw: Optional[str]) -> str:
@@ -171,6 +180,31 @@ def _clean_search_query(title: str) -> str:
     cleaned = normalize_title_punctuation(cleaned)
     cleaned = _SEARCH_PUNCT_RE.sub(" ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _strip_subtitle_and_edition_noise(title: str) -> str:
+    """Strip edition markers and platform/remaster subtitle noise to isolate the base game title."""
+    cleaned = _PAREN_XBOX_RE.sub(" ", title)
+    cleaned = _clean_search_query(cleaned)
+    cleaned = strip_edition_markers(cleaned)
+    cleaned = _SUBTITLE_NOISE_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _build_search_query(game_title: str) -> str:
+    """
+    Extract a clean base game search query for ``plati.io/api/search.ashx``.
+
+    Strips colons/dashes, edition markers, and subtitle/remaster/platform noise
+    without appending ``"xbox"`` (e.g. ``"The Witcher 3: Wild Hunt — Remastered"``
+    -> ``"The Witcher 3 Wild Hunt"``, ``"Red Dead Redemption 2: Ultimate Edition"``
+    -> ``"Red Dead Redemption 2"``).
+    """
+    base = _strip_subtitle_and_edition_noise(game_title)
+    if base:
+        return base
+    fallback = _clean_search_query(game_title)
+    return fallback or game_title.strip()
 
 
 def _to_decimal_2dp(value: Any) -> Optional[Decimal]:
@@ -235,7 +269,7 @@ def _normalize_match_numbers(text: str) -> str:
 
 def _core_title_tokens(title: str) -> list[str]:
     """Extract core alphanumeric words of the base game title (without edition/symbols)."""
-    base = strip_edition_markers(_clean_search_query(_normalize_match_numbers(title))).lower()
+    base = _strip_subtitle_and_edition_noise(_normalize_match_numbers(title)).lower()
     tokens = _WORD_RE.findall(base)
     meaningful = [t for t in tokens if t not in _STOPWORDS]
     return meaningful if meaningful else tokens
@@ -256,15 +290,18 @@ def _titles_match_game(xbox_title: str, listing_title: str) -> bool:
         return False
 
     # Guard against sequel number mismatches (e.g. searching "Forza Horizon" matching "Forza Horizon 4")
-    # Ignore key-format numbers ("25" in "25 digit") and console generation markers ("360", "1", etc. when prefixed).
+    # Ignore key-format numbers ("25" in "25 digit"), promo numbers ("24/7", "100%"), and console markers.
     game_digits = {t for t in game_tokens if t.isdigit()}
     for tok in game_tokens:
         if tok in _ROMAN_TO_DIGIT:
             game_digits.add(_ROMAN_TO_DIGIT[tok])
+    listing_digit_prep = _clean_search_query(
+        _PROMO_NUMBER_RE.sub(" ", _normalize_match_numbers(listing_title))
+    ).lower()
     listing_no_key_nums = re.sub(
-        r"\b25[\s\-]*(?:digit|знач\w*|символ\w*)|\bxbox\s*360\b|\bxbox\s*one\b|\bp[123]\b",
+        r"\b25[\s\-]*(?:digit\w*|знач\w*|знак\w*|символ\w*|char\w*)|\bxbox\s*360\b|\bxbox\s*one\b|\bp[123]\b",
         " ",
-        listing_clean,
+        listing_digit_prep,
         flags=re.IGNORECASE,
     )
     listing_base_no_ed = strip_edition_markers(listing_no_key_nums)
@@ -278,7 +315,7 @@ def _titles_match_game(xbox_title: str, listing_title: str) -> bool:
     listing_digits = {t for t in _WORD_RE.findall(listing_base_no_ed) if t.isdigit()}
     unexpected_digits = listing_digits - game_digits - {"25"}
     if unexpected_digits:
-        # Allow release year suffixes like "2024"/"2025" only if in target title, otherwise reject
+        # Reject unlisted sequel numbers (e.g. "Forza Horizon 4" when searching "Forza Horizon")
         return False
 
     # Reject DLC / subscription listings when the Xbox game itself is not a DLC/sub
@@ -392,13 +429,10 @@ def is_valid_xbox_key_listing(
     combined_text = f"{title_norm} {desc_norm}".strip()
 
     if desc_norm:
-        if _STRICT_DESC_REJECT_RE.search(desc_norm):
+        desc_sanitized = _SAFE_DESC_NEGATIONS_RE.sub(" ", desc_norm)
+        if _STRICT_DESC_REJECT_RE.search(desc_sanitized):
             return False, "rejected_description_keyword"
-        desc_without_negations = _NEGATED_SAFE_PHRASES_RE.sub(" ", desc_norm)
-        if _BARE_ACCOUNT_RE.search(desc_without_negations):
-            return False, "rejected_account_in_description"
-        # VPN/region mentions in description are allowed: Argentina/Turkey/Global VPN keys
-        # are genuine 25-digit Xbox keys competing directly on Plati.market.
+        # Bonus gifts ("подарок"), VPN activation, and region change instructions are allowed.
 
     if not _DIGITAL_KEY_SIGNAL_RE.search(combined_text):
         return False, "missing_digital_key_signal"
@@ -516,6 +550,81 @@ def parse_product_data_payload(data: dict[str, Any]) -> Optional[dict[str, Any]]
     }
 
 
+def _prefilter_search_item(
+    item: dict[str, Any],
+    *,
+    xbox_title: str,
+    target_edition: Optional[str],
+    match_edition: bool,
+) -> tuple[bool, Optional[str]]:
+    """
+    Pre-filter one raw ``search.ashx`` candidate using all available title variants
+    before issuing any ``/data`` detail HTTP requests.
+    """
+    cand_seller_id = _to_int(item.get("id_seller") or item.get("seller_id"), default=0) or None
+    if (
+        settings.DIGISELLER_SELLER_ID > 0
+        and cand_seller_id is not None
+        and cand_seller_id == settings.DIGISELLER_SELLER_ID
+    ):
+        return False, "own_seller_listing"
+
+    raw_titles: list[str] = []
+    for key in ("name_eng", "name", "title"):
+        val = html.unescape(str(item.get(key) or "")).strip()
+        if val and val not in raw_titles:
+            raw_titles.append(val)
+
+    if not raw_titles:
+        return False, "empty_title"
+
+    if len(raw_titles) == 1:
+        return _check_title_identity_and_blacklist(
+            xbox_title=xbox_title,
+            xbox_edition=target_edition,
+            listing_title=raw_titles[0],
+            seller_id=cand_seller_id,
+            match_edition=match_edition,
+        )
+
+    norm_xbox = normalize_title_punctuation(xbox_title)
+    target_has_dlc = bool(_DLC_OR_SUB_RE.search(norm_xbox))
+    hard_reject_reasons = {
+        "own_seller_listing",
+        "empty_title",
+        "competing_platform_in_title",
+        "non_xbox_platform",
+        "rejected_title_keyword",
+        "rejected_home_keyword",
+        "edition_mismatch",
+    }
+
+    any_matched = False
+    first_reason: Optional[str] = None
+    for cand_title in raw_titles:
+        if not target_has_dlc and _DLC_OR_SUB_RE.search(normalize_title_punctuation(cand_title)):
+            return False, "title_or_dlc_mismatch"
+
+        ok, reason = _check_title_identity_and_blacklist(
+            xbox_title=xbox_title,
+            xbox_edition=target_edition,
+            listing_title=cand_title,
+            seller_id=cand_seller_id,
+            match_edition=match_edition,
+        )
+        if ok:
+            any_matched = True
+        else:
+            if reason in hard_reject_reasons:
+                return False, reason
+            if first_reason is None:
+                first_reason = reason
+
+    if any_matched:
+        return True, None
+    return False, first_reason or "prefilter_rejected"
+
+
 class PlatiAnalyzer:
     """Async Plati.market / Digiseller public competitor scanner."""
 
@@ -523,8 +632,8 @@ class PlatiAnalyzer:
         self,
         httpx_client: httpx.AsyncClient,
         *,
-        search_rows: int = 100,
-        max_detail_fetches: int = 12,
+        search_rows: int = 500,
+        max_detail_fetches: int = 10,
         top_n: int = 5,
         max_concurrency: int = 8,
         min_delay_s: float = 0.05,
@@ -551,33 +660,15 @@ class PlatiAnalyzer:
         edition: Optional[str] = None,
         category_id: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        """Query Plati.market public search endpoint for a cleaned Xbox game title sorted by price."""
-        cleaned = _clean_search_query(game_title)
-        cleaned = _STANDARD_QUERY_TOKEN_RE.sub(" ", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        if not cleaned:
-            cleaned = _clean_search_query(game_title)
-
-        if edition:
-            ed_clean = _clean_search_query(edition)
-            if (
-                ed_clean
-                and not _STANDARD_QUERY_TOKEN_RE.fullmatch(ed_clean)
-                and not re.search(rf"\b{re.escape(ed_clean)}\b", cleaned, re.IGNORECASE)
-            ):
-                cleaned = f"{cleaned} {ed_clean}".strip()
-
-        query = (
-            cleaned
-            if re.search(r"\bxbox\b", cleaned, re.IGNORECASE)
-            else f"{cleaned} xbox"
-        )
+        """Query Plati.market public search endpoint for a base game title sorted by price."""
+        del edition  # API query uses stripped base title; canonical edition is enforced in pre-filter
+        query = _build_search_query(game_title)
 
         params: dict[str, Any] = {
             "query": query,
             "currency": "USD",
             "order": "price",
-            "pagesize": max(self._search_rows, 100),
+            "pagesize": max(self._search_rows, 500),
             "pagenum": 1,
             "response": "json",
         }
@@ -673,34 +764,29 @@ class PlatiAnalyzer:
                 stats.prefilter_rejected += 1
                 stats.rejection_reasons["out_of_stock"] += 1
                 continue
-            cand_title = html.unescape(
-                str(item.get("name_eng") or item.get("name") or item.get("title") or "")
-            ).strip()
-            cand_seller_id = _to_int(item.get("id_seller") or item.get("seller_id"), default=0) or None
 
-            if cand_title:
-                ok, reason = _check_title_identity_and_blacklist(
-                    xbox_title=game_title,
-                    xbox_edition=target_edition,
-                    listing_title=cand_title,
-                    seller_id=cand_seller_id,
-                    match_edition=match_edition,
+            ok, reason = _prefilter_search_item(
+                item,
+                xbox_title=game_title,
+                target_edition=target_edition,
+                match_edition=match_edition,
+            )
+            if not ok:
+                stats.prefilter_rejected += 1
+                stats.rejection_reasons[reason or "prefilter_rejected"] += 1
+                cand_title = html.unescape(
+                    str(item.get("name_eng") or item.get("name") or item.get("title") or "")
+                ).strip()
+                logger.debug(
+                    "Pre-filtered candidate {pid} ({title}): {reason}",
+                    pid=pid,
+                    title=cand_title,
+                    reason=reason,
                 )
-                if not ok:
-                    stats.prefilter_rejected += 1
-                    stats.rejection_reasons[reason or "prefilter_rejected"] += 1
-                    logger.debug(
-                        "Pre-filtered candidate {pid} ({title}): {reason}",
-                        pid=pid,
-                        title=cand_title,
-                        reason=reason,
-                    )
-                    continue
+                continue
 
             seen_ids.add(pid)
             est_price = _extract_price_usd(item)
-            if est_price is None:
-                est_price = _to_decimal_2dp(item.get("price"))
             if est_price is None or est_price <= Decimal("0.00"):
                 est_price = Decimal("999999.00")
             prefiltered.append((est_price, pid))
@@ -708,9 +794,9 @@ class PlatiAnalyzer:
         if not prefiltered:
             return [], stats
 
-        # Hydrate the cheapest pre-filtered candidates first so we never miss the lowest price,
-        # stopping immediately once 3 valid digital key competitors are confirmed.
-        prefiltered.sort(key=lambda pair: pair[0])
+        # Sort ALL matching candidates by search.ashx USD price ASC first, then hydrate
+        # top 10 cheapest candidates (stopping early once 3 valid keys are confirmed).
+        prefiltered.sort(key=lambda pair: (pair[0], pair[1]))
         candidate_ids = [pid for _, pid in prefiltered[: self._max_detail_fetches]]
 
         valid_listings: list[CompetitorListing] = []
