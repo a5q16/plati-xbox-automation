@@ -1,0 +1,867 @@
+"""
+src/modules/market_scanner/xbox_catalog.py
+==========================================
+Module A — Microsoft US Store DisplayCatalog & Reco API client.
+
+Fetches Top Paid and Deals lists for Xbox consoles in the US market, queries
+detailed product metadata in batches, parses pricing & UTC sale end dates,
+and filters out non-giftable items, virtual currency packs, and free-to-play
+base games.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Optional, Sequence
+
+import httpx
+from loguru import logger
+
+from src.core.schemas import XboxGameData, XboxGameInfo
+from src.modules.market_scanner._editions import (
+    editions_match,
+    extract_edition,
+    strip_edition_markers,
+)
+from src.modules.market_scanner._http import RateLimitedHttpClient
+
+XBOX_BROWSE_URL = "https://www.xbox.com/en-US/games/browse"
+EMERALD_BROWSE_URL = "https://emerald.xboxservices.com/xboxcomfd/browse"
+DISPLAYCATALOG_URL = "https://displaycatalog.mp.microsoft.com/v7.0/products"
+DISPLAYCATALOG_AUTOSUGGEST_URL = (
+    "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest"
+)
+DEFAULT_MS_CV = "DGU1mcuYo0WMMp+F.1"
+_PRELOADED_STATE_RE = re.compile(r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\});", re.DOTALL)
+_MS_PRODUCT_ID_RE = re.compile(r"^[A-Z0-9]{12}$")
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_STOPWORDS = frozenset({"the", "a", "an", "of", "and", "or", "for", "in", "on", "to", "with"})
+_ROMAN_TO_DIGIT = {
+    "i": "1",
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+}
+_SELLER_BRACKET_NOISE_RE = re.compile(
+    r"[\(\[]\s*(?:xbox[^\]\)]*|series\s*x[^\]\)]*|x\s*[/|]\s*s|us|usa|global|region\s*free|"
+    r"25[\s\-]*(?:digit|char|знач|символ)[^\]\)]*|key|keys|ключ[^\]\)]*|сша|автовыдача)\s*[\)\]]",
+    re.IGNORECASE,
+)
+_SELLER_PHRASE_NOISE_RE = re.compile(
+    r"(?:"
+    r"\bxbox\s+series\s+x\s*[/|&]?\s*s\b|"
+    r"\bxbox\s+series\s+[xs]\b|"
+    r"\bxbox\s+one\b|"
+    r"\bseries\s+x\s*[/|&]?\s*s\b|"
+    r"\bseries\s+xs\b|"
+    r"\bx\s*\|\s*s\b|"
+    r"\bxsx\b|\bxss\b|\bxbox\b|"
+    r"\b25[\s\-]*(?:digit\w*|char\w*|знач\w*|знак\w*|символ\w*)\b|"
+    r"\bdigital\s+keys?\b|\bkey\s+now\b|\bkeys?\b|"
+    r"(?:digital|xbox|redeem|activation|gift)\s+codes?|\bredeem\b|"
+    r"\binstant\s+delivery\b|\bauto\s+delivery\b|\bregion\s+free\b|\bglobal\b|\busa\b|"
+    r"ключ\w*|цифров\w*|активац\w*|иксбокс|хбокс|сша|глобал|моментальн\w*|автовыдача|"
+    r"\bкод\b|\bдля\b"
+    r")",
+    re.IGNORECASE,
+)
+_UPPERCASE_US_NOISE_RE = re.compile(r"(?<![A-Za-z])(?:U\.S\.A?\.|US)(?![A-Za-z])")
+_PREORDER_RE = re.compile(r"\bpre[\s\-]?order\b", re.IGNORECASE)
+
+_BROWSE_LIST_PARAMS: dict[str, dict[str, str]] = {
+    "Deal": {
+        "Price": "OnSale",
+        "PlayWith": "XboxSeriesX|S,XboxOne",
+        "orderby": "MostPopular desc",
+    },
+    "TopPaid": {
+        "PlayWith": "XboxSeriesX|S,XboxOne",
+        "orderby": "MostPopular desc",
+    },
+}
+
+# Titles clearly identifying virtual currency / microtransaction packs / passes
+_CURRENCY_OR_NON_GAME_TITLE_RE = re.compile(
+    r"(?:"
+    r"\bfc\s*points\b|"
+    r"\bfifa\s*points\b|"
+    r"\bv-?bucks\b|"
+    r"\bshark\s*(?:cash\s*)?card\b|"
+    r"\bmegalodon\s*shark\b|"
+    r"\bcod\s*points\b|"
+    r"\bcall\s*of\s*duty\s*points\b|"
+    r"\bminecoins?\b|"
+    r"\bapex\s*coins?\b|"
+    r"\br6\s*credits?\b|"
+    r"\bhelix\s*credits?\b|"
+    r"\batom\s*pack\b|"
+    r"\brobux\b|"
+    r"\bvirtual\s*currency\b|"
+    r"\bcurrency\s*pack\b|"
+    r"\bcoin\s*pack\b|"
+    r"\bcredit\s*pack\b|"
+    r"\bgems?\s*pack\b|"
+    r"\bgold\s*bars?\b|"
+    r"\bvc\s*pack\b|"
+    r"\b\d[\d,\s]*\s*(?:points|coins|credits|gold\s*bars|atoms|silver|zen)\b|"
+    r"\bxbox\s*game\s*pass\b|"
+    r"\bea\s*play\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXCLUDED_PRODUCT_TYPES = frozenset(
+    {"consumable", "unmanagedconsumable", "durable", "application", "pass", "movie", "tvseries"}
+)
+_EXCLUDED_CATEGORIES = frozenset({"consumables", "virtual currency", "currency"})
+_IMAGE_PURPOSE_PRIORITY = ("BoxArt", "Poster", "BrandedKeyArt", "TitledHeroArt", "SuperHeroArt")
+_FRACTIONAL_Z_RE = re.compile(r"\.(\d{6})\d+([Z+-]|$)")
+_TWO_DP = Decimal("0.01")
+
+
+def parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    """
+    Parse Microsoft DisplayCatalog ISO-8601 timestamps into UTC-aware datetimes.
+
+    Handles 7-digit subseconds (``2026-12-03T10:00:00.0000000Z``) and discards
+    Microsoft's far-future sentinel values (year >= 3000).
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    # Truncate >6 fractional second digits so datetime.fromisoformat succeeds
+    text = _FRACTIONAL_Z_RE.sub(r".\1\2", text)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        logger.debug("Unparseable ISO timestamp from DisplayCatalog: {raw!r}", raw=raw)
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+
+    # MS permanent/non-expiring availabilities use 9998-12-30 or 9999-12-31
+    if dt.year >= 3000:
+        return None
+    return dt
+
+
+def _to_decimal_2dp(value: Any) -> Decimal:
+    """Safely convert numeric catalog prices to 2dp Decimal."""
+    if value is None:
+        return Decimal("0.00")
+    return Decimal(str(value)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def _extract_title(product: dict[str, Any]) -> str:
+    """Extract the en-US (or first available) localized product title."""
+    loc_props = product.get("LocalizedProperties") or []
+    for prop in loc_props:
+        if isinstance(prop, dict):
+            title = prop.get("ProductTitle") or prop.get("ShortTitle") or prop.get("Title")
+            if title and isinstance(title, str) and title.strip():
+                return title.strip()
+    return str(product.get("ProductTitle") or "").strip()
+
+
+def _extract_cover_image(product: dict[str, Any]) -> Optional[str]:
+    """Select the highest-priority cover art URI from LocalizedProperties.Images."""
+    loc_props = product.get("LocalizedProperties") or []
+    if not loc_props or not isinstance(loc_props[0], dict):
+        return None
+    images = loc_props[0].get("Images") or []
+    by_purpose: dict[str, str] = {}
+    fallback_uri: Optional[str] = None
+
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        uri = img.get("Uri")
+        if not uri or not isinstance(uri, str):
+            continue
+        uri = f"https:{uri}" if uri.startswith("//") else uri
+        if fallback_uri is None:
+            fallback_uri = uri
+        purpose = img.get("ImagePurpose")
+        if isinstance(purpose, str) and purpose not in by_purpose:
+            by_purpose[purpose] = uri
+
+    for purpose in _IMAGE_PURPOSE_PRIORITY:
+        if purpose in by_purpose:
+            return by_purpose[purpose]
+    return fallback_uri
+
+
+def _is_non_game_or_currency(product: dict[str, Any], title: str) -> bool:
+    """Return True if product is a virtual currency pack, consumable, DLC, or non-game."""
+    product_type = (product.get("ProductType") or "").strip().lower()
+    product_kind = (product.get("ProductKind") or "").strip().lower()
+    if product_type in _EXCLUDED_PRODUCT_TYPES:
+        return True
+    if product_kind in _EXCLUDED_PRODUCT_TYPES or product_kind == "gamecontent":
+        return True
+
+    props = product.get("Properties") or {}
+    if isinstance(props, dict):
+        category = str(props.get("Category") or "").strip().lower()
+        categories = [str(c).strip().lower() for c in (props.get("Categories") or [])]
+        if category in _EXCLUDED_CATEGORIES or any(c in _EXCLUDED_CATEGORIES for c in categories):
+            return True
+
+    if _CURRENCY_OR_NON_GAME_TITLE_RE.search(title):
+        return True
+
+    return False
+
+
+def _supports_xbox_console(sku: dict[str, Any], availability: dict[str, Any]) -> bool:
+    """
+    Verify Xbox console support when platform metadata is present.
+
+    Rejects PC-only items (e.g. AllowedPlatforms = ["Windows.Desktop"] only).
+    """
+    platforms: set[str] = set()
+
+    conditions = availability.get("Conditions") or {}
+    client_conds = conditions.get("ClientConditions") or {}
+    for plat in client_conds.get("AllowedPlatforms") or []:
+        if isinstance(plat, dict) and plat.get("PlatformName"):
+            platforms.add(str(plat["PlatformName"]))
+        elif isinstance(plat, str):
+            platforms.add(plat)
+
+    sku_props = sku.get("Properties") or {}
+    for pkg in sku_props.get("Packages") or []:
+        if not isinstance(pkg, dict):
+            continue
+        for dep in pkg.get("PlatformDependencies") or []:
+            if isinstance(dep, dict) and dep.get("PlatformName"):
+                platforms.add(str(dep["PlatformName"]))
+
+    if not platforms:
+        # Minimal payloads without explicit platform lists are allowed if ProductType is Game
+        return True
+
+    return any("windows.xbox" in p.lower() or "xbox" in p.lower() for p in platforms)
+
+
+def _is_giftable_availability(
+    sku: dict[str, Any],
+    availability: dict[str, Any],
+    *,
+    sku_has_gift_action: bool = False,
+) -> bool:
+    """
+    Check whether a SKU availability can be purchased as a US Xbox gift.
+
+    Note: Microsoft DisplayCatalog commonly splits ``"Purchase"`` and ``"Gift"``
+    into separate ``Availabilities`` entries under the same SKU, with
+    ``Sku.Properties.IsGiftable`` omitted (``None``). ``sku_has_gift_action``
+    accounts for that split layout while still rejecting non-giftable SKUs.
+    """
+    sku_props = sku.get("Properties") or {}
+    if sku_props.get("IsTrial") is True or str(sku.get("SkuType") or "").lower() == "trial":
+        return False
+
+    explicit_giftable = sku_props.get("IsGiftable")
+    if explicit_giftable is False:
+        return False
+
+    # Exclude Game Pass / EA Play member-only discounts
+    if availability.get("Remediations") or availability.get("RemediationRequired") is True:
+        return False
+
+    actions = {str(a).strip() for a in (availability.get("Actions") or []) if a}
+    if actions:
+        if "Purchase" not in actions and "Gift" not in actions:
+            return False
+        if "Gift" not in actions and not sku_has_gift_action and explicit_giftable is not True:
+            return False
+
+    return True
+
+
+def _select_best_giftable_offer(
+    product: dict[str, Any],
+) -> Optional[tuple[Decimal, Optional[Decimal], bool, Optional[datetime]]]:
+    """
+    Inspect DisplaySkuAvailabilities and extract the lowest valid US cash gift offer.
+
+    Returns:
+        (us_list_price_usd, us_sale_price_usd, is_on_sale, sale_end_at)
+        or None if no paid giftable Xbox offer exists (e.g. F2P or non-giftable).
+    """
+    candidates: list[tuple[int, Decimal, Optional[Decimal], bool, Optional[datetime]]] = []
+    sku_avail_list = product.get("DisplaySkuAvailabilities") or []
+
+    for entry in sku_avail_list:
+        if not isinstance(entry, dict):
+            continue
+        sku = entry.get("Sku") or {}
+        availabilities = entry.get("Availabilities") or []
+
+        # Prefer Full SKUs over other SKU types
+        sku_type = str(sku.get("SkuType") or "").lower()
+        sku_priority = 0 if sku_type in ("full", "") else 1
+
+        # Detect if any non-remediation Xbox availability on this SKU permits Gift
+        sku_has_gift_action = any(
+            isinstance(av, dict)
+            and _supports_xbox_console(sku, av)
+            and not av.get("Remediations")
+            and av.get("RemediationRequired") is not True
+            and "Gift" in {str(a).strip() for a in (av.get("Actions") or []) if a}
+            and _to_decimal_2dp(((av.get("OrderManagementData") or {}).get("Price") or {}).get("ListPrice"))
+            > Decimal("0.00")
+            for av in availabilities
+        )
+
+        for av in availabilities:
+            if not isinstance(av, dict):
+                continue
+            if not _supports_xbox_console(sku, av):
+                continue
+            if not _is_giftable_availability(sku, av, sku_has_gift_action=sku_has_gift_action):
+                continue
+
+            order_mgmt = av.get("OrderManagementData") or {}
+            price_obj = order_mgmt.get("Price") or {}
+            currency = str(price_obj.get("CurrencyCode") or "USD").upper()
+            if currency != "USD":
+                continue
+
+            raw_list_price = _to_decimal_2dp(price_obj.get("ListPrice"))
+            raw_msrp = _to_decimal_2dp(price_obj.get("MSRP"))
+
+            # Free-to-play / $0.00 offers cannot be profitably gifted
+            if raw_list_price <= Decimal("0.00"):
+                continue
+
+            regular_price = raw_msrp if raw_msrp > Decimal("0.00") else raw_list_price
+            is_on_sale = raw_list_price < regular_price
+            sale_price = raw_list_price if is_on_sale else None
+
+            conditions = av.get("Conditions") or {}
+            sale_end_at = parse_iso_utc(conditions.get("EndDate")) if is_on_sale else None
+
+            candidates.append(
+                (sku_priority, regular_price, sale_price, is_on_sale, sale_end_at)
+            )
+
+    if not candidates:
+        return None
+
+    # Pick Full SKU first, then lowest active cost
+    candidates.sort(key=lambda item: (item[0], item[2] if item[2] is not None else item[1]))
+    _, regular_price, sale_price, is_on_sale, sale_end_at = candidates[0]
+    return regular_price, sale_price, is_on_sale, sale_end_at
+
+
+def parse_displaycatalog_product(product: dict[str, Any]) -> Optional[XboxGameData]:
+    """
+    Parse one DisplayCatalog ``Product`` dict into ``XboxGameData``.
+
+    Returns ``None`` if the product is not an Xbox console giftable paid game
+    (e.g. virtual currency packs, F2P games, PC-only items, or non-giftable SKUs).
+    """
+    if not isinstance(product, dict):
+        return None
+
+    product_id = str(product.get("ProductId") or "").strip().upper()
+    if not product_id:
+        return None
+
+    title = _extract_title(product)
+    if not title:
+        return None
+
+    if _is_non_game_or_currency(product, title):
+        logger.debug("Excluding non-game/currency item: {pid} ({title})", pid=product_id, title=title)
+        return None
+
+    offer = _select_best_giftable_offer(product)
+    if offer is None:
+        logger.debug(
+            "Excluding non-giftable / non-Xbox / F2P item: {pid} ({title})",
+            pid=product_id,
+            title=title,
+        )
+        return None
+
+    list_price, sale_price, is_on_sale, sale_end_at = offer
+    edition = extract_edition(title)
+    cover_url = _extract_cover_image(product)
+
+    return XboxGameData(
+        product_id=product_id,
+        title=title,
+        edition=edition,
+        us_list_price_usd=list_price,
+        us_sale_price_usd=sale_price,
+        is_on_sale=is_on_sale,
+        sale_end_at=sale_end_at,
+        cover_image_url=cover_url,
+        is_giftable=True,
+    )
+
+
+def _clean_autosuggest_query(title: str) -> str:
+    """Strip Plati/Digiseller platform, key, and region noise from a game title."""
+    cleaned = title.replace("™", "").replace("®", "").replace("©", "")
+    cleaned = _SELLER_BRACKET_NOISE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[|•/]+", " ", cleaned)
+    cleaned = _SELLER_PHRASE_NOISE_RE.sub(" ", cleaned)
+    cleaned = _UPPERCASE_US_NOISE_RE.sub(" ", cleaned)
+    # Strip leftover Cyrillic words (typically Russian marketing suffixes)
+    cleaned = re.sub(r"[\u0400-\u04FF]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" :-–—|/,.")
+    return cleaned or re.sub(r"\s+", " ", title).strip()
+
+
+def _extract_autosuggest_product_ids(payload: Any) -> list[str]:
+    """Extract unique 12-char ProductIds from a DisplayCatalog autosuggest JSON payload."""
+    if not isinstance(payload, dict):
+        return []
+
+    raw_products: list[dict[str, Any]] = []
+    results = payload.get("Results")
+    if isinstance(results, list):
+        for group in results:
+            if not isinstance(group, dict):
+                continue
+            prods = group.get("Products") or []
+            if isinstance(prods, list):
+                raw_products.extend(p for p in prods if isinstance(p, dict))
+
+    for top_key in ("Products", "Items"):
+        top_items = payload.get(top_key)
+        if isinstance(top_items, list):
+            raw_products.extend(p for p in top_items if isinstance(p, dict))
+
+    collected: list[str] = []
+    seen: set[str] = set()
+    for item in raw_products:
+        pid = str(
+            item.get("ProductId") or item.get("productId") or item.get("Id") or ""
+        ).strip().upper()
+        if _MS_PRODUCT_ID_RE.fullmatch(pid) and pid not in seen:
+            seen.add(pid)
+            collected.append(pid)
+    return collected
+
+
+def _normalized_base_tokens(title: str) -> list[str]:
+    cleaned = strip_edition_markers(_clean_autosuggest_query(title)).lower()
+    raw = _WORD_TOKEN_RE.findall(cleaned)
+    meaningful = [tok for tok in raw if tok not in _STOPWORDS]
+    return meaningful if meaningful else raw
+
+
+def _digit_signature(tokens: Sequence[str]) -> set[str]:
+    digits = {tok for tok in tokens if tok.isdigit()}
+    for tok in tokens:
+        mapped = _ROMAN_TO_DIGIT.get(tok)
+        if mapped is not None:
+            digits.add(mapped)
+    return digits
+
+
+def _score_xbox_match(
+    query_title: str,
+    target_edition: str,
+    candidate: XboxGameData,
+) -> Optional[tuple[int, int, int, float, int]]:
+    """
+    Score a hydrated ``XboxGameData`` candidate against ``query_title`` and ``target_edition``.
+    Returns ``None`` if the candidate fails title/digit/edition alignment.
+    """
+    if not editions_match(target_edition, candidate.title):
+        return None
+
+    q_tokens = _normalized_base_tokens(query_title)
+    c_tokens = _normalized_base_tokens(candidate.title)
+    if not q_tokens or not c_tokens:
+        return None
+
+    if _digit_signature(q_tokens) != _digit_signature(c_tokens):
+        return None
+
+    if _PREORDER_RE.search(candidate.title) and not _PREORDER_RE.search(query_title):
+        return None
+
+    q_set = set(q_tokens)
+    c_set = set(c_tokens)
+    overlap = len(q_set & c_set)
+    if overlap == 0:
+        return None
+
+    recall = overlap / len(q_set)
+    precision = overlap / len(c_set)
+    if recall < 0.75 or precision < 0.5:
+        return None
+
+    f1 = (2.0 * overlap) / (len(q_set) + len(c_set))
+    cand_edition = (candidate.edition or extract_edition(candidate.title)).strip()
+    exact_edition = 1 if cand_edition.lower() == target_edition.lower() else 0
+    exact_base = 1 if q_set == c_set else 0
+    ordered_bonus = 1 if q_tokens == c_tokens else 0
+    return (exact_base, exact_edition, ordered_bonus, round(f1, 6), -len(c_tokens))
+
+
+class XboxCatalogClient:
+    """Async client for Microsoft Store US Reco & DisplayCatalog v7.0 APIs."""
+
+    def __init__(
+        self,
+        httpx_client: httpx.AsyncClient,
+        *,
+        max_items_per_list: int = 200,
+        batch_size: int = 20,
+        max_concurrency: int = 4,
+        min_delay_s: float = 0.2,
+        max_retries: int = 3,
+        base_backoff_s: float = 0.5,
+    ) -> None:
+        self._http = RateLimitedHttpClient(
+            httpx_client,
+            max_concurrency=max_concurrency,
+            min_delay_s=min_delay_s,
+            max_retries=max_retries,
+            base_backoff_s=base_backoff_s,
+        )
+        self._max_items_per_list = max(1, max_items_per_list)
+        self._batch_size = max(1, min(batch_size, 20))
+
+    @staticmethod
+    def _extract_browse_channel(
+        response: httpx.Response,
+    ) -> tuple[Optional[str], list[dict[str, Any]], Optional[str]]:
+        """
+        Extract ``(channel_key, product_entries, encoded_ct)`` from an Xbox Store
+        browse HTML page (``window.__PRELOADED_STATE__``) or JSON channel payload.
+        """
+        text = response.text.strip()
+        if text.startswith("{"):
+            state = response.json()
+            if "Items" in state or "Products" in state:
+                items = state.get("Items") or state.get("Products") or []
+                return None, items, None
+            channels = state.get("channels") or (state.get("core2") or {}).get("channels", {}).get("channelData", {})
+        else:
+            match = _PRELOADED_STATE_RE.search(text)
+            if not match:
+                return None, [], None
+            state = json.loads(match.group(1))
+            channels = (state.get("core2") or {}).get("channels", {}).get("channelData", {})
+
+        for channel_key, channel_val in channels.items():
+            if not isinstance(channel_val, dict):
+                continue
+            data = channel_val.get("data") if "data" in channel_val else channel_val
+            if not isinstance(data, dict):
+                continue
+            products = data.get("products") or []
+            encoded_ct = data.get("encodedCT")
+            return channel_key, products, encoded_ct
+
+        return None, [], None
+
+    async def fetch_reco_product_ids(self, list_name: str) -> list[str]:
+        """
+        Fetch Xbox US game product IDs from Microsoft Store Browse + Emerald API.
+
+        Supports ``list_name`` values ``"Deal"`` (active Xbox console sales) and
+        ``"TopPaid"`` (most popular console games), paginating via Emerald
+        ``encodedCT`` tokens up to ``max_items_per_list``.
+        """
+        browse_params = _BROWSE_LIST_PARAMS.get(
+            list_name,
+            {"PlayWith": "XboxSeriesX|S,XboxOne", "orderby": "MostPopular desc"},
+        )
+        response = await self._http.get(
+            XBOX_BROWSE_URL,
+            params=browse_params,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "text/html,application/json",
+            },
+        )
+        channel_key, items, encoded_ct = self._extract_browse_channel(response)
+
+        collected: list[str] = []
+        seen: set[str] = set()
+
+        def _append_items(entries: list[Any]) -> None:
+            for item in entries:
+                if isinstance(item, dict):
+                    pid = str(
+                        item.get("productId") or item.get("Id") or item.get("ProductId") or ""
+                    ).strip().upper()
+                else:
+                    pid = str(item).strip().upper()
+                if pid and pid not in seen and len(collected) < self._max_items_per_list:
+                    seen.add(pid)
+                    collected.append(pid)
+
+        _append_items(items)
+
+        while (
+            encoded_ct
+            and channel_key
+            and len(collected) < self._max_items_per_list
+        ):
+            em_resp = await self._http.post(
+                EMERALD_BROWSE_URL,
+                params={"locale": "en-US"},
+                headers={
+                    "x-ms-api-version": "1.1",
+                    "Content-Type": "application/json",
+                    "ms-cv": DEFAULT_MS_CV,
+                },
+                json={
+                    "ChannelKeyToBeUsedInResponse": channel_key,
+                    "EncodedCT": encoded_ct,
+                    "Filters": "e30=",
+                    "ReturnFilters": False,
+                },
+            )
+            _, next_items, encoded_ct = self._extract_browse_channel(em_resp)
+            if not next_items:
+                break
+            _append_items(next_items)
+
+        logger.info("Xbox Browse {list_name}: collected {n} unique IDs", list_name=list_name, n=len(collected))
+        return collected
+
+    async def fetch_products_by_ids(self, product_ids: Sequence[str]) -> list[XboxGameData]:
+        """Fetch DisplayCatalog metadata in batches of 20 and filter to giftable Xbox games."""
+        unique_ids = list(dict.fromkeys(pid.strip().upper() for pid in product_ids if pid and pid.strip()))
+        if not unique_ids:
+            return []
+
+        games: list[XboxGameData] = []
+        for idx in range(0, len(unique_ids), self._batch_size):
+            chunk = unique_ids[idx : idx + self._batch_size]
+            params = {
+                "bigIds": ",".join(chunk),
+                "market": "US",
+                "languages": "en-US",
+                "MS-CV": DEFAULT_MS_CV,
+            }
+            response = await self._http.get(DISPLAYCATALOG_URL, params=params)
+            payload = response.json()
+            products = payload.get("Products") or []
+
+            for product in products:
+                parsed = parse_displaycatalog_product(product)
+                if parsed is not None:
+                    games.append(parsed)
+
+        return games
+
+    async def fetch_deals_and_top_games(self) -> list[XboxGameData]:
+        """
+        Fetch Xbox US Deals and Top Paid lists, hydrate via DisplayCatalog,
+        and return deduplicated console-giftable paid games.
+        """
+        deal_ids = await self.fetch_reco_product_ids("Deal")
+        top_ids = await self.fetch_reco_product_ids("TopPaid")
+        combined_ids = list(dict.fromkeys([*deal_ids, *top_ids]))
+
+        games = await self.fetch_products_by_ids(combined_ids)
+        logger.info(
+            "Fetched {count} valid giftable Xbox US games from {total} candidates",
+            count=len(games),
+            total=len(combined_ids),
+        )
+        return games
+
+    async def _fetch_autosuggest_ids(self, query_text: str) -> list[str]:
+        if not query_text.strip():
+            return []
+        response = await self._http.get(
+            DISPLAYCATALOG_AUTOSUGGEST_URL,
+            params={
+                "market": "US",
+                "languages": "en-US",
+                "productFamilyNames": "Games",
+                "query": query_text.strip(),
+                "MS-CV": DEFAULT_MS_CV,
+            },
+            headers={"Accept": "application/json"},
+        )
+        return _extract_autosuggest_product_ids(response.json())
+
+    async def search_xbox_product_by_title(
+        self,
+        title: str,
+        edition: Optional[str] = None,
+    ) -> Optional[XboxGameData]:
+        """
+        Search Microsoft's public US autosuggest endpoint for ``title``, hydrate
+        candidate 12-char ProductIds via DisplayCatalog, and return the best
+        title + edition match.
+        """
+        raw_title = (title or "").strip()
+        if not raw_title:
+            return None
+
+        target_edition = (edition or "").strip() or extract_edition(raw_title)
+        clean_full = _clean_autosuggest_query(raw_title)
+        clean_base = strip_edition_markers(clean_full) or clean_full
+
+        queries: list[str] = []
+        if target_edition.lower() != "standard":
+            with_edition = (
+                clean_full
+                if target_edition.lower() in clean_full.lower()
+                else f"{clean_base} {target_edition}"
+            ).strip()
+            queries.append(with_edition)
+        if clean_base and clean_base not in queries:
+            queries.append(clean_base)
+
+        best_candidate: Optional[XboxGameData] = None
+        best_score: Optional[tuple[int, int, int, float, int]] = None
+        seen_ids: set[str] = set()
+
+        for query_text in queries:
+            try:
+                candidate_ids = await self._fetch_autosuggest_ids(query_text)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "Xbox autosuggest failed for query={!r}: {}",
+                    query_text,
+                    exc,
+                )
+                continue
+
+            new_ids = [pid for pid in candidate_ids if pid not in seen_ids][: self._batch_size]
+            if not new_ids:
+                continue
+            seen_ids.update(new_ids)
+
+            hydrated = await self.fetch_products_by_ids(new_ids)
+            for game in hydrated:
+                score = _score_xbox_match(clean_base, target_edition, game)
+                if score is None:
+                    continue
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_candidate = game
+
+            if best_candidate is not None and best_score is not None and best_score[0] == 1 and best_score[1] == 1:
+                break
+
+        return best_candidate
+
+
+# ------------------------------------------------------------------ #
+#  Module-level convenience & CONTRACTS.md §3.2 functions             #
+# ------------------------------------------------------------------ #
+
+
+async def fetch_deals_and_top_games(
+    httpx_client: Optional[httpx.AsyncClient] = None,
+    *,
+    max_items_per_list: int = 200,
+    min_delay_s: float = 0.2,
+) -> list[XboxGameData]:
+    """
+    Fetch Xbox US Deals & Top Paid giftable games.
+
+    Creates and closes an ``httpx.AsyncClient`` automatically if none is provided.
+    """
+    if httpx_client is not None:
+        client = XboxCatalogClient(
+            httpx_client,
+            max_items_per_list=max_items_per_list,
+            min_delay_s=min_delay_s,
+        )
+        return await client.fetch_deals_and_top_games()
+
+    async with httpx.AsyncClient(
+        headers={"Accept": "application/json", "User-Agent": "XboxCatalogScanner/1.0"},
+        follow_redirects=True,
+    ) as managed_client:
+        client = XboxCatalogClient(
+            managed_client,
+            max_items_per_list=max_items_per_list,
+            min_delay_s=min_delay_s,
+        )
+        return await client.fetch_deals_and_top_games()
+
+
+async def fetch_xbox_sale_games(
+    product_ids: list[str] | None = None,
+    *,
+    httpx_client: httpx.AsyncClient,
+) -> list[XboxGameInfo]:
+    """
+    CONTRACTS.md §3.2 compatible entrypoint.
+
+    Returns Xbox US games currently on sale (``is_on_sale is True``).
+    """
+    client = XboxCatalogClient(httpx_client)
+    if product_ids is None:
+        games = await client.fetch_deals_and_top_games()
+    else:
+        games = await client.fetch_products_by_ids(product_ids)
+    return [g for g in games if g.is_on_sale]
+
+
+async def fetch_game_sale_end_date(
+    product_id: str,
+    *,
+    httpx_client: httpx.AsyncClient,
+) -> Optional[datetime]:
+    """
+    CONTRACTS.md §3.2 compatible entrypoint.
+
+    Return the UTC datetime when the current sale ends, or None if not on sale.
+    """
+    client = XboxCatalogClient(httpx_client)
+    games = await client.fetch_products_by_ids([product_id])
+    if not games or not games[0].is_on_sale:
+        return None
+    return games[0].sale_end_at
+
+
+async def search_xbox_product_by_title(
+    title: str,
+    edition: str | None = None,
+    *,
+    httpx_client: Optional[httpx.AsyncClient] = None,
+) -> Optional[XboxGameData]:
+    """
+    Search Xbox US Store by listing/game title via Microsoft's public US autosuggest
+    endpoint, hydrate candidates via DisplayCatalog, and return the best title + edition match.
+    """
+    if httpx_client is not None:
+        client = XboxCatalogClient(httpx_client)
+        return await client.search_xbox_product_by_title(title, edition=edition)
+
+    async with httpx.AsyncClient(
+        headers={"Accept": "application/json", "User-Agent": "XboxCatalogScanner/1.0"},
+        follow_redirects=True,
+        timeout=20.0,
+    ) as managed_client:
+        client = XboxCatalogClient(managed_client)
+        return await client.search_xbox_product_by_title(title, edition=edition)

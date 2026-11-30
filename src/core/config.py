@@ -1,0 +1,181 @@
+"""
+src/core/config.py
+==================
+Centralised application settings using pydantic-settings.
+All values are loaded from environment variables / .env file.
+
+Usage:
+    from src.core.config import settings
+
+    if settings.DRY_RUN:
+        log.warning("DRY_RUN is active — no real purchases will occur")
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal
+
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """
+    Application-wide settings.
+
+    All monetary values stored as Python Decimal where precision matters.
+    Float is acceptable for config (rate limits, percentages read once at
+    startup and immediately converted to Decimal inside the pricing engine).
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # ------------------------------------------------------------------ #
+    #  Digiseller                                                          #
+    # ------------------------------------------------------------------ #
+    DIGISELLER_SELLER_ID: int = 0
+    DIGISELLER_API_KEY: str = ""
+
+    # ------------------------------------------------------------------ #
+    #  Telegram                                                            #
+    # ------------------------------------------------------------------ #
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_ADMIN_ID: int = 0
+
+    # ------------------------------------------------------------------ #
+    #  Database                                                            #
+    # ------------------------------------------------------------------ #
+    DATABASE_URL: str = "sqlite+aiosqlite:///./plati_arbitrage.db"
+
+    # ------------------------------------------------------------------ #
+    #  Business defaults                                                   #
+    # ------------------------------------------------------------------ #
+    DEFAULT_FUNDING_RATE: float = 0.85
+    MIN_NET_PROFIT_USD: float = 3.50
+
+    # Individual fee components (kept separate for transparency)
+    DIGISELLER_FEE_PCT: float = 0.03
+    AFFILIATE_BUFFER_PCT: float = 0.01
+    WMT_WITHDRAW_PCT: float = 0.008
+    WMT_FIXED_AMORTIZED_PCT: float = 0.002
+
+    # Derived / override — must equal the sum of the four above
+    TOTAL_FEE_PCT: float = 0.05
+
+    # Payout currency — MUST remain WMT; enforced by validator below
+    PAYOUT_CURRENCY: Literal["WMT"] = "WMT"
+
+    # ------------------------------------------------------------------ #
+    #  MS Account safety limits                                            #
+    # ------------------------------------------------------------------ #
+    MAX_ACCOUNT_BALANCE_USD: float = 850.00
+    MAX_GIFTS_PER_ACCOUNT_24H: int = 3
+    MAX_GIFTS_PER_ACCOUNT_14D: int = 8
+
+    # Hours before sale_end_at at which listing is shut off automatically
+    SALE_EXPIRY_SHUTOFF_HOURS: int = 3
+
+    # ------------------------------------------------------------------ #
+    #  Auto-Repricer                                                       #
+    # ------------------------------------------------------------------ #
+    REPRICER_INTERVAL_MINUTES: int = 5
+    REPRICER_UNDERCUT_USD: float = 0.02
+    REPRICER_MIN_CHANGE_USD: float = 0.02
+
+    # ------------------------------------------------------------------ #
+    #  Fulfillment Portal                                                  #
+    # ------------------------------------------------------------------ #
+    PORTAL_BASE_URL: str = "http://localhost:8000"
+    PORTAL_HOST: str = "0.0.0.0"
+    PORTAL_PORT: int = 8000
+
+    # ------------------------------------------------------------------ #
+    #  Serverless Webhook & External Cron Security                         #
+    # ------------------------------------------------------------------ #
+    CRON_SECRET: str = ""
+
+    # ------------------------------------------------------------------ #
+    #  Safety switch                                                       #
+    # ------------------------------------------------------------------ #
+    DRY_RUN: bool = True  # MUST default True
+
+    # ------------------------------------------------------------------ #
+    #  Encryption                                                          #
+    # ------------------------------------------------------------------ #
+    ENCRYPTION_KEY: str = ""  # 32-byte url-safe base64 Fernet key
+
+    # ------------------------------------------------------------------ #
+    #  Logging                                                             #
+    # ------------------------------------------------------------------ #
+    LOG_LEVEL: str = "DEBUG"
+    LOG_FILE: str = "logs/plati_arbitrage.log"
+
+    # ------------------------------------------------------------------ #
+    #  Validators                                                          #
+    # ------------------------------------------------------------------ #
+    @field_validator("PAYOUT_CURRENCY")
+    @classmethod
+    def _enforce_wmt(cls, v: str) -> str:
+        if v != "WMT":
+            raise ValueError(
+                f"PAYOUT_CURRENCY must be 'WMT'. Got '{v}'. "
+                "WMZ and WML are strictly forbidden."
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _validate_fee_consistency(self) -> "Settings":
+        """
+        Warn (not crash) if TOTAL_FEE_PCT drifts from the sum of components.
+        Allows overriding the total without changing each component in .env.
+        """
+        component_sum = (
+            self.DIGISELLER_FEE_PCT
+            + self.AFFILIATE_BUFFER_PCT
+            + self.WMT_WITHDRAW_PCT
+            + self.WMT_FIXED_AMORTIZED_PCT
+        )
+        if abs(component_sum - self.TOTAL_FEE_PCT) > 1e-9:
+            import warnings
+
+            warnings.warn(
+                f"TOTAL_FEE_PCT={self.TOTAL_FEE_PCT} does not match the sum of "
+                f"fee components ({component_sum:.6f}). "
+                "Pricing engine uses TOTAL_FEE_PCT as the authoritative value.",
+                stacklevel=2,
+            )
+        return self
+
+    # ------------------------------------------------------------------ #
+    #  Convenience helpers                                                 #
+    # ------------------------------------------------------------------ #
+    @property
+    def total_fee_decimal(self) -> Decimal:
+        return Decimal(str(self.TOTAL_FEE_PCT))
+
+    @property
+    def default_funding_rate_decimal(self) -> Decimal:
+        return Decimal(str(self.DEFAULT_FUNDING_RATE))
+
+    @property
+    def min_net_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.MIN_NET_PROFIT_USD))
+
+    @property
+    def repricer_undercut_decimal(self) -> Decimal:
+        return Decimal(str(self.REPRICER_UNDERCUT_USD))
+
+    @property
+    def repricer_min_change_decimal(self) -> Decimal:
+        return Decimal(str(self.REPRICER_MIN_CHANGE_USD))
+
+
+# Singleton — import this everywhere
+settings = Settings()

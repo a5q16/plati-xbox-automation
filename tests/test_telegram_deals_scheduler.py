@@ -1,0 +1,1163 @@
+"""
+tests/test_telegram_deals_scheduler.py
+======================================
+Unit tests for Module C Part 2:
+  - Deal card formatting & inline keyboard delivery (`deal_cards.py`)
+  - Approval callback (`approve:{opp_id}`): PANIC_STOP guard, RU/EN copy + Pillow cover,
+    DigisellerClient publishing calls, DigisellerListing creation, MarketOpportunity='published',
+    plus DRY_RUN=True full preview summary
+  - Custom price edit (`edit_price:{opp_id}`): FSM recalculation via `pricing.py`,
+    clear warning when net profit < MIN_NET_PROFIT_USD ($3.50), confirmation publish
+  - Ignore 7d (`ignore7d:{opp_id}`) and Reject (`reject:{opp_id}`) DB transitions
+  - `/scan` command in `handlers.py` triggering ScannerService & sending Deal Cards
+  - `BotScheduler` APScheduler lifecycle hooks in `bot.py`
+  - Job 1 (30m): Market Scan & Expiry Guard pausing expiring listings + sending urgent alerts
+  - Job 2 (1h): 24h quota reset + Low-Balance Guard pausing uncovered active listings + alert
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, AsyncGenerator
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiogram import Dispatcher
+from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
+from cryptography.fernet import Fernet
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from src.core.config import settings
+from src.core.schemas import ListingPauseAlert
+from src.db.models import (
+    Base,
+    DigisellerListing,
+    MSAccount,
+    MSAccountStatus,
+    MarketOpportunity,
+    OpportunityStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.market_scanner.scanner_service import ScanResult, ScannerService
+from src.modules.telegram_bot.bot import create_bot_and_dispatcher
+from src.modules.telegram_bot.deal_cards import format_deal_card, send_deal_card
+from src.modules.telegram_bot.scheduler import BotScheduler
+
+ADMIN_ID = 987654321
+NON_ADMIN_ID = 111222333
+TEST_BOT_TOKEN = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+
+
+class RecordingBot:
+    """Test Bot double capturing ``send_message``, ``send_photo``, ``SendMessage``, and ``SendPhoto``."""
+
+    def __init__(self, bot_id: int = 123456) -> None:
+        self.id = bot_id
+        self.sent_messages: list[str] = []
+        self.sent_payloads: list[tuple[int, str, InlineKeyboardMarkup | None]] = []
+        self.sent_photos: list[dict[str, Any]] = []
+        self.answered_callbacks: list[str | None] = []
+        self.session = MagicMock()
+        self.session.close = AsyncMock()
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        **_: Any,
+    ) -> MagicMock:
+        self.sent_messages.append(text)
+        self.sent_payloads.append((chat_id, text, reply_markup))
+        return MagicMock()
+
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo: Any,
+        caption: str | None = None,
+        **_: Any,
+    ) -> MagicMock:
+        self.sent_photos.append({"chat_id": chat_id, "photo": photo, "caption": caption})
+        return MagicMock()
+
+    async def __call__(self, method: object, request_timeout: object = None) -> MagicMock:
+        if isinstance(method, SendMessage):
+            self.sent_messages.append(method.text)
+            markup = (
+                method.reply_markup
+                if isinstance(method.reply_markup, InlineKeyboardMarkup)
+                else None
+            )
+            self.sent_payloads.append((int(method.chat_id), method.text, markup))
+        elif isinstance(method, SendPhoto):
+            self.sent_photos.append(
+                {
+                    "chat_id": int(method.chat_id),
+                    "photo": method.photo,
+                    "caption": method.caption,
+                }
+            )
+        elif isinstance(method, AnswerCallbackQuery):
+            self.answered_callbacks.append(method.text)
+        return MagicMock()
+
+
+def make_message_update(
+    text: str,
+    *,
+    user_id: int = ADMIN_ID,
+    update_id: int = 1,
+    message_id: int = 10,
+) -> Update:
+    return Update(
+        update_id=update_id,
+        message=Message(
+            message_id=message_id,
+            date=1700000000,
+            chat=Chat(id=user_id, type="private"),
+            from_user=User(id=user_id, is_bot=False, first_name="Admin"),
+            text=text,
+        ),
+    )
+
+
+def make_callback_update(
+    data: str,
+    *,
+    user_id: int = ADMIN_ID,
+    update_id: int = 2,
+    message_id: int = 20,
+    with_message: bool = True,
+) -> Update:
+    msg = (
+        Message(
+            message_id=message_id,
+            date=1700000000,
+            chat=Chat(id=user_id, type="private"),
+            from_user=User(id=123456, is_bot=True, first_name="Bot"),
+            text="Deal card",
+        )
+        if with_message
+        else None
+    )
+    return Update(
+        update_id=update_id,
+        callback_query=CallbackQuery(
+            id=f"cb_{update_id}",
+            from_user=User(id=user_id, is_bot=False, first_name="Admin"),
+            chat_instance="ci_1",
+            data=data,
+            message=msg,
+        ),
+    )
+
+
+@pytest.fixture
+async def db_setup(tmp_path):
+    """Isolated async SQLite DB + transactional session factory."""
+    db_path = tmp_path / "telegram_deals_scheduler.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory() -> AsyncGenerator[AsyncSession, None]:
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    yield session_factory
+    await engine.dispose()
+
+
+@pytest.fixture
+def configured_settings(monkeypatch):
+    key_bytes = Fernet.generate_key()
+    monkeypatch.setattr(settings, "ENCRYPTION_KEY", key_bytes.decode("ascii"))
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    monkeypatch.setattr(settings, "MIN_NET_PROFIT_USD", 3.50)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_HOURS", 3)
+    monkeypatch.setattr(settings, "MAX_ACCOUNT_BALANCE_USD", 850.0)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    return key_bytes
+
+
+def build_mock_digiseller(product_id: int = 888001) -> MagicMock:
+    client = MagicMock(spec=DigisellerClient)
+    client.create_uniquefixed_product = AsyncMock(return_value=product_id)
+    client.configure_delivery_form = AsyncMock(return_value=None)
+    client.set_code_count = AsyncMock(return_value=None)
+    client.upload_preview_image = AsyncMock(return_value=None)
+    client.set_product_active = AsyncMock(return_value=None)
+    return client
+
+
+async def seed_game_and_opportunity(
+    session_factory,
+    *,
+    product_id: str = "9NBLGGH537BL",
+    title: str = "Elden Ring",
+    edition: str | None = "Deluxe",
+    list_price: float = 79.99,
+    sale_price: float | None = 20.00,
+    is_on_sale: bool = True,
+    sale_end_at: datetime | None = None,
+    competitor_price: float = 28.00,
+    competitor_product_id: str | None = "5957900",
+    competitor_sales: int = 42,
+    suggested_sell: float = 27.90,
+    expected_profit: float = 9.51,
+    funding_rate: float = 0.85,
+) -> int:
+    async with session_factory() as session:
+        game = XboxGame(
+            product_id=product_id,
+            title=title,
+            edition=edition,
+            us_list_price_usd=list_price,
+            us_sale_price_usd=sale_price,
+            is_on_sale=is_on_sale,
+            sale_end_at=sale_end_at,
+            cover_image_url=None,  # offline Pillow dark fallback
+        )
+        session.add(game)
+        await session.flush()
+
+        opp = MarketOpportunity(
+            xbox_product_id=product_id,
+            lowest_plati_key_price_usd=competitor_price,
+            competitor_product_id=competitor_product_id,
+            competitor_sales_count=competitor_sales,
+            suggested_sell_price_usd=suggested_sell,
+            expected_net_profit_usd=expected_profit,
+            effective_funding_rate=funding_rate,
+            status=OpportunityStatus.pending_approval.value,
+        )
+        session.add(opp)
+        await session.flush()
+        return opp.id
+
+
+# ------------------------------------------------------------------ #
+#  1. Deal Card Formatting & Sending                                   #
+# ------------------------------------------------------------------ #
+
+
+async def test_format_and_send_deal_card_contents_and_buttons(
+    db_setup, configured_settings
+):
+    now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+    sale_end = now + timedelta(days=1, hours=4, minutes=30)
+    opp_id = await seed_game_and_opportunity(db_setup, sale_end_at=sale_end)
+
+    async with db_setup() as session:
+        opp = await session.get(MarketOpportunity, opp_id)
+        game = await session.get(XboxGame, "9NBLGGH537BL")
+        assert opp is not None and game is not None
+
+    text = format_deal_card(opp, game, now=now)
+    assert "Elden Ring" in text
+    assert "Deluxe" in text
+    assert "9NBLGGH537BL" in text
+    assert "$20.00" in text
+    assert "2026-11-30 00:30 UTC" not in text  # +1d 4h 30m -> 2026-12-01 00:30 UTC
+    assert "2026-12-01 00:30 UTC" in text
+    assert "1d 4h 30m left" in text
+    assert "0.85" in text
+    assert "$17.00" in text  # 20.00 * 0.85
+    assert "$28.00" in text
+    assert "42" in text
+    assert "$27.90" in text
+    assert "$9.51" in text
+    assert "5% WMT/Digiseller fees" in text
+    assert "https://www.xbox.com/en-US/games/store/-/9NBLGGH537BL" in text
+    assert "https://plati.market/itm/5957900" in text
+    assert "https://plati.market/search/Elden%20Ring" in text
+
+    bot = RecordingBot()
+    await send_deal_card(bot, opp, game, now=now)
+    assert len(bot.sent_payloads) == 1
+    chat_id, sent_text, markup = bot.sent_payloads[0]
+    assert chat_id == ADMIN_ID
+    assert sent_text == text
+    assert markup is not None
+
+    flat_buttons = [btn for row in markup.inline_keyboard for btn in row]
+    assert [(b.text, b.callback_data) for b in flat_buttons] == [
+        ("👁️ معاينة وتعديل قبل النشر", f"preview:{opp_id}"),
+        ("✏️ تعديل السعر", f"edit_price:{opp_id}"),
+        ("⏳ تجاهل 7 أيام", f"ignore7d:{opp_id}"),
+        ("❌ رفض", f"reject:{opp_id}"),
+    ]
+
+    # When competitor_product_id is None, omit Lowest Plati Competitor link cleanly
+    opp_no_comp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NNOCOMP0001",
+        title="No Comp Game",
+        competitor_product_id=None,
+    )
+    async with db_setup() as session:
+        opp_nc = await session.get(MarketOpportunity, opp_no_comp_id)
+        game_nc = await session.get(XboxGame, "9NNOCOMP0001")
+        assert opp_nc is not None and game_nc is not None
+
+    nc_text = format_deal_card(opp_nc, game_nc, now=now)
+    assert "https://www.xbox.com/en-US/games/store/-/9NNOCOMP0001" in nc_text
+    assert "https://plati.market/itm/" not in nc_text
+    assert "https://plati.market/search/No%20Comp%20Game" in nc_text
+
+
+# ------------------------------------------------------------------ #
+#  2. 2-Step Draft Preview -> Edit -> Confirm Publish Flow             #
+# ------------------------------------------------------------------ #
+
+
+async def test_preview_then_confirm_publishes_listing_and_updates_db(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(db_setup)
+    mock_digi = build_mock_digiseller(product_id=777123)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    # Step 1: Tapping preview:{opp_id} must NOT publish blindly on the first tap
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_callback_update(f"preview:{opp_id}", update_id=1),
+    )
+    mock_digi.create_uniquefixed_product.assert_not_awaited()
+    assert len(bot.sent_photos) == 1
+    assert "Draft Preview" in bot.sent_messages[-1]
+    _, preview_text, preview_markup = bot.sent_payloads[-1]
+    assert "EN Title:" in preview_text
+    assert "RU Title:" in preview_text
+    assert preview_markup is not None
+    preview_buttons = [btn for row in preview_markup.inline_keyboard for btn in row]
+    assert [(b.text, b.callback_data) for b in preview_buttons] == [
+        ("🚀 تأكيد النشر الآن", f"confirm_pub:{opp_id}"),
+        ("💰 تعديل السعر", f"draft_edit_price:{opp_id}"),
+        ("📝 تعديل العنوان", f"draft_edit_title:{opp_id}"),
+        ("📄 تعديل الوصف", f"draft_edit_desc:{opp_id}"),
+        ("❌ إلغاء", f"draft_cancel:{opp_id}"),
+    ]
+
+    async with db_setup() as session:
+        opp_mid = await session.get(MarketOpportunity, opp_id)
+        assert opp_mid is not None
+        assert opp_mid.status == OpportunityStatus.pending_approval.value
+
+    # Step 2: Confirm publish now -> creates Digiseller product and replies with direct Plati URL
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_callback_update(f"confirm_pub:{opp_id}", update_id=2),
+    )
+
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    create_kwargs = mock_digi.create_uniquefixed_product.await_args.kwargs
+    create_args = mock_digi.create_uniquefixed_product.await_args.args
+    assert Decimal(str(create_kwargs.get("price_usd", create_args[1] if len(create_args) > 1 else 0))) == Decimal("27.90")
+    assert "Elden Ring" in create_kwargs["name"]
+    assert "Elden Ring" in create_kwargs["name_ru"]
+    assert "25-digit" in create_kwargs["description"].lower()
+    assert "25-значн" in create_kwargs["description_ru"].lower()
+
+    mock_digi.configure_delivery_form.assert_awaited_once()
+    assert mock_digi.configure_delivery_form.await_args.args[0] == 777123
+    mock_digi.set_code_count.assert_awaited_once_with(777123, -1)
+    mock_digi.upload_preview_image.assert_awaited_once()
+    upload_kwargs = mock_digi.upload_preview_image.await_args.kwargs
+    assert upload_kwargs["image_bytes"].startswith(b"\x89PNG")
+
+    async with db_setup() as session:
+        opp = await session.get(MarketOpportunity, opp_id)
+        assert opp is not None
+        assert opp.status == OpportunityStatus.published.value
+
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.xbox_product_id == "9NBLGGH537BL")
+        )
+        assert listing is not None
+        assert listing.digiseller_product_id == 777123
+        assert listing.current_price_usd == pytest.approx(27.90)
+        assert listing.is_active is True
+
+    final_msg = bot.sent_messages[-1]
+    assert "777123" in final_msg and "published" in final_msg
+    assert "https://plati.market/itm/777123" in final_msg
+
+
+async def test_legacy_approve_callback_routes_through_preview_without_blind_publish(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(db_setup, product_id="9NLEGACY0001", title="Legacy Deal")
+    mock_digi = build_mock_digiseller(product_id=777999)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_callback_update(f"approve:{opp_id}", update_id=1))  # type: ignore[arg-type]
+    mock_digi.create_uniquefixed_product.assert_not_awaited()
+    assert "Draft Preview" in bot.sent_messages[-1]
+
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp_id}", update_id=2))  # type: ignore[arg-type]
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    assert "https://plati.market/itm/777999" in bot.sent_messages[-1]
+
+
+async def test_draft_preview_edit_title_desc_price_and_cancel(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NDRAFTEDIT1",
+        title="Cyberpunk 2077",
+        sale_price=20.00,
+        funding_rate=0.85,
+    )
+    mock_digi = build_mock_digiseller(product_id=654321)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    # 1. Open draft preview
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=1))  # type: ignore[arg-type]
+    assert "Draft Preview" in bot.sent_messages[-1]
+
+    # 2. Edit title
+    await dp.feed_update(bot, make_callback_update(f"draft_edit_title:{opp_id}", update_id=2))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("Cyberpunk 2077 US Gift Key", update_id=3))  # type: ignore[arg-type]
+    assert "EN Title: Cyberpunk 2077 US Gift Key" in bot.sent_messages[-1]
+    assert "RU Title: Cyberpunk 2077 US Gift Key" in bot.sent_messages[-1]
+
+    # 3. Edit description with EN / RU sections
+    await dp.feed_update(bot, make_callback_update(f"draft_edit_desc:{opp_id}", update_id=4))  # type: ignore[arg-type]
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "EN: Instant US Xbox key delivery.\nRU: Моментальная доставка ключа Xbox US.",
+            update_id=5,
+        ),
+    )
+    assert "Instant US Xbox key delivery." in bot.sent_messages[-1]
+    assert "Моментальная доставка ключа Xbox US." in bot.sent_messages[-1]
+
+    # 4. Edit price to low margin $20.50 -> warning shown on Draft Preview
+    await dp.feed_update(bot, make_callback_update(f"draft_edit_price:{opp_id}", update_id=6))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("20.50", update_id=7))  # type: ignore[arg-type]
+    low_preview = bot.sent_messages[-1]
+    assert "$20.50" in low_preview
+    assert "$2.48" in low_preview
+    assert "WARNING" in low_preview
+
+    # 5. Update price to healthy $31.00 -> warning gone, custom title/desc preserved
+    await dp.feed_update(bot, make_callback_update(f"draft_edit_price:{opp_id}", update_id=8))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("31.00", update_id=9))  # type: ignore[arg-type]
+    healthy_preview = bot.sent_messages[-1]
+    assert "$31.00" in healthy_preview
+    assert "WARNING" not in healthy_preview
+    assert "Cyberpunk 2077 US Gift Key" in healthy_preview
+
+    # 6. Confirm publish -> passes edited title, EN/RU desc, and $31.00 to DigisellerClient
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp_id}", update_id=10))  # type: ignore[arg-type]
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    kwargs = mock_digi.create_uniquefixed_product.await_args.kwargs
+    assert kwargs["name"] == "Cyberpunk 2077 US Gift Key"
+    assert kwargs["name_ru"] == "Cyberpunk 2077 US Gift Key"
+    assert kwargs["description"] == "Instant US Xbox key delivery."
+    assert kwargs["description_ru"] == "Моментальная доставка ключа Xbox US."
+    assert Decimal(str(kwargs["price_usd"])) == Decimal("31.00")
+    assert "https://plati.market/itm/654321" in bot.sent_messages[-1]
+
+    # 7. Separate opportunity: draft_cancel leaves status untouched
+    opp_cancel_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NCANCEL0001",
+        title="Cancel Draft Game",
+    )
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp_cancel_id}", update_id=11))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_callback_update(f"draft_cancel:{opp_cancel_id}", update_id=12))  # type: ignore[arg-type]
+    assert "Draft cancelled" in bot.sent_messages[-1]
+    assert mock_digi.create_uniquefixed_product.await_count == 1  # unchanged
+
+    async with db_setup() as session:
+        opp_c = await session.get(MarketOpportunity, opp_cancel_id)
+        assert opp_c is not None
+        assert opp_c.status == OpportunityStatus.pending_approval.value
+
+
+async def test_approve_callback_dry_run_shows_full_preview_summary(
+    db_setup, configured_settings
+):
+    # DRY_RUN=True from configured_settings
+    opp1_id = await seed_game_and_opportunity(db_setup, product_id="9NBLGGH53701", title="Halo Infinite")
+    opp2_id = await seed_game_and_opportunity(db_setup, product_id="9NBLGGH53702", title="Forza Horizon 5")
+    mock_digi = build_mock_digiseller(product_id=0)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp1_id}", update_id=1))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp1_id}", update_id=2))  # type: ignore[arg-type]
+    dry_summary_msg = bot.sent_messages[-1]
+
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp2_id}", update_id=3))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp2_id}", update_id=4))  # type: ignore[arg-type]
+
+    assert "DRY_RUN PREVIEW" in dry_summary_msg
+    assert "EN Title:" in dry_summary_msg
+    assert "RU Title:" in dry_summary_msg
+    assert "EN Description Preview:" in dry_summary_msg
+    assert "RU Description Preview:" in dry_summary_msg
+    assert "bytes PNG" in dry_summary_msg
+    assert "https://plati.market/itm/" in dry_summary_msg
+
+    # Verify both dry-run listings persisted without digiseller_product_id=0 UNIQUE collision
+    async with db_setup() as session:
+        listings = (
+            await session.scalars(select(DigisellerListing).order_by(DigisellerListing.id.asc()))
+        ).all()
+        assert len(listings) == 2
+        assert len({row.digiseller_product_id for row in listings}) == 2
+
+
+async def test_approve_callback_blocked_when_panic_stop_active(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(db_setup)
+    async with db_setup() as session:
+        session.add(SystemSetting(key="PANIC_STOP", value="true"))
+
+    mock_digi = build_mock_digiseller()
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=1))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp_id}", update_id=2))  # type: ignore[arg-type]
+
+    mock_digi.create_uniquefixed_product.assert_not_awaited()
+    assert any("PANIC_STOP" in msg for msg in bot.sent_messages)
+
+    async with db_setup() as session:
+        opp = await session.get(MarketOpportunity, opp_id)
+        assert opp is not None
+        assert opp.status == OpportunityStatus.pending_approval.value
+        assert (await session.scalars(select(DigisellerListing))).all() == []
+
+
+async def test_confirm_pub_blocked_if_panic_stop_enabled_after_preview(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(db_setup, product_id="9NPANICAFTER1")
+    mock_digi = build_mock_digiseller()
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=1))  # type: ignore[arg-type]
+    assert "Draft Preview" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        session.add(SystemSetting(key="PANIC_STOP", value="true"))
+
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp_id}", update_id=2))  # type: ignore[arg-type]
+    mock_digi.create_uniquefixed_product.assert_not_awaited()
+    assert "PANIC_STOP" in bot.sent_messages[-1]
+
+
+# ------------------------------------------------------------------ #
+#  3. Custom Price Edit FSM Flow (Recalculation + <$3.50 Warning)      #
+# ------------------------------------------------------------------ #
+
+
+async def test_edit_price_recalculates_profit_warns_below_minimum_and_publishes_on_confirm(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    # Xbox cost = $20.00, funding_rate = 0.85 -> real cost = $17.00
+    # Custom price $20.50 -> net profit = 20.50 - 17.00 - (20.50 * 0.05 = 1.025) = 2.475 -> $2.48 (< $3.50!)
+    opp_id = await seed_game_and_opportunity(db_setup, sale_price=20.00, funding_rate=0.85)
+    mock_digi = build_mock_digiseller(product_id=999555)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    # Step 1: Click edit_price:{opp_id}
+    await dp.feed_update(bot, make_callback_update(f"edit_price:{opp_id}", update_id=1))  # type: ignore[arg-type]
+    assert "custom USD sell price" in bot.sent_messages[-1]
+
+    # Step 2: Admin sends custom price $20.50 -> expects $2.48 profit and < $3.50 WARNING
+    await dp.feed_update(bot, make_message_update("20.50", update_id=2))  # type: ignore[arg-type]
+    recalc_msg = bot.sent_messages[-1]
+    assert "$20.50" in recalc_msg
+    assert "$2.48" in recalc_msg
+    assert "WARNING" in recalc_msg
+    assert "$3.50" in recalc_msg
+
+    # Not yet published before confirmation
+    mock_digi.create_uniquefixed_product.assert_not_awaited()
+
+    # Step 3: Admin confirms via inline callback button
+    _, _, confirm_markup = bot.sent_payloads[-1]
+    assert confirm_markup is not None
+    confirm_cb = confirm_markup.inline_keyboard[0][0].callback_data
+    assert confirm_cb == f"confirm_price:{opp_id}:20.50"
+
+    await dp.feed_update(bot, make_callback_update(confirm_cb, update_id=3))  # type: ignore[arg-type]
+
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    assert Decimal(str(mock_digi.create_uniquefixed_product.await_args.kwargs["price_usd"])) == Decimal("20.50")
+
+    async with db_setup() as session:
+        opp = await session.get(MarketOpportunity, opp_id)
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.xbox_product_id == "9NBLGGH537BL")
+        )
+        assert opp is not None and opp.status == OpportunityStatus.published.value
+        assert opp.suggested_sell_price_usd == pytest.approx(20.50)
+        assert opp.expected_net_profit_usd == pytest.approx(2.48)
+        assert listing is not None and listing.current_price_usd == pytest.approx(20.50)
+
+
+# ------------------------------------------------------------------ #
+#  4. Ignore 7d & Reject Callbacks                                     #
+# ------------------------------------------------------------------ #
+
+
+async def test_ignore_7d_and_reject_callbacks_update_db_status(
+    db_setup, configured_settings
+):
+    opp1_id = await seed_game_and_opportunity(db_setup, product_id="9NIGNORE0001", title="Ignore Game")
+    opp2_id = await seed_game_and_opportunity(db_setup, product_id="9NREJECT0001", title="Reject Game")
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        enable_scheduler=False,
+    )
+
+    before = datetime.now(tz=timezone.utc)
+    await dp.feed_update(bot, make_callback_update(f"ignore7d:{opp1_id}", update_id=1))  # type: ignore[arg-type]
+    after = datetime.now(tz=timezone.utc)
+
+    await dp.feed_update(bot, make_callback_update(f"reject:{opp2_id}", update_id=2))  # type: ignore[arg-type]
+
+    async with db_setup() as session:
+        opp1 = await session.get(MarketOpportunity, opp1_id)
+        opp2 = await session.get(MarketOpportunity, opp2_id)
+        assert opp1 is not None
+        assert opp1.status == OpportunityStatus.ignored_until.value
+        assert opp1.ignored_until is not None
+        ignored_dt = (
+            opp1.ignored_until.replace(tzinfo=timezone.utc)
+            if opp1.ignored_until.tzinfo is None
+            else opp1.ignored_until
+        )
+        assert before + timedelta(days=7) - timedelta(seconds=5) <= ignored_dt <= after + timedelta(days=7) + timedelta(seconds=5)
+
+        assert opp2 is not None
+        assert opp2.status == OpportunityStatus.rejected.value
+
+
+# ------------------------------------------------------------------ #
+#  5. /scan Command Integration                                        #
+# ------------------------------------------------------------------ #
+
+
+async def test_scan_command_triggers_scanner_and_sends_deal_cards(
+    db_setup, configured_settings
+):
+    opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NSCAN000001",
+        title="Alan Wake 2",
+        edition="Standard",
+    )
+
+    async def fake_run_scan_cycle(session: AsyncSession, **_: Any) -> ScanResult:
+        opp = await session.get(MarketOpportunity, opp_id)
+        assert opp is not None
+        return ScanResult(
+            games_scanned=10,
+            games_upserted=8,
+            opportunities=[opp],
+        )
+
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock(side_effect=fake_run_scan_cycle)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        scanner_service=mock_scanner,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_message_update("/scan", update_id=1))  # type: ignore[arg-type]
+
+    mock_scanner.run_scan_cycle.assert_awaited_once()
+    # One deal card + one scan summary message
+    assert len(bot.sent_payloads) == 2
+    _, card_text, card_markup = bot.sent_payloads[0]
+    assert "Alan Wake 2" in card_text
+    assert "9NSCAN000001" in card_text
+    assert card_markup is not None
+    assert card_markup.inline_keyboard[0][0].callback_data == f"preview:{opp_id}"
+    assert "Deal cards sent (pending_approval): 1" in bot.sent_messages[-1]
+
+
+# ------------------------------------------------------------------ #
+#  6. BotScheduler Jobs & Lifecycle Hooks                              #
+# ------------------------------------------------------------------ #
+
+
+async def test_scheduler_lifecycle_hooks_register_and_toggle_apscheduler(
+    db_setup, configured_settings
+):
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        enable_scheduler=True,
+    )
+
+    scheduler: BotScheduler = dp["scheduler"]
+    assert isinstance(scheduler, BotScheduler)
+    assert scheduler.running is False
+    job_ids = {job.id for job in scheduler.scheduler.get_jobs()}
+    assert BotScheduler.JOB_SCAN_ID in job_ids
+    assert BotScheduler.JOB_HOURLY_ID in job_ids
+
+    await dp.emit_startup(bot=bot, dispatcher=dp, **dp.workflow_data)
+    assert scheduler.running is True
+
+    await dp.emit_shutdown(bot=bot, dispatcher=dp, **dp.workflow_data)
+    assert scheduler.running is False
+
+
+async def test_expiry_guard_job_pauses_expiring_listing_and_sends_urgent_alert(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+    sale_end = now + timedelta(hours=1)
+
+    async with db_setup() as session:
+        session.add(
+            XboxGame(
+                product_id="9NEXPIRING01",
+                title="Expiring Action Game",
+                edition="Standard",
+                us_list_price_usd=59.99,
+                us_sale_price_usd=19.99,
+                is_on_sale=True,
+                sale_end_at=sale_end,
+            )
+        )
+        await session.flush()
+        listing = DigisellerListing(
+            digiseller_product_id=55001,
+            xbox_product_id="9NEXPIRING01",
+            current_price_usd=26.90,
+            is_active=True,
+        )
+        session.add(listing)
+        await session.flush()
+        listing_id = listing.id
+
+    alert = ListingPauseAlert(
+        listing_id=listing_id,
+        digiseller_product_id=55001,
+        xbox_product_id="9NEXPIRING01",
+        title="Expiring Action Game",
+        reason="sale_expiring_soon",
+        detail="Sale ends in 60m (within 3h shutoff window)",
+        current_listing_price_usd=Decimal("26.90"),
+        current_xbox_cost_usd=Decimal("19.99"),
+        current_net_profit_usd=Decimal("8.56"),
+        sale_end_at=sale_end,
+    )
+
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock(
+        return_value=ScanResult(games_scanned=1, games_upserted=1, listings_to_pause=[alert])
+    )
+    mock_digi = build_mock_digiseller()
+    bot = RecordingBot()
+
+    sched = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        scanner_service=mock_scanner,
+        admin_id=ADMIN_ID,
+    )
+    result = await sched.run_market_scan_and_expiry_guard(now=now)
+    assert len(result.listings_to_pause) == 1
+
+    mock_digi.set_product_active.assert_awaited_once_with(55001, False)
+
+    async with db_setup() as session:
+        updated_listing = await session.get(DigisellerListing, listing_id)
+        assert updated_listing is not None
+        assert updated_listing.is_active is False
+
+    assert len(bot.sent_messages) == 1
+    urgent_msg = bot.sent_messages[0]
+    assert "URGENT LISTING PAUSED" in urgent_msg
+    assert "55001" in urgent_msg
+    assert "Expiring Action Game" in urgent_msg
+    assert "sale_expiring_soon" in urgent_msg
+
+
+async def test_low_balance_guard_and_quota_reset_hourly_job(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    now = datetime(2026, 11, 29, 22, 0, 0, tzinfo=timezone.utc)
+
+    async with db_setup() as session:
+        # Account 1: last gift 25h ago -> gifts_sent_24h=3 MUST reset to 0, balance $25 covers $20 game!
+        acc_reset = MSAccount(
+            email="reset@live.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="socks5://u:p@10.0.0.1:1080",
+            balance_usd=25.00,
+            funding_rate=0.85,
+            gifts_sent_24h=3,
+            gifts_sent_14d=4,
+            last_gift_at=now - timedelta(hours=25),
+            status=MSAccountStatus.active.value,
+        )
+        # Account 2: last gift 5h ago -> gifts_sent_24h=2 stays 2, balance $30 covers $20 but NOT $55!
+        acc_recent = MSAccount(
+            email="recent@live.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="socks5://u:p@10.0.0.2:1080",
+            balance_usd=30.00,
+            funding_rate=0.85,
+            gifts_sent_24h=2,
+            gifts_sent_14d=2,
+            last_gift_at=now - timedelta(hours=5),
+            status=MSAccountStatus.active.value,
+        )
+        session.add_all([acc_reset, acc_recent])
+
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NCHEAP00001",
+                    title="Affordable Indie",
+                    us_list_price_usd=29.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NEXPENSIVE1",
+                    title="Expensive AAA",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=55.00,
+                    is_on_sale=True,
+                ),
+            ]
+        )
+        await session.flush()
+
+        listing_cheap = DigisellerListing(
+            digiseller_product_id=66001,
+            xbox_product_id="9NCHEAP00001",
+            current_price_usd=25.00,
+            is_active=True,
+        )
+        listing_expensive = DigisellerListing(
+            digiseller_product_id=66002,
+            xbox_product_id="9NEXPENSIVE1",
+            current_price_usd=59.00,
+            is_active=True,
+        )
+        session.add_all([listing_cheap, listing_expensive])
+
+    mock_digi = build_mock_digiseller()
+    bot = RecordingBot()
+
+    sched = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        admin_id=ADMIN_ID,
+    )
+    summary = await sched.run_quota_reset_and_low_balance_guard(now=now)
+
+    assert summary["reset_count"] == 1
+    assert summary["checked_listings"] == 2
+    assert summary["paused_product_ids"] == [66002]
+    assert summary["failed_product_ids"] == []
+
+    # Only Expensive AAA (66002) should be paused; Affordable Indie (66001) remains active
+    mock_digi.set_product_active.assert_awaited_once_with(66002, False)
+
+    async with db_setup() as session:
+        acc1 = await session.scalar(select(MSAccount).where(MSAccount.email == "reset@live.com"))
+        acc2 = await session.scalar(select(MSAccount).where(MSAccount.email == "recent@live.com"))
+        assert acc1 is not None and acc1.gifts_sent_24h == 0
+        assert acc2 is not None and acc2.gifts_sent_24h == 2
+
+        l_cheap = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 66001)
+        )
+        l_exp = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 66002)
+        )
+        assert l_cheap is not None and l_cheap.is_active is True
+        assert l_exp is not None and l_exp.is_active is False
+
+    assert len(bot.sent_messages) == 1
+    alert_text = bot.sent_messages[0]
+    assert "LOW-BALANCE GUARD" in alert_text
+    assert "66002" in alert_text
+    assert "Expensive AAA" in alert_text
+    assert "$55.00" in alert_text
+
+
+async def test_non_admin_blocked_on_scan_and_deal_card_callbacks(
+    db_setup, configured_settings
+):
+    opp_id = await seed_game_and_opportunity(db_setup, product_id="9NSEC0000001")
+    mock_digi = build_mock_digiseller()
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock()
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        scanner_service=mock_scanner,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_message_update("/scan", user_id=NON_ADMIN_ID, update_id=1))  # type: ignore[arg-type]
+    for idx, cb in enumerate(
+        (
+            f"preview:{opp_id}",
+            f"approve:{opp_id}",
+            f"confirm_pub:{opp_id}",
+            f"draft_edit_price:{opp_id}",
+            f"draft_edit_title:{opp_id}",
+            f"draft_edit_desc:{opp_id}",
+            f"draft_cancel:{opp_id}",
+            f"edit_price:{opp_id}",
+            f"ignore7d:{opp_id}",
+            f"reject:{opp_id}",
+        ),
+        start=2,
+    ):
+        await dp.feed_update(
+            bot,  # type: ignore[arg-type]
+            make_callback_update(cb, user_id=NON_ADMIN_ID, update_id=idx),
+        )
+
+    assert bot.sent_messages == []
+    mock_scanner.run_scan_cycle.assert_not_awaited()
+    mock_digi.create_uniquefixed_product.assert_not_awaited()
+
+    async with db_setup() as session:
+        opp = await session.get(MarketOpportunity, opp_id)
+        assert opp is not None and opp.status == OpportunityStatus.pending_approval.value
+
+
+async def test_edit_price_profitable_custom_price_no_warning(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    # Xbox cost = $20.00, funding_rate = 0.85 -> real cost = $17.00
+    # Custom price = $30.00 -> net profit = 30.00 - 17.00 - 1.50 = $11.50 (>= $3.50)
+    opp_id = await seed_game_and_opportunity(db_setup, sale_price=20.00, funding_rate=0.85)
+    mock_digi = build_mock_digiseller(product_id=123456)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_callback_update(f"edit_price:{opp_id}", update_id=1))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("30.00", update_id=2))  # type: ignore[arg-type]
+    recalc_msg = bot.sent_messages[-1]
+    assert "$30.00" in recalc_msg
+    assert "$11.50" in recalc_msg
+    assert "WARNING" not in recalc_msg
+
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_callback_update(f"confirm_price:{opp_id}:30.00", update_id=3),
+    )
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+
+
+async def test_job1_respects_panic_stop_and_deduplicates_unchanged_deal_cards(
+    db_setup, configured_settings
+):
+    opp_id = await seed_game_and_opportunity(db_setup, product_id="9NJOB1000001", title="Job1 Game")
+
+    async def fake_scan(session: AsyncSession, **_: Any) -> ScanResult:
+        opp = await session.get(MarketOpportunity, opp_id)
+        assert opp is not None
+        return ScanResult(games_scanned=1, games_upserted=1, opportunities=[opp])
+
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock(side_effect=fake_scan)
+    bot = RecordingBot()
+
+    sched = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        scanner_service=mock_scanner,
+        admin_id=ADMIN_ID,
+    )
+
+    # First run: sends 1 Deal Card
+    await sched.run_market_scan_and_expiry_guard()
+    assert len(bot.sent_messages) == 1
+    assert "Job1 Game" in bot.sent_messages[0]
+
+    # Second run with identical unchanged price/profit: avoids duplicate spam
+    await sched.run_market_scan_and_expiry_guard()
+    assert len(bot.sent_messages) == 1
+
+    # Enable PANIC_STOP -> Job 1 skips scanning completely
+    async with db_setup() as session:
+        session.add(SystemSetting(key="PANIC_STOP", value="true"))
+    mock_scanner.run_scan_cycle.reset_mock()
+
+    res = await sched.run_market_scan_and_expiry_guard()
+    assert res.panic_stopped is True
+    mock_scanner.run_scan_cycle.assert_not_awaited()
+
+
+async def test_preview_and_publish_always_use_settings_portal_url_and_warn_on_example_com(
+    db_setup, configured_settings, monkeypatch
+):
+    from unittest.mock import patch
+    from src.modules.digiseller_client.listing_generator import generate_listing_copy
+    from src.modules.telegram_bot.deal_cards import publish_opportunity_listing
+
+    opp_id = await seed_game_and_opportunity(
+        db_setup, product_id="9NPORTAL0001", title="Portal URL Test Game"
+    )
+    bot = RecordingBot()
+    mock_digi = build_mock_digiseller(product_id=0)
+
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+
+    # 1. Real custom PORTAL_BASE_URL must flow verbatim to generate_listing_copy & never portal.example.com
+    monkeypatch.setattr(settings, "PORTAL_BASE_URL", "https://keys.realplati.shop")
+    seen_urls: list[str] = []
+
+    async def spy_copy(game_data, portal_url):
+        seen_urls.append(portal_url)
+        return await generate_listing_copy(game_data, portal_url)
+
+    with patch("src.modules.telegram_bot.deal_cards.generate_listing_copy", side_effect=spy_copy):
+        await dp.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=90))  # type: ignore[arg-type]
+
+    assert seen_urls == ["https://keys.realplati.shop"]
+    preview_text = bot.sent_messages[-1]
+    assert "https://keys.realplati.shop" in preview_text
+    assert "portal.example.com" not in preview_text
+    assert "example.com" not in preview_text
+
+    # 2. If PORTAL_BASE_URL contains example.com, emit an explicit admin warning in preview and DRY_RUN publish
+    monkeypatch.setattr(settings, "PORTAL_BASE_URL", "https://portal.example.com")
+    seen_urls.clear()
+    with patch("src.modules.telegram_bot.deal_cards.generate_listing_copy", side_effect=spy_copy):
+        await dp.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=91))  # type: ignore[arg-type]
+
+    assert seen_urls == ["https://portal.example.com"]
+    assert "WARNING" in bot.sent_messages[-1]
+    assert "example.com" in bot.sent_messages[-1]
+
+    ok, summary = await publish_opportunity_listing(
+        opp_id,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    assert ok is True
+    assert "WARNING" in summary
+    assert "example.com" in summary

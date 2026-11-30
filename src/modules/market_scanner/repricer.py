@@ -1,0 +1,572 @@
+"""
+src/modules/market_scanner/repricer.py
+======================================
+Smart Competitive Auto-Repricer with Mathematical Stop-Loss (Module A / C).
+
+Features:
+  - Pure ``compute_reprice_decision(...)`` using ``calculate_min_sell_price`` and
+    ``calculate_net_profit`` from ``src/core/pricing.py``.
+  - Never prices any listing below the exact stop-loss floor ensuring >=
+    ``MIN_NET_PROFIT_USD`` net profit after all WMT/Digiseller fees.
+  - Supports both competitive undercutting (``-$0.02`` by default) and upward
+    bounce-back price recovery when competitors raise prices or sell out.
+  - Excludes own ``DIGISELLER_SELLER_ID`` and out-of-stock listings.
+  - Applies bulk price updates via ``DigisellerClient.update_prices_bulk(...)``
+    (respecting ``DRY_RUN`` and ``PANIC_STOP``), and sends Telegram alerts with
+    an inline ``[⏸️ إيقاف الإعلان مؤقتاً]`` button whenever stop-loss is hit.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Literal, Optional, Sequence
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import settings
+from src.core.exceptions import PanicStopError
+from src.core.pricing import calculate_min_sell_price, calculate_net_profit
+from src.core.schemas import CompetitorListing
+from src.db.models import (
+    DigisellerListing,
+    MSAccount,
+    MSAccountStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+from src.modules.market_scanner.scanner_service import (
+    compute_effective_funding_rate,
+    is_panic_stopped,
+)
+
+_TWO_DP = Decimal("0.01")
+
+RepriceAction = Literal["undercut", "recover_up", "hold", "stop_loss"]
+
+
+def _d(value: int | float | str | Decimal) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _round2(value: Decimal) -> Decimal:
+    return value.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def _resolve_xbox_cost(game: XboxGame) -> Decimal:
+    raw = (
+        game.us_sale_price_usd
+        if game.is_on_sale and game.us_sale_price_usd is not None
+        else game.us_list_price_usd
+    )
+    return _round2(_d(raw))
+
+
+@dataclass(frozen=True, slots=True)
+class RepriceDecision:
+    """Result of evaluating one listing against the lowest active competitor."""
+
+    current_price_usd: Decimal
+    target_price_usd: Decimal
+    floor_price_usd: Decimal
+    lowest_competitor_usd: Optional[Decimal]
+    expected_net_profit_usd: Decimal
+    action: RepriceAction
+    stop_loss_hit: bool
+    should_update: bool
+    reason: str
+
+
+@dataclass(slots=True)
+class RepriceListingOutcome:
+    """Per-listing execution outcome inside a repricer cycle."""
+
+    listing_id: int
+    digiseller_product_id: int
+    xbox_product_id: str
+    title: str
+    xbox_us_price_usd: Decimal
+    funding_rate: Decimal
+    decision: RepriceDecision
+    competitor_product_id: Optional[int] = None
+    competitor_seller_name: Optional[str] = None
+    applied: bool = False
+
+
+@dataclass(slots=True)
+class RepriceRunResult:
+    """Aggregated summary of a ``RepricerService.run_reprice_cycle`` run."""
+
+    panic_stopped: bool = False
+    dry_run: bool = False
+    checked_count: int = 0
+    updated_count: int = 0
+    stop_loss_count: int = 0
+    outcomes: list[RepriceListingOutcome] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def compute_reprice_decision(
+    current_price_usd: int | float | str | Decimal,
+    xbox_us_price_usd: int | float | str | Decimal,
+    funding_rate: int | float | str | Decimal,
+    lowest_active_competitor_usd: Optional[int | float | str | Decimal],
+    min_profit_usd: int | float | str | Decimal,
+    total_fee_pct: int | float | str | Decimal,
+    undercut_usd: int | float | str | Decimal = Decimal("0.02"),
+    min_change_usd: int | float | str | Decimal = Decimal("0.02"),
+) -> RepriceDecision:
+    """
+    Compute the safe repricing decision for one active listing.
+
+    Guarantees ``target_price_usd >= floor_price_usd`` at all times using
+    ``calculate_min_sell_price`` from ``src/core/pricing.py``.
+    """
+    curr = _round2(_d(current_price_usd))
+    xbox_cost = _d(xbox_us_price_usd)
+    rate = _d(funding_rate)
+    min_prof = _d(min_profit_usd)
+    fee_pct = _d(total_fee_pct)
+    undercut = _round2(_d(undercut_usd))
+    min_change = _round2(_d(min_change_usd))
+
+    if curr < Decimal("0"):
+        raise ValueError(f"current_price_usd must be >= 0, got {curr}")
+    if undercut < Decimal("0"):
+        raise ValueError(f"undercut_usd must be >= 0, got {undercut}")
+    if min_change < Decimal("0"):
+        raise ValueError(f"min_change_usd must be >= 0, got {min_change}")
+
+    floor_price = calculate_min_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=rate,
+        min_profit_usd=min_prof,
+        total_fee_pct=fee_pct,
+    )
+
+    comp_price: Optional[Decimal] = None
+    stop_loss_hit = False
+
+    if lowest_active_competitor_usd is None:
+        if curr < floor_price:
+            target_price = floor_price
+            action: RepriceAction = "recover_up"
+            should_update = True
+            reason = "No active competitors; raising below-floor price to safe minimum."
+        else:
+            target_price = curr
+            action = "hold"
+            should_update = False
+            reason = "No active key competitors; holding current price."
+    else:
+        comp_price = _round2(_d(lowest_active_competitor_usd))
+        candidate = _round2(comp_price - undercut)
+
+        if candidate >= floor_price:
+            if curr < floor_price:
+                target_price = candidate
+                action = "recover_up"
+                should_update = True
+                reason = "Raising below-floor price to match market safely."
+            elif abs(candidate - curr) < min_change:
+                target_price = curr
+                action = "hold"
+                should_update = False
+                reason = "Price delta below REPRICER_MIN_CHANGE_USD; holding."
+            elif candidate < curr:
+                target_price = candidate
+                action = "undercut"
+                should_update = True
+                reason = f"Undercutting competitor (${comp_price:.2f}) by ${undercut:.2f}."
+            else:
+                target_price = candidate
+                action = "recover_up"
+                should_update = True
+                reason = f"Recovering price upward toward competitor (${comp_price:.2f} - ${undercut:.2f})."
+        else:
+            # Competitor breached our hard stop-loss floor — never sell at a loss
+            stop_loss_hit = True
+            target_price = floor_price
+            if curr < floor_price:
+                action = "recover_up"
+                should_update = True
+                reason = (
+                    f"Competitor (${comp_price:.2f}) below floor (${floor_price:.2f}); "
+                    "raising to stop-loss floor."
+                )
+            elif abs(curr - floor_price) < min_change:
+                action = "hold"
+                should_update = False
+                reason = (
+                    f"Competitor (${comp_price:.2f}) breached stop-loss floor (${floor_price:.2f}); "
+                    "already pinned at floor."
+                )
+            else:
+                action = "stop_loss"
+                should_update = True
+                reason = (
+                    f"Competitor (${comp_price:.2f}) breached stop-loss floor (${floor_price:.2f}); "
+                    "pinning to floor."
+                )
+
+    expected_profit = calculate_net_profit(
+        sell_price_usd=target_price,
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=rate,
+        total_fee_pct=fee_pct,
+    )
+
+    return RepriceDecision(
+        current_price_usd=curr,
+        target_price_usd=target_price,
+        floor_price_usd=floor_price,
+        lowest_competitor_usd=comp_price,
+        expected_net_profit_usd=expected_profit,
+        action=action,
+        stop_loss_hit=stop_loss_hit,
+        should_update=should_update,
+        reason=reason,
+    )
+
+
+def _is_eligible_competitor(
+    comp: CompetitorListing,
+    *,
+    own_product_id: int,
+    own_seller_id: int,
+) -> bool:
+    """Strictly exclude own seller/listing ID, out-of-stock, and invalid prices."""
+    if own_seller_id > 0 and comp.seller_id is not None and comp.seller_id == own_seller_id:
+        return False
+    if comp.product_id == own_product_id:
+        return False
+    if getattr(comp, "is_available", 1) in (0, "0", False):
+        return False
+    if getattr(comp, "in_stock", 1) in (0, "0", False):
+        return False
+    if comp.price_usd <= Decimal("0.00"):
+        return False
+    return True
+
+
+def build_reprice_alert_keyboard(
+    result: RepriceRunResult,
+) -> Optional[InlineKeyboardMarkup]:
+    """Attach inline ``[⏸️ إيقاف الإعلان مؤقتاً]`` buttons for any stop-loss alerts."""
+    stop_loss_items = [item for item in result.outcomes if item.decision.stop_loss_hit]
+    if not stop_loss_items:
+        return None
+
+    rows: list[list[InlineKeyboardButton]] = []
+    single = len(stop_loss_items) == 1
+    for item in stop_loss_items:
+        label = (
+            "⏸️ إيقاف الإعلان مؤقتاً"
+            if single
+            else f"⏸️ إيقاف الإعلان مؤقتاً (#{item.digiseller_product_id})"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"pause_listing:{item.listing_id}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_reprice_summary(result: RepriceRunResult) -> str:
+    """Format a concise bilingual Telegram summary of a repricing cycle."""
+    if result.panic_stopped:
+        return (
+            "⛔ PANIC_STOP is active — auto-repricer skipped.\n"
+            "الإيقاف الطارئ مفعل — تم إيقاف تحديث الأسعار."
+        )
+
+    mode_tag = " [DRY_RUN]" if result.dry_run else ""
+    lines = [
+        f"⚡ Auto-Repricer Summary{mode_tag} | ملخص تحديث الأسعار\n",
+        f"• Active listings checked: {result.checked_count}",
+        f"• Price updates {'simulated' if result.dry_run else 'applied'}: {result.updated_count}",
+        f"• Stop-loss floor alerts: {result.stop_loss_count}",
+    ]
+
+    changed = [item for item in result.outcomes if item.decision.should_update]
+    if changed:
+        lines.append("\n💱 Price Changes:")
+        for item in changed[:15]:
+            d = item.decision
+            arrow = "📉" if d.target_price_usd < d.current_price_usd else "📈"
+            if d.lowest_competitor_usd is not None:
+                comp_label = item.competitor_seller_name or (
+                    f"#{item.competitor_product_id}"
+                    if item.competitor_product_id is not None
+                    else "Competitor"
+                )
+                comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
+            else:
+                comp_str = "none"
+            lines.append(
+                f"  {arrow} #{item.digiseller_product_id} {item.title}\n"
+                f"    • Price: ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} [{d.action}]\n"
+                f"    • Competitor: {comp_str} | Hard Stop-Loss Floor: ${d.floor_price_usd:.2f} | "
+                f"Expected Net Profit: ${d.expected_net_profit_usd:.2f}"
+            )
+
+    stop_losses = [item for item in result.outcomes if item.decision.stop_loss_hit]
+    if stop_losses:
+        lines.append("\n🛑 STOP-LOSS ALERTS (Pinned at Floor) | تنبيه حد الخسارة:")
+        for item in stop_losses:
+            d = item.decision
+            if d.lowest_competitor_usd is not None:
+                comp_label = item.competitor_seller_name or (
+                    f"#{item.competitor_product_id}"
+                    if item.competitor_product_id is not None
+                    else "Competitor"
+                )
+                comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
+            else:
+                comp_str = "N/A"
+            lines.append(
+                f"  • #{item.digiseller_product_id} {item.title}\n"
+                f"    • Price: ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} | "
+                f"Competitor {comp_str} < Floor ${d.floor_price_usd:.2f} | "
+                f"Expected Net Profit: ${d.expected_net_profit_usd:.2f}"
+            )
+
+    if result.errors:
+        lines.append("\n⚠️ Errors:")
+        for err in result.errors[:5]:
+            lines.append(f"  • {err}")
+
+    return "\n".join(lines)
+
+
+async def _resolve_default_funding_rate(session: AsyncSession) -> Decimal:
+    setting = await session.get(SystemSetting, "DEFAULT_FUNDING_RATE")
+    if setting is not None:
+        try:
+            val = float(setting.value.strip())
+            if math.isfinite(val) and 0.0 < val <= 1.0:
+                return Decimal(str(val))
+        except ValueError:
+            pass
+    return settings.default_funding_rate_decimal
+
+
+class RepricerService:
+    """Competitive repricer with hard mathematical stop-loss protection."""
+
+    def __init__(
+        self,
+        *,
+        undercut_usd: Optional[Decimal] = None,
+        min_change_usd: Optional[Decimal] = None,
+        strategy: Literal["conservative_max", "weighted_avg"] = "conservative_max",
+    ) -> None:
+        self._undercut_usd = undercut_usd
+        self._min_change_usd = min_change_usd
+        self._strategy = strategy
+
+    async def run_reprice_cycle(
+        self,
+        session: AsyncSession,
+        plati_analyzer: PlatiAnalyzer,
+        digiseller_client: DigisellerClient,
+        bot: Any = None,
+        *,
+        admin_id: Optional[int] = None,
+        now: Optional[datetime] = None,
+        notify_on_no_changes: bool = False,
+        digiseller_product_ids: Optional[Sequence[int]] = None,
+    ) -> RepriceRunResult:
+        """
+        Evaluate active ``DigisellerListing`` rows (or only ``digiseller_product_ids``
+        when specified) against active Plati key competitors, push safe bulk price
+        updates, update DB in live mode, and send a Telegram notification to
+        ``TELEGRAM_ADMIN_ID`` whenever prices change or stop-loss is hit.
+        """
+        result = RepriceRunResult(dry_run=bool(settings.DRY_RUN))
+
+        if await is_panic_stopped(session):
+            logger.warning("RepricerService: PANIC_STOP is active — aborting cycle.")
+            result.panic_stopped = True
+            return result
+
+        now_utc = now if now is not None else datetime.now(tz=timezone.utc)
+        default_rate = await _resolve_default_funding_rate(session)
+        accounts = (
+            await session.scalars(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).all()
+
+        stmt = (
+            select(DigisellerListing, XboxGame)
+            .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .where(DigisellerListing.is_active.is_(True))
+        )
+        if digiseller_product_ids is not None:
+            target_ids = [int(pid) for pid in digiseller_product_ids]
+            if not target_ids:
+                return result
+            stmt = stmt.where(DigisellerListing.digiseller_product_id.in_(target_ids))
+
+        active_rows = (
+            await session.execute(stmt.order_by(DigisellerListing.id.asc()))
+        ).all()
+
+        result.checked_count = len(active_rows)
+        if not active_rows:
+            return result
+
+        undercut = (
+            self._undercut_usd
+            if self._undercut_usd is not None
+            else settings.repricer_undercut_decimal
+        )
+        min_change = (
+            self._min_change_usd
+            if self._min_change_usd is not None
+            else settings.repricer_min_change_decimal
+        )
+        min_profit = settings.min_net_profit_decimal
+        total_fee = settings.total_fee_decimal
+        own_seller_id = int(settings.DIGISELLER_SELLER_ID or 0)
+
+        prices_to_update: dict[int, Decimal] = {}
+        listing_by_digi_pid: dict[int, DigisellerListing] = {}
+        outcome_by_digi_pid: dict[int, RepriceListingOutcome] = {}
+
+        for listing, game in active_rows:
+            xbox_cost = _resolve_xbox_cost(game)
+            eff_rate = compute_effective_funding_rate(
+                accounts,
+                xbox_cost,
+                now=now_utc,
+                strategy=self._strategy,
+                default_rate=default_rate,
+            )
+
+            try:
+                raw_competitors = await plati_analyzer.find_key_competitors(
+                    game.title,
+                    edition=game.edition,
+                )
+            except Exception as exc:
+                logger.error(
+                    "Repricer failed fetching competitors for listing #{} ({}): {}",
+                    listing.digiseller_product_id,
+                    game.title,
+                    exc,
+                )
+                result.errors.append(
+                    f"#{listing.digiseller_product_id} ({game.title}): {exc}"
+                )
+                continue
+
+            filtered = [
+                comp
+                for comp in raw_competitors
+                if _is_eligible_competitor(
+                    comp,
+                    own_product_id=listing.digiseller_product_id,
+                    own_seller_id=own_seller_id,
+                )
+            ]
+            filtered.sort(key=lambda c: c.price_usd)
+            cheapest = filtered[0] if filtered else None
+
+            decision = compute_reprice_decision(
+                current_price_usd=listing.current_price_usd,
+                xbox_us_price_usd=xbox_cost,
+                funding_rate=eff_rate,
+                lowest_active_competitor_usd=(
+                    cheapest.price_usd if cheapest is not None else None
+                ),
+                min_profit_usd=min_profit,
+                total_fee_pct=total_fee,
+                undercut_usd=undercut,
+                min_change_usd=min_change,
+            )
+
+            comp_name: Optional[str] = None
+            if cheapest is not None:
+                raw_name = getattr(cheapest, "seller_name", None)
+                if raw_name and str(raw_name).strip():
+                    comp_name = str(raw_name).strip()
+                elif getattr(cheapest, "seller_id", None):
+                    comp_name = f"Seller #{cheapest.seller_id}"
+                else:
+                    comp_name = f"Product #{cheapest.product_id}"
+
+            outcome = RepriceListingOutcome(
+                listing_id=listing.id,
+                digiseller_product_id=listing.digiseller_product_id,
+                xbox_product_id=game.product_id,
+                title=game.title,
+                xbox_us_price_usd=xbox_cost,
+                funding_rate=eff_rate,
+                decision=decision,
+                competitor_product_id=(
+                    cheapest.product_id if cheapest is not None else None
+                ),
+                competitor_seller_name=comp_name,
+            )
+            result.outcomes.append(outcome)
+            if decision.stop_loss_hit:
+                result.stop_loss_count += 1
+
+            if decision.should_update:
+                prices_to_update[listing.digiseller_product_id] = decision.target_price_usd
+                listing_by_digi_pid[listing.digiseller_product_id] = listing
+                outcome_by_digi_pid[listing.digiseller_product_id] = outcome
+
+        if prices_to_update:
+            try:
+                await digiseller_client.update_prices_bulk(prices_to_update)
+            except PanicStopError:
+                result.panic_stopped = True
+                return result
+            except Exception as exc:
+                logger.error("Repricer bulk price update failed: {}", exc)
+                result.errors.append(f"Digiseller update_prices_bulk failed: {exc}")
+            else:
+                result.updated_count = len(prices_to_update)
+                for pid, target_price in prices_to_update.items():
+                    outcome_by_digi_pid[pid].applied = True
+                    if not settings.DRY_RUN:
+                        listing_by_digi_pid[pid].current_price_usd = float(target_price)
+                if not settings.DRY_RUN:
+                    await session.flush()
+
+        target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
+        should_notify = (
+            result.updated_count > 0
+            or result.stop_loss_count > 0
+            or bool(result.errors)
+            or notify_on_no_changes
+        )
+        if bot is not None and target_admin > 0 and should_notify:
+            from src.modules.telegram_bot._helpers import send_telegram_text
+
+            summary_text = format_reprice_summary(result)
+            markup = build_reprice_alert_keyboard(result)
+            await send_telegram_text(
+                bot,
+                target_admin,
+                summary_text,
+                reply_markup=markup,
+            )
+
+        return result

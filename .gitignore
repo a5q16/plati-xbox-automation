@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite3
+logs/
+ms_profiles/
+cloudflared.exe
+.vercel/
+

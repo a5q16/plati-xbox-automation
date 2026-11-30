@@ -1,0 +1,789 @@
+"""
+src/modules/digiseller_client/listing_generator.py
+==================================================
+Bilingual RU/EN SEO listing copy and cover-badge image generator for
+Digiseller 25-digit Xbox US Digital Key listings.
+
+- ``generate_listing_copy`` produces clean deterministic RU/EN copy by default
+  and optionally enhances it via an OpenAI-compatible chat completions API
+  when ``LLM_API_KEY`` is configured (falling back safely to templates on any
+  error).
+- ``generate_cover_image`` downloads ``cover_url`` (or renders a clean dark
+  Xbox-themed fallback canvas if ``None`` or offline) and composites crisp
+  marketplace badges (``"XBOX SERIES X|S"``, ``"25-DIGIT KEY"``,
+  ``"US • INSTANT"``), returning PNG bytes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import httpx
+from loguru import logger
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel
+
+from src.core.config import settings
+from src.core.schemas import XboxGameData
+
+COVER_BADGES: tuple[str, str, str] = (
+    "XBOX SERIES X|S",
+    "25-DIGIT KEY",
+    "US • INSTANT",
+)
+
+DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_LLM_MODEL = "gpt-4o-mini"
+DEFAULT_LLM_TIMEOUT_S = 15.0
+DEFAULT_COVER_TIMEOUT_S = 15.0
+DEFAULT_COVER_SIZE: tuple[int, int] = (800, 800)
+MAX_TITLE_LENGTH = 200
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+_BOLD_FONT_CANDIDATES: tuple[str, ...] = (
+    r"C:\Windows\Fonts\segoeuib.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+)
+
+_REGULAR_FONT_CANDIDATES: tuple[str, ...] = (
+    r"C:\Windows\Fonts\segoeui.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+)
+
+
+class ListingCopy(BaseModel):
+    """Bilingual RU/EN SEO-optimized title and description copy for Digiseller."""
+
+    title_ru: str
+    title_en: str
+    description_ru: str
+    description_en: str
+    used_llm: bool = False
+
+
+# ------------------------------------------------------------------ #
+#  Environment / .env resolution (without modifying src/core/config)   #
+# ------------------------------------------------------------------ #
+
+
+def _read_dotenv_file(path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE entries from a .env file."""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        else:
+            # Strip inline comments for unquoted values (e.g. KEY=val # comment)
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+        values[key] = val
+    return values
+
+
+def _resolve_env_setting(
+    key: str,
+    *,
+    default: str = "",
+    env_file: Path | None = None,
+) -> str:
+    """
+    Resolve an optional configuration value from:
+      1. ``settings`` attribute (if explicitly attached/monkeypatched)
+      2. ``os.environ`` (respecting empty-string overrides in tests)
+      3. ``.env`` file (explicit ``env_file``, CWD ``.env``, or repo root ``.env``)
+    """
+    attr_val = getattr(settings, key, None)
+    if attr_val is not None:
+        return str(attr_val).strip()
+
+    if key in os.environ:
+        return os.environ[key].strip()
+
+    candidate_files: list[Path] = []
+    if env_file is not None:
+        candidate_files.append(env_file)
+    else:
+        cwd_env = Path(".env")
+        root_env = _PROJECT_ROOT / ".env"
+        candidate_files.append(cwd_env)
+        if root_env.resolve() != cwd_env.resolve():
+            candidate_files.append(root_env)
+
+    for path in candidate_files:
+        parsed = _read_dotenv_file(path)
+        if key in parsed:
+            return parsed[key].strip()
+
+    return default
+
+
+# ------------------------------------------------------------------ #
+#  Listing Copy Generation (Templates + Optional OpenAI Endpoint)      #
+# ------------------------------------------------------------------ #
+
+
+def _format_display_title(title: str, edition: str | None) -> str:
+    """Combine game title and edition without duplicating an existing edition label."""
+    clean_title = " ".join(title.split()) or "Xbox Game"
+    if not edition:
+        return clean_title
+
+    clean_edition = " ".join(edition.split())
+    if not clean_edition:
+        return clean_title
+
+    if clean_edition.lower() in clean_title.lower():
+        return clean_title
+
+    edition_label = (
+        clean_edition if "edition" in clean_edition.lower() else f"{clean_edition} Edition"
+    )
+    return f"{clean_title} {edition_label}"
+
+
+def _truncate_title(text: str, max_length: int = MAX_TITLE_LENGTH) -> str:
+    """Trim SEO title cleanly to Digiseller length limits."""
+    clean = " ".join(text.split())
+    if len(clean) <= max_length:
+        return clean
+    clipped = clean[: max_length - 1].rsplit(" ", 1)[0].rstrip(" -|—/")
+    return f"{clipped}…" if clipped else clean[:max_length]
+
+
+def build_template_listing_copy(game: XboxGameData, portal_url: str) -> ListingCopy:
+    """Build deterministic, SEO-optimized RU + EN listing copy."""
+    clean_portal_url = portal_url.strip()
+    if not clean_portal_url:
+        raise ValueError("portal_url must not be empty")
+
+    display_name = _format_display_title(game.title, game.edition)
+
+    title_en = _truncate_title(
+        f"{display_name} — Xbox Series X|S / One 25-Digit Key (US) | Instant"
+    )
+    title_ru = _truncate_title(
+        f"{display_name} — Ключ 25 символов Xbox Series X|S / One (US) | Автовыдача"
+    )
+
+    description_en = (
+        f"🎮 {display_name} — Official 25-Digit Xbox Digital Key (US Region)\n\n"
+        "✅ Key Format: Official 25-digit Microsoft Store digital key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)\n"
+        "✅ Platform: Xbox Series X|S / Xbox One\n"
+        "✅ Region & Activation: United States (US) — requires a US VPN only during activation\n"
+        "✅ No Account Login Needed: We never ask for your password — activate directly on your own personal Microsoft / Xbox account\n"
+        f"⚡ Instant Delivery: Receive your key automatically 24/7 via our fulfillment portal right after payment:\n"
+        f"👉 {clean_portal_url}\n\n"
+        "📋 How to Redeem:\n"
+        f"1. Open your instant delivery link at {clean_portal_url} immediately after purchase.\n"
+        "2. Connect to a US VPN server (needed only at the moment of redemption).\n"
+        "3. Visit https://redeem.microsoft.com, sign in to your own Microsoft account, and enter the 25-digit key.\n"
+        "4. Turn off VPN after activation — the game stays bound to your account permanently and works worldwide.\n\n"
+        "💬 Support: Need help? Message us anytime in the order chat."
+    )
+
+    description_ru = (
+        f"🎮 {display_name} — Официальный 25-значный цифровой ключ Xbox (Регион US)\n\n"
+        "✅ Формат товара: Официальный 25-значный цифровой ключ Microsoft Store (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)\n"
+        "✅ Платформа: Xbox Series X|S / Xbox One\n"
+        "✅ Регион активации: США (US) — для активации требуется US VPN (только на момент погашения ключа)\n"
+        "✅ Без входа в аккаунт: Логин и пароль от вашего аккаунта НЕ требуются — активация выполняется самостоятельно на ваш личный аккаунт Xbox / Microsoft\n"
+        "⚡ Мгновенная доставка: Автоматическая выдача ключа 24/7 через портал доставки сразу после оплаты:\n"
+        f"👉 {clean_portal_url}\n\n"
+        "📋 Инструкция по активации:\n"
+        f"1. После оплаты сразу получите ваш 25-значный ключ на портале доставки: {clean_portal_url}\n"
+        "2. Включите VPN с регионом США (US) — он нужен только на время активации.\n"
+        "3. Перейдите на https://redeem.microsoft.com, войдите в свой личный аккаунт Microsoft и введите полученный 25-значный код.\n"
+        "4. После успешной активации отключите VPN — игра навсегда привязывается к вашей библиотеке и работает без ограничений.\n\n"
+        "💬 Поддержка: Если возникнут вопросы, напишите нам в чат заказа."
+    )
+
+    return ListingCopy(
+        title_ru=title_ru,
+        title_en=title_en,
+        description_ru=description_ru,
+        description_en=description_en,
+        used_llm=False,
+    )
+
+
+def _build_chat_completions_url(base_url: str) -> str:
+    clean = base_url.strip().rstrip("/") or DEFAULT_LLM_BASE_URL
+    if clean.endswith("/chat/completions"):
+        return clean
+    return f"{clean}/chat/completions"
+
+
+def _strip_markdown_fences(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s*```$", "", stripped)
+    return stripped.strip()
+
+
+def _parse_llm_response(raw_content: str, *, portal_url: str) -> ListingCopy:
+    cleaned = _strip_markdown_fences(raw_content)
+    payload = json.loads(cleaned)
+    if not isinstance(payload, dict):
+        raise ValueError("LLM JSON response is not an object")
+
+    fields: dict[str, str] = {}
+    for field in ("title_ru", "title_en", "description_ru", "description_en"):
+        val = payload.get(field)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"LLM response missing non-empty '{field}'")
+        fields[field] = val.strip()
+
+    if portal_url not in fields["description_en"]:
+        fields["description_en"] = (
+            f"{fields['description_en']}\n\n⚡ Instant Delivery Portal: {portal_url}"
+        )
+    if portal_url not in fields["description_ru"]:
+        fields["description_ru"] = (
+            f"{fields['description_ru']}\n\n⚡ Портал мгновенной выдачи: {portal_url}"
+        )
+
+    return ListingCopy(
+        title_ru=_truncate_title(fields["title_ru"]),
+        title_en=_truncate_title(fields["title_en"]),
+        description_ru=fields["description_ru"],
+        description_en=fields["description_en"],
+        used_llm=True,
+    )
+
+
+async def _request_llm_copy(
+    game: XboxGameData,
+    portal_url: str,
+    *,
+    api_key: str,
+    base_url: str,
+    model: str,
+    http: httpx.AsyncClient,
+) -> ListingCopy:
+    display_name = _format_display_title(game.title, game.edition)
+    url = _build_chat_completions_url(base_url)
+
+    system_prompt = (
+        "You write high-converting, SEO-optimized Plati.market / Digiseller marketplace "
+        "listings for official 25-digit Xbox US digital game keys. "
+        "Return ONLY valid JSON with exact keys: "
+        '"title_ru", "title_en", "description_ru", "description_en". '
+        "Every description MUST clearly mention: "
+        "(1) 25-digit Xbox Series X|S / Xbox One digital key, "
+        "(2) instant delivery via the exact portal URL provided, "
+        "(3) US region / US VPN required only during activation, "
+        "(4) no account login or password needed."
+    )
+    user_prompt = (
+        f"Game: {display_name}\n"
+        f"Product ID: {game.product_id}\n"
+        f"Edition: {game.edition or 'Standard'}\n"
+        f"Delivery Portal URL: {portal_url}\n"
+        "Keep titles concise (under 140 chars) and SEO-rich in both Russian and English."
+    )
+
+    response = await http.post(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        json={
+            "model": model,
+            "temperature": 0.4,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        },
+        timeout=DEFAULT_LLM_TIMEOUT_S,
+    )
+    response.raise_for_status()
+    data: Any = response.json()
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("LLM response missing choices")
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("LLM response missing message content")
+
+    return _parse_llm_response(content, portal_url=portal_url)
+
+
+async def generate_listing_copy(
+    game: XboxGameData,
+    portal_url: str,
+    *,
+    httpx_client: httpx.AsyncClient | None = None,
+    env_file: Path | None = None,
+) -> ListingCopy:
+    """
+    Generate bilingual RU/EN SEO-optimized listing copy for a 25-digit Xbox US key.
+
+    Uses deterministic RU/EN templates by default. If ``LLM_API_KEY`` is set
+    in ``.env`` / environment, calls an OpenAI-compatible chat completions endpoint
+    and falls back safely to the deterministic template on any error.
+    """
+    fallback = build_template_listing_copy(game, portal_url)
+    api_key = _resolve_env_setting("LLM_API_KEY", env_file=env_file)
+    if not api_key:
+        return fallback
+
+    base_url = _resolve_env_setting(
+        "LLM_BASE_URL", default=DEFAULT_LLM_BASE_URL, env_file=env_file
+    ) or DEFAULT_LLM_BASE_URL
+    model = _resolve_env_setting(
+        "LLM_MODEL", default=DEFAULT_LLM_MODEL, env_file=env_file
+    ) or DEFAULT_LLM_MODEL
+
+    try:
+        if httpx_client is not None:
+            return await _request_llm_copy(
+                game,
+                portal_url.strip(),
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                http=httpx_client,
+            )
+        async with httpx.AsyncClient(follow_redirects=True) as managed_client:
+            return await _request_llm_copy(
+                game,
+                portal_url.strip(),
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                http=managed_client,
+            )
+    except Exception as exc:
+        logger.warning(
+            "LLM listing copy generation failed for {title} ({err}); falling back to template",
+            title=game.title,
+            err=exc,
+        )
+        return fallback
+
+
+# ------------------------------------------------------------------ #
+#  Cover Image Generation (Pillow + Async Download / Dark Fallback)    #
+# ------------------------------------------------------------------ #
+
+
+def _load_font(size: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = _BOLD_FONT_CANDIDATES if bold else _REGULAR_FONT_CANDIDATES
+    for font_path in candidates:
+        if Path(font_path).is_file():
+            try:
+                return ImageFont.truetype(font_path, size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _create_vertical_gradient(
+    width: int,
+    height: int,
+    top_rgba: tuple[int, int, int, int],
+    bottom_rgba: tuple[int, int, int, int],
+) -> Image.Image:
+    strip = Image.new("RGBA", (1, height))
+    denom = max(height - 1, 1)
+    pixels = [
+        tuple(
+            int(top_rgba[ch] + (bottom_rgba[ch] - top_rgba[ch]) * y / denom)
+            for ch in range(4)
+        )
+        for y in range(height)
+    ]
+    strip.putdata(pixels)
+    return strip.resize((width, height), Image.Resampling.BILINEAR)
+
+
+def _measure_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> tuple[int, int, int, int]:
+    return draw.textbbox((0, 0), text, font=font)
+
+
+def _wrap_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 3,
+) -> list[str]:
+    words = text.split()
+    if not words:
+        return ["Xbox Digital Key"]
+
+    lines: list[str] = []
+    current = ""
+    truncated = False
+
+    for idx, word in enumerate(words):
+        candidate = f"{current} {word}".strip() if current else word
+        bbox = _measure_text(draw, candidate, font)
+        if bbox[2] - bbox[0] <= max_width:
+            current = candidate
+            continue
+
+        if current:
+            lines.append(current)
+            current = ""
+            if len(lines) >= max_lines:
+                truncated = True
+                break
+
+        word_bbox = _measure_text(draw, word, font)
+        if word_bbox[2] - word_bbox[0] <= max_width:
+            current = word
+        else:
+            chunk = ""
+            for ch_idx, ch in enumerate(word):
+                test_chunk = chunk + ch
+                ch_bbox = _measure_text(draw, test_chunk, font)
+                if ch_bbox[2] - ch_bbox[0] <= max_width or not chunk:
+                    chunk = test_chunk
+                else:
+                    lines.append(chunk)
+                    chunk = ch
+                    if len(lines) >= max_lines:
+                        truncated = ch_idx < len(word) or idx < len(words) - 1
+                        chunk = ""
+                        break
+            current = chunk
+            if truncated:
+                break
+
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    elif current and len(lines) >= max_lines:
+        truncated = True
+
+    if truncated and lines:
+        last = lines[-1]
+        while last:
+            ebbox = _measure_text(draw, f"{last}…", font)
+            if ebbox[2] - ebbox[0] <= max_width:
+                break
+            last = last[:-1].rstrip()
+        lines[-1] = f"{last}…" if last else "…"
+
+    return lines[:max_lines]
+
+
+def _build_fallback_background(
+    size: tuple[int, int],
+    title: str,
+    edition: str | None,
+) -> Image.Image:
+    width, height = size
+    canvas = _create_vertical_gradient(
+        width,
+        height,
+        top_rgba=(11, 16, 22, 255),
+        bottom_rgba=(16, 40, 26, 255),
+    )
+
+    overlay = Image.new("RGBA", size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+
+    # Subtle geometric Xbox-green glow & framing lines
+    odraw.ellipse(
+        (int(width * 0.12), int(height * 0.14), int(width * 0.88), int(height * 0.86)),
+        fill=(16, 124, 16, 42),
+    )
+    odraw.rectangle((0, 0, width, 8), fill=(16, 124, 16, 255))
+    odraw.rectangle((0, height - 8, width, height), fill=(16, 124, 16, 255))
+    canvas = Image.alpha_composite(canvas, overlay)
+
+    draw = ImageDraw.Draw(canvas)
+    clean_title = " ".join(title.split()) or "Xbox Digital Game"
+    title_font_size = max(34, int(width * 0.068))
+    if len(clean_title) > 28:
+        title_font_size = max(30, int(width * 0.056))
+    title_font = _load_font(title_font_size, bold=True)
+
+    max_text_width = int(width * 0.82)
+    lines = _wrap_text(draw, clean_title, title_font, max_text_width, max_lines=3)
+    line_heights = []
+    for line in lines:
+        bbox = _measure_text(draw, line, title_font)
+        line_heights.append(bbox[3] - bbox[1])
+    line_gap = max(12, int(title_font_size * 0.25))
+    total_text_h = sum(line_heights) + line_gap * max(len(lines) - 1, 0)
+
+    y_cursor = int(height * 0.44 - total_text_h / 2)
+    for line, line_h in zip(lines, line_heights, strict=True):
+        bbox = _measure_text(draw, line, title_font)
+        line_w = bbox[2] - bbox[0]
+        x = int((width - line_w) / 2 - bbox[0])
+        y = y_cursor - bbox[1]
+        draw.text((x, y), line, font=title_font, fill=(245, 248, 250, 255))
+        y_cursor += line_h + line_gap
+
+    subtitle = "DIGITAL LICENSE • MICROSOFT STORE US"
+    if edition and edition.strip():
+        ed_clean = " ".join(edition.split()).upper()
+        if "EDITION" not in ed_clean:
+            ed_clean = f"{ed_clean} EDITION"
+        subtitle = f"{ed_clean} • MICROSOFT STORE US"
+
+    sub_font = _load_font(max(18, int(width * 0.026)), bold=True)
+    sub_bbox = _measure_text(draw, subtitle, sub_font)
+    sub_w = sub_bbox[2] - sub_bbox[0]
+    sub_x = int((width - sub_w) / 2 - sub_bbox[0])
+    sub_y = y_cursor + 18 - sub_bbox[1]
+    draw.text((sub_x, sub_y), subtitle, font=sub_font, fill=(134, 239, 172, 235))
+
+    return canvas
+
+
+def _apply_edge_scrims(canvas: Image.Image) -> Image.Image:
+    width, height = canvas.size
+    top_h = max(120, int(height * 0.19))
+    bottom_h = max(140, int(height * 0.23))
+
+    top_scrim = _create_vertical_gradient(width, top_h, (8, 12, 16, 200), (8, 12, 16, 0))
+    bottom_scrim = _create_vertical_gradient(width, bottom_h, (8, 12, 16, 0), (8, 12, 16, 225))
+
+    scrim_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    scrim_layer.paste(top_scrim, (0, 0))
+    scrim_layer.paste(bottom_scrim, (0, height - bottom_h))
+    return Image.alpha_composite(canvas, scrim_layer)
+
+
+def _draw_pill_badge(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    *,
+    x: int,
+    y: int,
+    fill: tuple[int, int, int, int],
+    outline: tuple[int, int, int, int],
+    text_color: tuple[int, int, int, int],
+    align_right: bool = False,
+    align_bottom: bool = False,
+    pad_x: int = 20,
+    pad_y: int = 12,
+    radius: int = 12,
+) -> None:
+    bbox = _measure_text(draw, text, font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+    box_w = text_w + pad_x * 2
+    box_h = text_h + pad_y * 2
+
+    left = x - box_w if align_right else x
+    top = y - box_h if align_bottom else y
+    right = left + box_w
+    bottom = top + box_h
+
+    draw.rounded_rectangle(
+        (left, top, right, bottom),
+        radius=radius,
+        fill=fill,
+        outline=outline,
+        width=2,
+    )
+
+    text_x = left + pad_x - bbox[0]
+    text_y = top + pad_y - bbox[1]
+    draw.text((text_x, text_y), text, font=font, fill=text_color)
+
+
+def render_cover_image(
+    base_image_bytes: bytes | None,
+    title: str,
+    edition: str | None = None,
+    *,
+    size: tuple[int, int] = DEFAULT_COVER_SIZE,
+) -> bytes:
+    """
+    Composite crisp Xbox key badges onto downloaded cover art (or a dark fallback).
+
+    Badges overlaid:
+      - ``"XBOX SERIES X|S"`` (top-left)
+      - ``"25-DIGIT KEY"`` (bottom-left)
+      - ``"US • INSTANT"`` (bottom-right)
+      - Optional edition pill (top-right, when ``edition`` is non-empty)
+    """
+    canvas: Image.Image | None = None
+    if base_image_bytes:
+        try:
+            with Image.open(BytesIO(base_image_bytes)) as src:
+                oriented = ImageOps.exif_transpose(src)
+                fitted = ImageOps.fit(
+                    oriented.convert("RGBA"),
+                    size,
+                    method=Image.Resampling.LANCZOS,
+                )
+            canvas = _apply_edge_scrims(fitted)
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            logger.warning("Invalid cover image bytes ({err}); using dark fallback", err=exc)
+            canvas = None
+
+    if canvas is None:
+        canvas = _build_fallback_background(size, title, edition)
+
+    width, height = canvas.size
+    margin = max(24, int(width * 0.038))
+    badge_font = _load_font(max(20, int(width * 0.03)), bold=True)
+    small_font = _load_font(max(18, int(width * 0.025)), bold=True)
+
+    badge_layer = Image.new("RGBA", size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(badge_layer)
+
+    # Top-left: XBOX SERIES X|S
+    _draw_pill_badge(
+        draw,
+        COVER_BADGES[0],
+        badge_font,
+        x=margin,
+        y=margin,
+        fill=(16, 124, 16, 240),
+        outline=(134, 239, 172, 230),
+        text_color=(255, 255, 255, 255),
+    )
+
+    # Top-right (optional): Edition pill
+    if edition and edition.strip():
+        ed_text = " ".join(edition.split()).upper()
+        if "EDITION" not in ed_text:
+            ed_text = f"{ed_text} EDITION"
+        _draw_pill_badge(
+            draw,
+            ed_text,
+            small_font,
+            x=width - margin,
+            y=margin,
+            fill=(17, 24, 39, 230),
+            outline=(245, 158, 11, 235),
+            text_color=(253, 230, 138, 255),
+            align_right=True,
+        )
+
+    # Bottom-left: 25-DIGIT KEY
+    _draw_pill_badge(
+        draw,
+        COVER_BADGES[1],
+        badge_font,
+        x=margin,
+        y=height - margin,
+        fill=(15, 23, 42, 238),
+        outline=(56, 189, 248, 225),
+        text_color=(248, 250, 252, 255),
+        align_bottom=True,
+    )
+
+    # Bottom-right: US • INSTANT
+    _draw_pill_badge(
+        draw,
+        COVER_BADGES[2],
+        badge_font,
+        x=width - margin,
+        y=height - margin,
+        fill=(22, 163, 74, 242),
+        outline=(187, 247, 208, 235),
+        text_color=(255, 255, 255, 255),
+        align_right=True,
+        align_bottom=True,
+    )
+
+    composed = Image.alpha_composite(canvas, badge_layer).convert("RGB")
+    buf = BytesIO()
+    composed.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+async def _download_cover_bytes(
+    cover_url: str,
+    *,
+    http: httpx.AsyncClient,
+) -> bytes | None:
+    try:
+        response = await http.get(cover_url, timeout=DEFAULT_COVER_TIMEOUT_S)
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Cover image download failed for {url} ({err}); using fallback",
+            url=cover_url,
+            err=exc,
+        )
+        return None
+
+    if response.status_code >= 400 or not response.content:
+        logger.warning(
+            "Cover image HTTP {status} for {url}; using fallback",
+            status=response.status_code,
+            url=cover_url,
+        )
+        return None
+    return response.content
+
+
+async def generate_cover_image(
+    cover_url: str | None,
+    title: str,
+    edition: str | None = None,
+    *,
+    httpx_client: httpx.AsyncClient | None = None,
+    size: tuple[int, int] = DEFAULT_COVER_SIZE,
+) -> bytes:
+    """
+    Download ``cover_url`` (or render a clean dark fallback if ``None`` or offline)
+    and overlay crisp marketplace badges, returning PNG bytes.
+    """
+    clean_url = cover_url.strip() if cover_url else ""
+    base_bytes: bytes | None = None
+
+    if clean_url:
+        if httpx_client is not None:
+            base_bytes = await _download_cover_bytes(clean_url, http=httpx_client)
+        else:
+            async with httpx.AsyncClient(follow_redirects=True) as managed_client:
+                base_bytes = await _download_cover_bytes(clean_url, http=managed_client)
+
+    return render_cover_image(base_bytes, title, edition, size=size)

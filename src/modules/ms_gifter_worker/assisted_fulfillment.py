@@ -1,0 +1,1265 @@
+"""
+src/modules/ms_gifter_worker/assisted_fulfillment.py
+====================================================
+Assisted Manual Fulfillment + Outlook OAuth2 Auto-Capture workflow (Module E).
+
+Replaces full Playwright auto-purchasing with a safer, ban-free workflow:
+  1. ``dispatch_assisted_order`` locks the Order, verifies idempotency and
+     PANIC_STOP, selects the safest MSAccount via ``select_best_ms_account()``,
+     and sends an interactive Admin Fulfillment Card to Telegram with
+     tap-to-copy account credentials and direct Xbox US Store link.
+  2. Inline Telegram callbacks let the admin:
+       - Auto-pull the 25-char Xbox gift key from Outlook OAuth2 (up to 3m / 10s)
+       - Paste the 25-char key manually via FSM
+       - Fetch the latest Microsoft login security OTP via Outlook OAuth2
+       - Switch to the next eligible MSAccount and refresh the card
+  3. ``complete_order_delivery`` atomically persists the delivered key, updates
+     MSAccount balance & 24h/14d quotas, posts the key + bilingual RU/EN review
+     bonus invitation to Digiseller order chat, and confirms to admin.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import time
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, AsyncGenerator, Awaitable, Callable, Optional
+
+import httpx
+from aiogram import F, Router
+from aiogram.filters import BaseFilter, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.methods import SendMessage
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    TelegramObject,
+    Update,
+)
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import settings
+from src.core.exceptions import (
+    OrderAlreadyProcessedError,
+    OrderNotFoundError,
+    PanicStopError,
+)
+from src.core.pricing import select_best_ms_account
+from src.db.models import (
+    MSAccount,
+    MSAccountStatus,
+    Order,
+    OrderStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.db.session import get_session
+from src.modules.digiseller_client.auth import DigisellerAuth
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.ms_gifter_worker.account_parser import (
+    decrypt_account_password,
+    decrypt_account_secret,
+    is_direct_proxy_url,
+)
+from src.modules.ms_gifter_worker.outlook_oauth import (
+    DEFAULT_LOOKBACK_MINUTES,
+    OutlookOAuthReader,
+    XBOX_KEY_FULL_RE,
+)
+
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+_TWO_DP = Decimal("0.01")
+XBOX_STORE_URL_TEMPLATE = "https://www.xbox.com/en-US/games/store/-/{product_id}"
+MS_ORDER_HISTORY_URL = "https://account.microsoft.com/billing/orders"
+DEFAULT_PULL_TIMEOUT_SECONDS = 180.0
+DEFAULT_PULL_INTERVAL_SECONDS = 10.0
+
+_ACTIVE_PULL_ORDERS: set[int] = set()
+
+
+class FulfillmentStates(StatesGroup):
+    """FSM states for assisted order fulfillment."""
+
+    waiting_for_manual_code = State()
+
+
+class _AdminOnlyFilter(BaseFilter):
+    """Router filter ensuring only ``TELEGRAM_ADMIN_ID`` matches."""
+
+    def __init__(self, admin_id: Optional[int] = None) -> None:
+        self._admin_id = admin_id
+
+    async def __call__(self, event: TelegramObject) -> bool:
+        expected_id = settings.TELEGRAM_ADMIN_ID if self._admin_id is None else self._admin_id
+        target: Any = event.event if isinstance(event, Update) else event
+        from_user = getattr(target, "from_user", None) if target is not None else None
+        user_id = getattr(from_user, "id", None) if from_user is not None else None
+        return (
+            isinstance(user_id, int)
+            and not isinstance(user_id, bool)
+            and expected_id > 0
+            and user_id == expected_id
+        )
+
+
+def resolve_session_factory(session_factory: Optional[SessionFactory]) -> SessionFactory:
+    return session_factory if session_factory is not None else get_session
+
+
+async def is_panic_stopped(session: AsyncSession) -> bool:
+    setting = await session.get(SystemSetting, "PANIC_STOP")
+    return setting is not None and setting.value.strip().lower() == "true"
+
+
+@asynccontextmanager
+async def resolve_digiseller_client(
+    digiseller_client: Optional[DigisellerClient],
+    session_factory: SessionFactory,
+) -> AsyncGenerator[DigisellerClient, None]:
+    if digiseller_client is not None:
+        yield digiseller_client
+        return
+
+    async def _panic_checker() -> bool:
+        async with session_factory() as session:
+            return await is_panic_stopped(session)
+
+    auth = DigisellerAuth(settings.DIGISELLER_SELLER_ID, settings.DIGISELLER_API_KEY)
+    async with httpx.AsyncClient(timeout=20.0) as http:
+        yield DigisellerClient(auth, http, panic_checker=_panic_checker)
+
+
+# ------------------------------------------------------------------ #
+#  Helpers & Formatting                                                #
+# ------------------------------------------------------------------ #
+
+
+def _d2(value: Any) -> Decimal:
+    return Decimal(str(value)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def _resolve_xbox_price(game: Optional[XboxGame], fallback_sell_price: float = 0.0) -> Decimal:
+    if game is None:
+        return _d2(fallback_sell_price)
+    if game.is_on_sale and game.us_sale_price_usd is not None:
+        return _d2(game.us_sale_price_usd)
+    return _d2(game.us_list_price_usd)
+
+
+def normalize_and_validate_xbox_key(raw_key: str) -> str:
+    """Normalize and strictly validate a 25-character Xbox redemption key."""
+    normalized = raw_key.strip().upper()
+    if not XBOX_KEY_FULL_RE.fullmatch(normalized):
+        raise ValueError(
+            "Invalid Xbox key format. Expected XXXXX-XXXXX-XXXXX-XXXXX-XXXXX (25 alphanumeric chars)."
+        )
+    return normalized
+
+
+def build_xbox_store_url(xbox_product_id: str) -> str:
+    return XBOX_STORE_URL_TEMPLATE.format(product_id=xbox_product_id.strip())
+
+
+def _get_account_auth_type(
+    account: MSAccount,
+    *,
+    encryption_key: Optional[bytes] = None,
+) -> str:
+    try:
+        payload = decrypt_account_secret(account, key=encryption_key)
+        return str(payload.get("type") or "unknown")
+    except Exception:
+        return "unknown"
+
+
+def _is_manual_account(
+    account: MSAccount,
+    *,
+    encryption_key: Optional[bytes] = None,
+) -> bool:
+    return _get_account_auth_type(account, encryption_key=encryption_key) == "manual"
+
+
+def build_fulfillment_keyboard(
+    order_id: int,
+    account_id: int,
+    *,
+    xbox_product_id: Optional[str] = None,
+    is_manual: Optional[bool] = None,
+    auth_type: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    """
+    Build the mobile-first inline keyboard for an Admin Fulfillment Card:
+      - Top direct URL buttons: Xbox US Store + Microsoft Order History
+      - Primary actions for all accounts: manual code entry & switch account
+      - Secondary Outlook OAuth2 actions: only when account auth_type == 'outlook_oauth2'
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if xbox_product_id and xbox_product_id.strip():
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🎮 فتح صفحة اللعبة على Xbox US",
+                    url=build_xbox_store_url(xbox_product_id),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🧾 فتح Order History لنسخ الكود",
+                url=MS_ORDER_HISTORY_URL,
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✍️ إدخال الكود يدوياً",
+                callback_data=f"manual_code:{order_id}",
+            ),
+            InlineKeyboardButton(
+                text="🔄 تبديل الحساب",
+                callback_data=f"switch_acc:{order_id}",
+            ),
+        ]
+    )
+
+    if auth_type is not None:
+        show_oauth = auth_type == "outlook_oauth2"
+    elif is_manual is not None:
+        show_oauth = not is_manual
+    else:
+        show_oauth = True
+
+    if show_oauth:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📡 سحب الكود تلقائياً من Outlook",
+                    callback_data=f"pull_code:{order_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🔐 كود تحقق الدخول",
+                    callback_data=f"get_otp:{account_id}",
+                ),
+            ]
+        )
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_fulfillment_card(
+    *,
+    order: Order,
+    game: XboxGame,
+    account: MSAccount,
+    xbox_price_usd: Decimal,
+    decrypted_password: str,
+    is_manual: Optional[bool] = None,
+) -> str:
+    """Render the HTML-formatted Admin Fulfillment Card with tap-to-copy credentials."""
+    store_url = build_xbox_store_url(order.xbox_product_id)
+    mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
+    edition_label = f" ({html.escape(game.edition)})" if game.edition else ""
+    manual_mode = _is_manual_account(account) if is_manual is None else is_manual
+
+    extra_account_lines: list[str] = []
+    if manual_mode:
+        extra_account_lines.append(
+            "🔐 <b>Auth Mode:</b> Manual (بدون Outlook OAuth — أدخل الكود يدوياً بعد الشراء)"
+        )
+    if is_direct_proxy_url(account.proxy_url):
+        extra_account_lines.append("🌐 <b>Proxy:</b> Direct / Manual (بدون بروكسي)")
+    extra_block = (
+        ("\n" + "\n".join(extra_account_lines)) if extra_account_lines else ""
+    )
+
+    return (
+        f"🎁 <b>Order Fulfillment Card #{order.id}{mode_tag} | بطاقة تنفيذ الطلب</b>\n\n"
+        f"🧾 <b>Order ID:</b> #{order.id}\n"
+        f"📄 <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
+        f"🎮 <b>Game:</b> {html.escape(game.title)}{edition_label}\n"
+        f"💵 <b>Xbox US Price:</b> ${xbox_price_usd:.2f}\n"
+        f"🔗 <b>Xbox Store URL:</b> {html.escape(store_url)}\n\n"
+        f"👤 <b>Assigned MS Account:</b> #{account.id}\n"
+        f"📧 <b>Email:</b> <code>{html.escape(account.email)}</code>\n"
+        f"🔑 <b>Password:</b> <code>{html.escape(decrypted_password)}</code>\n"
+        f"💰 <b>Remaining Balance:</b> ${account.balance_usd:.2f}\n"
+        f"📊 <b>Gifts Quota (24h/14d):</b> "
+        f"{account.gifts_sent_24h}/{settings.MAX_GIFTS_PER_ACCOUNT_24H} / "
+        f"{account.gifts_sent_14d}/{settings.MAX_GIFTS_PER_ACCOUNT_14D} "
+        f"(gifts_24h/14d: {account.gifts_sent_24h}/{account.gifts_sent_14d})"
+        f"{extra_block}\n\n"
+        f"📝 <b>خطوات التنفيذ السريعة:</b> اشترِ الهدية لإيميل نفس الحساب ← افتح Order History ← انسخ الكود واضغط إدخال الكود يدوياً.\n\n"
+        f"⚠️ <b>Reminder:</b> Send gift to this account's OWN email to prevent account linking.\n"
+        f"أرسل الهدية إلى بريد هذا الحساب نفسه لتجنب ربط الحسابات."
+    )
+
+
+def format_digiseller_delivery_message(
+    xbox_key: str,
+    *,
+    game_title: Optional[str] = None,
+) -> str:
+    """Build bilingual RU/EN order-chat message containing the Xbox key & bonus invite."""
+    title_line = f" ({game_title})" if game_title else ""
+    return (
+        f"🎮 Ваш цифровой ключ Xbox US{title_line} / Your Xbox US Digital Key{title_line}:\n"
+        f"🔑 {xbox_key}\n\n"
+        "📌 Инструкция по активации / Activation Guide:\n"
+        "• Откройте https://redeem.microsoft.com, войдите в свой аккаунт Microsoft "
+        "(при необходимости используйте регион US) и активируйте ключ.\n"
+        "• Open https://redeem.microsoft.com, sign in to your Microsoft account "
+        "(use US region/VPN if required), and redeem the 25-character key.\n\n"
+        "🎁 Бонус за отзыв! / Review Bonus!\n"
+        "Оставьте положительный отзыв о покупке и получите бесплатный бонусный Steam-ключ "
+        "через страницу выдачи по вашему уникальному коду (/bonus).\n"
+        "Leave a positive review on your purchase to receive a free bonus Steam key "
+        "via the delivery portal using your unique_code (/bonus)!"
+    )
+
+
+async def _send_html_message(
+    bot: Any,
+    chat_id: int,
+    text: str,
+    *,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> Any:
+    if bot is None or chat_id <= 0:
+        return None
+    send_fn = getattr(bot, "send_message", None)
+    if callable(send_fn):
+        return await send_fn(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+    return await bot(
+        SendMessage(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+    )
+
+
+async def _safe_answer_callback(
+    callback: CallbackQuery,
+    text: Optional[str] = None,
+    *,
+    show_alert: bool = False,
+    bot: Any = None,
+) -> None:
+    if getattr(callback, "bot", None) is None and bot is None:
+        return
+    try:
+        await callback.answer(text=text, show_alert=show_alert)
+    except Exception as exc:
+        logger.debug("Ignoring callback.answer failure: {}", exc)
+
+
+def _resolve_target_chat_id(
+    callback: CallbackQuery,
+    admin_id: Optional[int] = None,
+) -> int:
+    msg = getattr(callback, "message", None)
+    if msg is not None and getattr(msg, "chat", None) is not None:
+        return int(msg.chat.id)
+    if getattr(callback, "from_user", None) is not None:
+        return int(callback.from_user.id)
+    return admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
+
+
+async def _reply_callback_text(
+    callback: CallbackQuery,
+    text: str,
+    *,
+    bot: Any = None,
+    parse_mode: Optional[str] = None,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    admin_id: Optional[int] = None,
+) -> None:
+    msg = getattr(callback, "message", None)
+    if (
+        msg is not None
+        and hasattr(msg, "answer")
+        and getattr(msg, "bot", None) is not None
+    ):
+        await msg.answer(text, parse_mode=parse_mode, reply_markup=reply_markup)
+        return
+
+    bot_obj = bot or getattr(callback, "bot", None)
+    chat_id = _resolve_target_chat_id(callback, admin_id=admin_id)
+    if bot_obj is None or chat_id <= 0:
+        return
+
+    send_fn = getattr(bot_obj, "send_message", None)
+    if callable(send_fn):
+        await send_fn(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+        )
+    else:
+        await bot_obj(
+            SendMessage(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=parse_mode,
+                reply_markup=reply_markup,
+            )
+        )
+
+
+def _parse_positive_int_suffix(data: Optional[str], prefix: str) -> Optional[int]:
+    if not data or not data.startswith(prefix):
+        return None
+    raw = data[len(prefix) :].strip()
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------------ #
+#  Core Assisted Fulfillment Services                                  #
+# ------------------------------------------------------------------ #
+
+
+async def dispatch_assisted_order(
+    session: AsyncSession,
+    order_id: int,
+    bot: Any,
+    *,
+    chat_id: Optional[int] = None,
+    exclude_account_ids: Optional[set[int]] = None,
+    encryption_key: Optional[bytes] = None,
+) -> Optional[int]:
+    """
+    Lock ``Order``, enforce idempotency and ``PANIC_STOP``, select the safest
+    eligible ``MSAccount`` via ``select_best_ms_account()``, mark the order as
+    ``processing``, and send an Admin Fulfillment Card to ``TELEGRAM_ADMIN_ID``.
+
+    Returns:
+        Assigned ``MSAccount.id`` if dispatched, or ``None`` if aborted /
+        already terminal / no eligible account available.
+    """
+    order = await session.scalar(
+        select(Order).where(Order.id == order_id).with_for_update()
+    )
+    if order is None:
+        logger.warning("dispatch_assisted_order: Order #{} not found.", order_id)
+        return None
+
+    if order.status in (OrderStatus.delivered.value, OrderStatus.refunded.value):
+        logger.info(
+            "dispatch_assisted_order: Order #{} already in terminal state '{}'; skipping.",
+            order_id,
+            order.status,
+        )
+        return None
+
+    target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
+
+    if await is_panic_stopped(session):
+        logger.warning(
+            "dispatch_assisted_order: PANIC_STOP active, aborting Order #{}.",
+            order_id,
+        )
+        await _send_html_message(
+            bot,
+            target_chat_id,
+            f"⛔ <b>PANIC_STOP active</b> — Order #{order.id} (Invoice <code>{html.escape(order.invoice_id)}</code>) dispatch aborted.",
+        )
+        return None
+
+    game = await session.get(XboxGame, order.xbox_product_id)
+    if game is None:
+        logger.error(
+            "dispatch_assisted_order: XboxGame {} missing for Order #{}.",
+            order.xbox_product_id,
+            order_id,
+        )
+        order.status = OrderStatus.manual_fallback.value
+        order.error_log = f"XboxGame {order.xbox_product_id} not found in DB."
+        await session.flush()
+        return None
+
+    xbox_price = _resolve_xbox_price(game, fallback_sell_price=order.sell_price_usd)
+
+    accounts = (
+        await session.scalars(select(MSAccount).order_by(MSAccount.id.asc()))
+    ).all()
+    if exclude_account_ids:
+        candidates = [acc for acc in accounts if acc.id not in exclude_account_ids]
+    else:
+        candidates = list(accounts)
+
+    best_account = select_best_ms_account(
+        candidates,
+        required_amount_usd=xbox_price,
+        max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+        max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+        max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+    )
+
+    if best_account is None:
+        order.status = OrderStatus.manual_fallback.value
+        order.error_log = (
+            f"No eligible MSAccount found for ${xbox_price:.2f} "
+            f"(excluded={sorted(exclude_account_ids) if exclude_account_ids else []})."
+        )
+        await session.flush()
+        logger.warning(
+            "dispatch_assisted_order: No eligible MSAccount for Order #{} (${:.2f}).",
+            order_id,
+            xbox_price,
+        )
+        await _send_html_message(
+            bot,
+            target_chat_id,
+            f"⚠️ <b>No Eligible MS Account</b> for Order #{order.id} "
+            f"(<code>{html.escape(game.title)}</code>, ${xbox_price:.2f}).\n"
+            "Order moved to <code>manual_fallback</code>.",
+        )
+        return None
+
+    decrypted_password = decrypt_account_password(best_account, key=encryption_key)
+    order.assigned_ms_account_id = best_account.id
+    order.status = OrderStatus.processing.value
+    order.error_log = None
+    await session.flush()
+
+    auth_type = _get_account_auth_type(best_account, encryption_key=encryption_key)
+    is_manual = auth_type == "manual"
+    card_text = format_fulfillment_card(
+        order=order,
+        game=game,
+        account=best_account,
+        xbox_price_usd=xbox_price,
+        decrypted_password=decrypted_password,
+        is_manual=is_manual,
+    )
+    keyboard = build_fulfillment_keyboard(
+        order.id,
+        best_account.id,
+        xbox_product_id=order.xbox_product_id,
+        is_manual=is_manual,
+        auth_type=auth_type,
+    )
+    await _send_html_message(bot, target_chat_id, card_text, reply_markup=keyboard)
+
+    logger.info(
+        "Dispatched Order #{} (invoice={}) to MSAccount #{} (DRY_RUN={}).",
+        order.id,
+        order.invoice_id,
+        best_account.id,
+        settings.DRY_RUN,
+    )
+    return int(best_account.id)
+
+
+async def switch_order_account(
+    session: AsyncSession,
+    order_id: int,
+    *,
+    encryption_key: Optional[bytes] = None,
+) -> tuple[Order, XboxGame, MSAccount, Decimal, str]:
+    """
+    Exclude the currently assigned ``MSAccount`` on ``order_id``, select the
+    next safest eligible account via ``select_best_ms_account()``, and persist
+    the reassignment.
+
+    Raises:
+        OrderNotFoundError, OrderAlreadyProcessedError, PanicStopError, ValueError
+    """
+    order = await session.scalar(
+        select(Order).where(Order.id == order_id).with_for_update()
+    )
+    if order is None:
+        raise OrderNotFoundError(f"Order #{order_id} not found.")
+    if order.status in (OrderStatus.delivered.value, OrderStatus.refunded.value):
+        raise OrderAlreadyProcessedError(
+            f"Order #{order_id} is already '{order.status}' and cannot switch accounts."
+        )
+    if await is_panic_stopped(session):
+        raise PanicStopError("PANIC_STOP is active; account switch blocked.")
+
+    game = await session.get(XboxGame, order.xbox_product_id)
+    if game is None:
+        raise ValueError(f"XboxGame {order.xbox_product_id} not found.")
+
+    xbox_price = _resolve_xbox_price(game, fallback_sell_price=order.sell_price_usd)
+    excluded_id = order.assigned_ms_account_id
+
+    accounts = (
+        await session.scalars(select(MSAccount).order_by(MSAccount.id.asc()))
+    ).all()
+    candidates = [acc for acc in accounts if acc.id != excluded_id]
+
+    next_account = select_best_ms_account(
+        candidates,
+        required_amount_usd=xbox_price,
+        max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+        max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+        max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+    )
+    if next_account is None:
+        raise ValueError(
+            "No other eligible MS account available (balance/quota/status limits)."
+        )
+
+    decrypted_password = decrypt_account_password(next_account, key=encryption_key)
+    order.assigned_ms_account_id = next_account.id
+    order.status = OrderStatus.processing.value
+    order.error_log = None
+    await session.flush()
+
+    return order, game, next_account, xbox_price, decrypted_password
+
+
+async def complete_order_delivery(
+    session: AsyncSession,
+    order_id: int,
+    xbox_key: str,
+    digiseller_client: Optional[DigisellerClient],
+    bot: Any,
+    *,
+    chat_id: Optional[int] = None,
+) -> bool:
+    """
+    Atomically finalize delivery for ``order_id`` with strict idempotency:
+      1. Validate 25-char Xbox key format.
+      2. Lock ``Order`` (``FOR UPDATE``); return ``False`` immediately if already
+         ``delivered`` (never double-deduct or double-deliver).
+      3. Lock assigned ``MSAccount`` (``FOR UPDATE``), deduct Xbox US price from
+         ``balance_usd``, increment ``gifts_sent_24h`` / ``gifts_sent_14d``,
+         and update ``last_gift_at``.
+      4. Set ``Order.delivered_xbox_key`` and ``Order.status = 'delivered'``.
+      5. Post key + bilingual RU/EN review bonus invite to Digiseller order chat
+         via ``digiseller_client.reply_to_chat(invoice_id, ...)``.
+      6. Confirm delivery to admin on Telegram.
+
+    Returns:
+        ``True`` if delivered by this call, ``False`` if already ``delivered``.
+    """
+    normalized_key = normalize_and_validate_xbox_key(xbox_key)
+
+    order = await session.scalar(
+        select(Order).where(Order.id == order_id).with_for_update()
+    )
+    if order is None:
+        raise OrderNotFoundError(f"Order #{order_id} not found.")
+
+    if order.status == OrderStatus.delivered.value:
+        logger.info(
+            "complete_order_delivery: Order #{} already delivered; idempotent no-op.",
+            order_id,
+        )
+        return False
+
+    if order.status == OrderStatus.refunded.value:
+        raise OrderAlreadyProcessedError(
+            f"Order #{order_id} is refunded and cannot be delivered."
+        )
+
+    game = await session.get(XboxGame, order.xbox_product_id)
+    xbox_price = _resolve_xbox_price(game, fallback_sell_price=order.sell_price_usd)
+
+    account: Optional[MSAccount] = None
+    if order.assigned_ms_account_id is not None:
+        account = await session.scalar(
+            select(MSAccount)
+            .where(MSAccount.id == order.assigned_ms_account_id)
+            .with_for_update()
+        )
+        if account is not None:
+            new_balance = (Decimal(str(account.balance_usd)) - xbox_price).quantize(
+                _TWO_DP, rounding=ROUND_HALF_UP
+            )
+            if new_balance < Decimal("0.00"):
+                logger.warning(
+                    "MSAccount #{} balance (${:.2f}) went below $0.00 after ${:.2f} charge; clamping to 0.00",
+                    account.id,
+                    account.balance_usd,
+                    xbox_price,
+                )
+                new_balance = Decimal("0.00")
+            account.balance_usd = float(new_balance)
+            account.gifts_sent_24h += 1
+            account.gifts_sent_14d += 1
+            account.last_gift_at = datetime.now(tz=timezone.utc)
+            if new_balance < Decimal("1.00"):
+                account.status = MSAccountStatus.disabled.value
+                account.notes = "retired_zeroed"
+                logger.info(
+                    "Auto-retired MSAccount #{} ({}) due to remaining dust balance ${:.2f} < $1.00",
+                    account.id,
+                    account.email,
+                    new_balance,
+                )
+
+    order.delivered_xbox_key = normalized_key
+    order.status = OrderStatus.delivered.value
+    order.error_log = None
+    await session.flush()
+
+    game_title = game.title if game is not None else order.xbox_product_id
+    chat_message = format_digiseller_delivery_message(
+        normalized_key, game_title=game_title
+    )
+
+    chat_delivery_ok = True
+    chat_error: Optional[str] = None
+    try:
+        if digiseller_client is not None:
+            await digiseller_client.reply_to_chat(order.invoice_id, chat_message)
+        else:
+            from src.db.session import get_session
+
+            async with resolve_digiseller_client(None, get_session) as managed_client:
+                await managed_client.reply_to_chat(order.invoice_id, chat_message)
+    except Exception as exc:
+        chat_delivery_ok = False
+        chat_error = str(exc)
+        order.error_log = f"Digiseller chat post failed: {chat_error}"
+        await session.flush()
+        logger.error(
+            "complete_order_delivery: Digiseller reply_to_chat failed for Order #{} (invoice={}): {}",
+            order.id,
+            order.invoice_id,
+            exc,
+        )
+
+    target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
+    retire_notice = ""
+    if account is not None and account.notes == "retired_zeroed":
+        retire_notice = (
+            f"\n♻️ <b>Account Auto-Retired | تم تصفير وتعطيل الحساب تلقائياً:</b> "
+            f"MS Account #{account.id} remaining balance dropped below $1.00 "
+            f"(${account.balance_usd:.2f}) → status=<code>disabled</code> "
+            f"(<code>retired_zeroed</code>)."
+        )
+    acc_summary = (
+        f"• <b>MS Account:</b> #{account.id} | Balance: ${account.balance_usd:.2f} | "
+        f"gifts_24h/14d: {account.gifts_sent_24h}/{account.gifts_sent_14d}{retire_notice}"
+        if account is not None
+        else "• <b>MS Account:</b> N/A"
+    )
+    dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
+
+    if chat_delivery_ok:
+        confirm_text = (
+            f"✅ <b>Order #{order.id} Delivered{dry_note} | تم تسليم الطلب بنجاح</b>\n\n"
+            f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
+            f"• <b>Game:</b> {html.escape(game_title)}\n"
+            f"• <b>Xbox Key:</b> <code>{html.escape(normalized_key)}</code>\n"
+            f"{acc_summary}\n"
+            "• <b>Digiseller Chat:</b> Key + RU/EN review bonus invite posted 💬"
+        )
+    else:
+        confirm_text = (
+            f"⚠️ <b>Order #{order.id} Saved as Delivered, Digiseller Chat Failed</b>\n\n"
+            f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
+            f"• <b>Xbox Key:</b> <code>{html.escape(normalized_key)}</code>\n"
+            f"{acc_summary}\n"
+            f"• <b>Error:</b> {html.escape(chat_error or 'Unknown')}\n"
+            "👉 Please send the key manually in Digiseller order chat."
+        )
+
+    await _send_html_message(bot, target_chat_id, confirm_text)
+    return True
+
+
+async def poll_and_deliver_xbox_code(
+    order_id: int,
+    *,
+    session_factory: SessionFactory,
+    bot: Any,
+    digiseller_client: Optional[DigisellerClient] = None,
+    outlook_reader: Optional[OutlookOAuthReader] = None,
+    timeout_seconds: float = DEFAULT_PULL_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = DEFAULT_PULL_INTERVAL_SECONDS,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    chat_id: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Poll ``OutlookOAuthReader.fetch_latest_xbox_gift_code`` up to
+    ``timeout_seconds`` (default 3 min) every ``poll_interval_seconds`` (10s)
+    and call ``complete_order_delivery`` once captured.
+    """
+    reader = outlook_reader or OutlookOAuthReader()
+    since_utc = datetime.now(tz=timezone.utc) - timedelta(
+        minutes=DEFAULT_LOOKBACK_MINUTES
+    )
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+
+    while True:
+        async with session_factory() as session:
+            if await is_panic_stopped(session):
+                raise PanicStopError("PANIC_STOP is active; Outlook polling aborted.")
+
+            order = await session.get(Order, order_id)
+            if order is None:
+                raise OrderNotFoundError(f"Order #{order_id} not found.")
+            if order.status == OrderStatus.delivered.value:
+                return order.delivered_xbox_key
+            if order.status == OrderStatus.refunded.value:
+                raise OrderAlreadyProcessedError(f"Order #{order_id} was refunded.")
+            if order.assigned_ms_account_id is None:
+                raise ValueError(f"Order #{order_id} has no assigned MS account.")
+
+            account = await session.get(MSAccount, order.assigned_ms_account_id)
+            if account is None:
+                raise ValueError(
+                    f"Assigned MSAccount #{order.assigned_ms_account_id} not found."
+                )
+            if _is_manual_account(account):
+                logger.info(
+                    "poll_and_deliver_xbox_code: Order #{} assigned to manual MSAccount #{}; skipping Outlook polling.",
+                    order_id,
+                    account.id,
+                )
+                return None
+            game = await session.get(XboxGame, order.xbox_product_id)
+            game_title = game.title if game is not None else None
+
+        code = await reader.fetch_latest_xbox_gift_code(
+            account,
+            expected_game_title=game_title,
+            since_utc=since_utc,
+        )
+        if code is not None:
+            async with session_factory() as session:
+                async with resolve_digiseller_client(
+                    digiseller_client, session_factory
+                ) as client:
+                    await complete_order_delivery(
+                        session,
+                        order_id,
+                        code,
+                        client,
+                        bot,
+                        chat_id=chat_id,
+                    )
+            return code
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        await sleep_fn(min(poll_interval_seconds, remaining))
+
+
+# ------------------------------------------------------------------ #
+#  Telegram Callback & FSM Handlers                                    #
+# ------------------------------------------------------------------ #
+
+
+async def cb_pull_code(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    outlook_reader: Optional[OutlookOAuthReader] = None,
+    state: Optional[FSMContext] = None,
+    *,
+    timeout_seconds: float = DEFAULT_PULL_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = DEFAULT_PULL_INTERVAL_SECONDS,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> None:
+    """Handle [📡 سحب الكود تلقائياً من Outlook] (pull_code:{order_id})."""
+    order_id = _parse_positive_int_suffix(callback.data, "pull_code:")
+    if order_id is None:
+        await _safe_answer_callback(
+            callback, "Invalid order ID.", show_alert=True, bot=bot
+        )
+        return
+
+    if order_id in _ACTIVE_PULL_ORDERS:
+        await _safe_answer_callback(
+            callback,
+            f"Already polling Outlook for Order #{order_id}.",
+            show_alert=True,
+            bot=bot,
+        )
+        return
+
+    if state is not None:
+        await state.clear()
+
+    sf = resolve_session_factory(session_factory)
+    bot_obj = bot or getattr(callback, "bot", None)
+    target_chat_id = _resolve_target_chat_id(callback)
+
+    # Gracefully handle manual/non-OAuth accounts without throwing an OAuth error
+    async with sf() as session:
+        order_obj = await session.get(Order, order_id)
+        if order_obj is not None and order_obj.assigned_ms_account_id is not None:
+            assigned_acc = await session.get(MSAccount, order_obj.assigned_ms_account_id)
+            if assigned_acc is not None and _is_manual_account(assigned_acc):
+                await _safe_answer_callback(
+                    callback,
+                    "ℹ️ Manual account: enter Xbox key manually.",
+                    bot=bot_obj,
+                )
+                await _reply_callback_text(
+                    callback,
+                    f"ℹ️ <b>MSAccount #{assigned_acc.id} is a Manual account</b> (no Outlook OAuth2).\n"
+                    "الحساب يدوي ولا يدعم سحب الكود تلقائياً من Outlook.\n"
+                    "👉 Use [✍️ إدخال الكود يدوياً] after purchasing the gift or [🔄 تبديل الحساب].",
+                    bot=bot_obj,
+                    parse_mode="HTML",
+                    reply_markup=build_fulfillment_keyboard(
+                        order_id,
+                        assigned_acc.id,
+                        xbox_product_id=order_obj.xbox_product_id,
+                        is_manual=True,
+                        auth_type="manual",
+                    ),
+                )
+                return
+
+    await _safe_answer_callback(
+        callback, "📡 Checking Outlook for Xbox gift code...", bot=bot_obj
+    )
+
+    _ACTIVE_PULL_ORDERS.add(order_id)
+    try:
+        captured_code = await poll_and_deliver_xbox_code(
+            order_id,
+            session_factory=sf,
+            bot=bot_obj,
+            digiseller_client=digiseller_client,
+            outlook_reader=outlook_reader,
+            timeout_seconds=timeout_seconds,
+            poll_interval_seconds=poll_interval_seconds,
+            sleep_fn=sleep_fn,
+            chat_id=target_chat_id,
+        )
+    except (OrderNotFoundError, OrderAlreadyProcessedError, PanicStopError, Exception) as exc:
+        logger.error("pull_code failed for Order #{}: {}", order_id, exc)
+        await _reply_callback_text(
+            callback,
+            f"❌ Outlook auto-capture failed for Order #{order_id}: {exc}",
+            bot=bot_obj,
+        )
+        return
+    finally:
+        _ACTIVE_PULL_ORDERS.discard(order_id)
+
+    if captured_code is None:
+        await _reply_callback_text(
+            callback,
+            f"⏳ No Xbox gift code arrived in Outlook within 3 minutes for Order #{order_id}.\n"
+            "Click [📡 سحب الكود تلقائياً من Outlook] to retry or [✍️ إدخال الكود يدوياً] to paste manually.",
+            bot=bot_obj,
+        )
+
+
+async def cb_manual_code(
+    callback: CallbackQuery,
+    state: Optional[FSMContext] = None,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle [✍️ إدخال الكود يدوياً] (manual_code:{order_id})."""
+    order_id = _parse_positive_int_suffix(callback.data, "manual_code:")
+    if order_id is None:
+        await _safe_answer_callback(
+            callback, "Invalid order ID.", show_alert=True, bot=bot
+        )
+        return
+
+    sf = resolve_session_factory(session_factory)
+    async with sf() as session:
+        order = await session.get(Order, order_id)
+        if order is None:
+            await _safe_answer_callback(
+                callback, f"Order #{order_id} not found.", show_alert=True, bot=bot
+            )
+            return
+        if order.status in (OrderStatus.delivered.value, OrderStatus.refunded.value):
+            await _safe_answer_callback(
+                callback, f"Order #{order_id} is already {order.status}.", bot=bot
+            )
+            await _reply_callback_text(
+                callback,
+                f"ℹ️ Order #{order_id} is already {order.status}.",
+                bot=bot,
+            )
+            return
+
+    if state is not None:
+        await state.clear()
+        await state.set_state(FulfillmentStates.waiting_for_manual_code)
+        await state.update_data(order_id=order_id)
+
+    await _safe_answer_callback(callback, bot=bot)
+    await _reply_callback_text(
+        callback,
+        f"✍️ Manual Key Entry for Order #{order_id} | إدخال الكود يدوياً\n\n"
+        "Paste the 25-character Xbox gift code (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX) or send /cancel:\n"
+        "أرسل كود الإكس بوكس المكون من 25 حرفاً (أو /cancel للإلغاء):",
+        bot=bot,
+    )
+
+
+async def fsm_manual_code_input(
+    message: Message,
+    state: FSMContext,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """Validate pasted 25-char Xbox code and complete order delivery."""
+    if not message.text:
+        await message.answer(
+            "❌ Please send the 25-char Xbox code as text (or /cancel)."
+        )
+        return
+
+    try:
+        normalized_key = normalize_and_validate_xbox_key(message.text)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}\nTry again or send /cancel.")
+        return
+
+    data = await state.get_data()
+    order_id = data.get("order_id")
+    if not isinstance(order_id, int) or order_id <= 0:
+        await state.clear()
+        await message.answer("❌ Manual delivery session expired. Click the button again.")
+        return
+
+    await state.clear()
+    sf = resolve_session_factory(session_factory)
+    bot_obj = bot or getattr(message, "bot", None)
+    target_chat_id = (
+        int(message.chat.id)
+        if getattr(message, "chat", None) is not None and isinstance(message.chat.id, int)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+
+    try:
+        async with sf() as session:
+            async with resolve_digiseller_client(digiseller_client, sf) as client:
+                delivered = await complete_order_delivery(
+                    session,
+                    order_id,
+                    normalized_key,
+                    client,
+                    bot_obj,
+                    chat_id=target_chat_id,
+                )
+        if not delivered:
+            await message.answer(
+                f"ℹ️ Order #{order_id} was already delivered; no duplicate changes made."
+            )
+    except (OrderNotFoundError, OrderAlreadyProcessedError, Exception) as exc:
+        logger.error("Manual code delivery failed for Order #{}: {}", order_id, exc)
+        await message.answer(f"❌ Failed to deliver Order #{order_id}: {exc}")
+
+
+async def cb_get_otp(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    outlook_reader: Optional[OutlookOAuthReader] = None,
+) -> None:
+    """Handle [🔐 كود تحقق الدخول] (get_otp:{account_id})."""
+    account_id = _parse_positive_int_suffix(callback.data, "get_otp:")
+    if account_id is None:
+        await _safe_answer_callback(
+            callback, "Invalid account ID.", show_alert=True, bot=bot
+        )
+        return
+
+    sf = resolve_session_factory(session_factory)
+    async with sf() as session:
+        account = await session.get(MSAccount, account_id)
+
+    if account is None:
+        await _safe_answer_callback(
+            callback, f"MSAccount #{account_id} not found.", show_alert=True, bot=bot
+        )
+        return
+
+    bot_obj = bot or getattr(callback, "bot", None)
+    if _is_manual_account(account):
+        await _safe_answer_callback(
+            callback,
+            "ℹ️ Manual account (no Outlook OAuth2).",
+            bot=bot_obj,
+        )
+        await _reply_callback_text(
+            callback,
+            f"ℹ️ <b>MSAccount #{account.id}</b> (<code>{html.escape(account.email)}</code>) "
+            "is a <b>Manual</b> account without Outlook OAuth2/TOTP.\n"
+            "الحساب يدوي — يرجى إتمام التحقق يدوياً من البريد أو تغيير الحساب.",
+            bot=bot_obj,
+            parse_mode="HTML",
+        )
+        return
+
+    await _safe_answer_callback(callback, "🔐 Fetching Microsoft OTP...", bot=bot_obj)
+
+    reader = outlook_reader or OutlookOAuthReader()
+    try:
+        otp = await reader.fetch_latest_security_otp(account)
+    except Exception as exc:
+        logger.error("OTP fetch failed for MSAccount #{}: {}", account_id, exc)
+        await _reply_callback_text(
+            callback,
+            f"❌ Failed to fetch login OTP for MSAccount #{account_id}: {exc}",
+            bot=bot_obj,
+        )
+        return
+
+    if otp is None:
+        await _reply_callback_text(
+            callback,
+            f"⏳ No Microsoft security OTP email found in the last 15 minutes for "
+            f"MSAccount #{account_id} (<code>{html.escape(account.email)}</code>).",
+            bot=bot_obj,
+            parse_mode="HTML",
+        )
+        return
+
+    mode_note = " [DRY_RUN]" if settings.DRY_RUN else ""
+    await _reply_callback_text(
+        callback,
+        f"🔐 <b>Microsoft Login OTP{mode_note} | رمز تحقق الدخول</b>\n\n"
+        f"• <b>Account:</b> #{account.id} (<code>{html.escape(account.email)}</code>)\n"
+        f"• <b>Code:</b> <code>{html.escape(otp)}</code>",
+        bot=bot_obj,
+        parse_mode="HTML",
+    )
+
+
+async def cb_switch_acc(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    state: Optional[FSMContext] = None,
+) -> None:
+    """Handle [🔄 تبديل الحساب] (switch_acc:{order_id})."""
+    order_id = _parse_positive_int_suffix(callback.data, "switch_acc:")
+    if order_id is None:
+        await _safe_answer_callback(
+            callback, "Invalid order ID.", show_alert=True, bot=bot
+        )
+        return
+
+    if state is not None:
+        await state.clear()
+
+    sf = resolve_session_factory(session_factory)
+    bot_obj = bot or getattr(callback, "bot", None)
+
+    try:
+        async with sf() as session:
+            order, game, next_acc, xbox_price, dec_pass = await switch_order_account(
+                session, order_id
+            )
+    except (OrderNotFoundError, OrderAlreadyProcessedError, PanicStopError, ValueError) as exc:
+        await _safe_answer_callback(callback, str(exc)[:180], show_alert=True, bot=bot_obj)
+        await _reply_callback_text(callback, f"⚠️ {exc}", bot=bot_obj)
+        return
+
+    auth_type = _get_account_auth_type(next_acc)
+    is_manual = auth_type == "manual"
+    new_text = format_fulfillment_card(
+        order=order,
+        game=game,
+        account=next_acc,
+        xbox_price_usd=xbox_price,
+        decrypted_password=dec_pass,
+        is_manual=is_manual,
+    )
+    new_markup = build_fulfillment_keyboard(
+        order.id,
+        next_acc.id,
+        xbox_product_id=order.xbox_product_id,
+        is_manual=is_manual,
+        auth_type=auth_type,
+    )
+
+    await _safe_answer_callback(
+        callback, f"🔄 Switched to MSAccount #{next_acc.id}", bot=bot_obj
+    )
+
+    msg = getattr(callback, "message", None)
+    if (
+        msg is not None
+        and hasattr(msg, "edit_text")
+        and getattr(msg, "bot", None) is not None
+    ):
+        try:
+            await msg.edit_text(
+                new_text, reply_markup=new_markup, parse_mode="HTML"
+            )
+            return
+        except Exception as exc:
+            logger.debug("edit_text failed during switch_acc, sending fresh card: {}", exc)
+
+    edit_fn = getattr(bot_obj, "edit_message_text", None)
+    if callable(edit_fn) and msg is not None and getattr(msg, "chat", None) is not None:
+        try:
+            await edit_fn(
+                chat_id=int(msg.chat.id),
+                message_id=int(msg.message_id),
+                text=new_text,
+                reply_markup=new_markup,
+                parse_mode="HTML",
+            )
+            return
+        except Exception as exc:
+            logger.debug("bot.edit_message_text failed during switch_acc: {}", exc)
+
+    target_chat_id = _resolve_target_chat_id(callback)
+    await _send_html_message(
+        bot_obj, target_chat_id, new_text, reply_markup=new_markup
+    )
+
+
+# ------------------------------------------------------------------ #
+#  Router Builder                                                      #
+# ------------------------------------------------------------------ #
+
+
+def build_fulfillment_router(admin_id: Optional[int] = None) -> Router:
+    """Create a Router handling Assisted Fulfillment inline callbacks and manual-key FSM."""
+    router = Router(name="assisted_fulfillment")
+    admin_filter = _AdminOnlyFilter(admin_id=admin_id)
+    router.message.filter(admin_filter)
+    router.callback_query.filter(admin_filter)
+
+    router.callback_query.register(cb_pull_code, F.data.startswith("pull_code:"))
+    router.callback_query.register(cb_manual_code, F.data.startswith("manual_code:"))
+    router.callback_query.register(cb_get_otp, F.data.startswith("get_otp:"))
+    router.callback_query.register(cb_switch_acc, F.data.startswith("switch_acc:"))
+
+    non_cmd = ~F.text.startswith("/")
+    router.message.register(
+        fsm_manual_code_input,
+        StateFilter(FulfillmentStates.waiting_for_manual_code),
+        non_cmd,
+    )
+
+    return router

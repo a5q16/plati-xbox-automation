@@ -1,0 +1,2959 @@
+"""
+src/modules/telegram_bot/handlers.py
+====================================
+Admin command handlers and FSM flows for Module C (CONTRACTS.md §5 & §8).
+
+Part 1 implements operational admin commands:
+  - /start, /help
+  - /status
+  - /accounts
+  - /add_acc (interactive FSM + key=value args, encrypted password & TOTP)
+  - /update_rate
+  - /update_balance
+  - /panic_stop
+  - /resume
+  - /cancel
+"""
+
+from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+import inspect
+import math
+import shlex
+from typing import Any, Optional
+from urllib.parse import quote, urlparse
+
+import httpx
+from aiogram import F, Router
+from aiogram.filters import Command, CommandObject, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from loguru import logger
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import settings
+from src.core.crypto import encrypt, get_encryption_key
+from src.core.pricing import calculate_min_sell_price, calculate_net_profit
+from src.db.models import (
+    DigisellerListing,
+    MSAccount,
+    MSAccountStatus,
+    OpportunityStatus,
+    Order,
+    OrderStatus,
+    SteamBonusKey,
+    SystemSetting,
+    XboxGame,
+)
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+from src.modules.market_scanner.repricer import (
+    RepricerService,
+    build_reprice_alert_keyboard,
+    format_reprice_summary,
+)
+from src.modules.market_scanner.scanner_service import (
+    _scan_lock,
+    _scan_lock_held,
+    ScannerService,
+    compute_effective_funding_rate,
+    upsert_xbox_games,
+)
+from src.modules.market_scanner.xbox_catalog import (
+    XboxCatalogClient,
+    search_xbox_product_by_title,
+)
+from src.modules.ms_gifter_worker.account_parser import (
+    bulk_import_accounts,
+    decode_secret_payload,
+    detect_account_auth_type,
+    encode_manual_secret,
+    is_direct_proxy_url,
+    is_skip_token,
+    make_direct_proxy_url,
+    parse_balance_usd as _parse_balance_usd,
+    parse_funding_rate as _parse_funding_rate,
+    validate_email as _validate_email,
+    validate_password as _validate_password,
+    validate_proxy_url as _validate_proxy_url,
+    validate_totp_secret as _validate_totp_secret,
+)
+from src.modules.telegram_bot._helpers import (
+    SessionFactory,
+    is_panic_stopped,
+    resolve_digiseller_client,
+    resolve_scanner_service,
+    resolve_session_factory,
+    send_telegram_text,
+)
+from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts, send_deal_card
+from src.modules.telegram_bot.guards import AdminOnlyFilter
+
+OPEN_ORDER_STATUSES: tuple[str, ...] = (
+    OrderStatus.new.value,
+    OrderStatus.awaiting_code.value,
+    OrderStatus.processing.value,
+    OrderStatus.manual_fallback.value,
+)
+
+STATUS_BADGES: dict[str, str] = {
+    MSAccountStatus.active.value: "🟢",
+    MSAccountStatus.cooldown.value: "🟡",
+    MSAccountStatus.disabled.value: "⚪",
+    MSAccountStatus.banned.value: "🔴",
+}
+
+AUTH_MODE_LABELS: dict[str, str] = {
+    "manual": "Manual",
+    "outlook_oauth2": "OAuth2",
+    "totp": "TOTP",
+    "unknown": "Unknown",
+}
+
+DIRECT_PROXY_DISPLAY = "Direct / Manual (بدون بروكسي)"
+_DIRECT_PROXY_SENTINEL = "__DIRECT_PROXY__"
+
+ADD_ACC_FIELD_ORDER: tuple[str, ...] = (
+    "email",
+    "password",
+    "totp_secret",
+    "proxy_url",
+    "balance_usd",
+    "funding_rate",
+)
+
+ADD_ACC_KEY_ALIASES: dict[str, str] = {
+    "email": "email",
+    "password": "password",
+    "pass": "password",
+    "pwd": "password",
+    "totp_secret": "totp_secret",
+    "totp": "totp_secret",
+    "2fa": "totp_secret",
+    "proxy_url": "proxy_url",
+    "proxy": "proxy_url",
+    "balance_usd": "balance_usd",
+    "balance": "balance_usd",
+    "funding_rate": "funding_rate",
+    "rate": "funding_rate",
+}
+
+
+class AddAccountStates(StatesGroup):
+    """FSM states for adding an MS account step by step."""
+
+    email = State()
+    password = State()
+    totp_secret = State()
+    proxy_url = State()
+    balance_usd = State()
+    funding_rate = State()
+
+
+class ImportAccountsStates(StatesGroup):
+    """FSM state for bulk importing Outlook OAuth2 / TOTP accounts."""
+
+    waiting_for_lines = State()
+
+
+class AddSteamKeysStates(StatesGroup):
+    """FSM state for bulk importing Steam bonus keys."""
+
+    waiting_for_keys = State()
+
+
+STATE_BY_FIELD: dict[str, State] = {
+    "email": AddAccountStates.email,
+    "password": AddAccountStates.password,
+    "totp_secret": AddAccountStates.totp_secret,
+    "proxy_url": AddAccountStates.proxy_url,
+    "balance_usd": AddAccountStates.balance_usd,
+    "funding_rate": AddAccountStates.funding_rate,
+}
+
+
+class DuplicateAccountFieldError(ValueError):
+    """Raised when email or proxy_url already exists on an MSAccount."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+# ------------------------------------------------------------------ #
+#  Formatting & Masking Helpers                                        #
+# ------------------------------------------------------------------ #
+
+
+def mask_email(email: str) -> str:
+    """Mask the local part of an email address for safe admin display."""
+    cleaned = email.strip()
+    if "@" not in cleaned:
+        return f"{cleaned[:2]}***" if len(cleaned) > 2 else "***"
+    local, domain = cleaned.split("@", 1)
+    if len(local) <= 1:
+        masked_local = "*"
+    elif len(local) == 2:
+        masked_local = f"{local[0]}*"
+    else:
+        masked_local = f"{local[:2]}***"
+    return f"{masked_local}@{domain}"
+
+
+def mask_proxy_url(proxy_url: str) -> str:
+    """Mask username/password inside a proxy URL while keeping host:port visible."""
+    if is_direct_proxy_url(proxy_url):
+        return DIRECT_PROXY_DISPLAY
+    try:
+        parsed = urlparse(proxy_url.strip())
+    except ValueError:
+        return "***"
+    host = parsed.hostname or "?"
+    port = f":{parsed.port}" if parsed.port else ""
+    auth = "***@" if (parsed.username or parsed.password) else ""
+    scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+    return f"{scheme}{auth}{host}{port}"
+
+
+def _format_auth_mode_label(account: MSAccount) -> str:
+    return AUTH_MODE_LABELS.get(detect_account_auth_type(account), "Unknown")
+
+
+def format_rate(rate: float) -> str:
+    """Format funding rate cleanly without trailing zeros."""
+    return f"{rate:.4f}".rstrip("0").rstrip(".")
+
+
+def format_status_banner(dry_run: bool, panic_stop: bool) -> str:
+    """Build bilingual live status banner for DRY_RUN and PANIC_STOP."""
+    dry_label = "ON (محاكاة — لا عمليات حقيقية)" if dry_run else "OFF (إنتاج — حقيقي)"
+    panic_label = "ACTIVE ⛔ (متوقف)" if panic_stop else "OFF ✅ (يعمل)"
+    return (
+        f"🛡 Live Status | الحالة المباشرة\n"
+        f"• DRY_RUN: {dry_run} — {dry_label}\n"
+        f"• PANIC_STOP: {panic_stop} — {panic_label}"
+    )
+
+
+async def send_long_message(message: Message, text: str, max_len: int = 3800) -> None:
+    """Send text, splitting on line boundaries if it exceeds Telegram's limit."""
+    if len(text) <= max_len:
+        await message.answer(text)
+        return
+
+    lines = text.splitlines()
+    chunk: list[str] = []
+    chunk_len = 0
+    for line in lines:
+        added_len = len(line) + (1 if chunk else 0)
+        if chunk and chunk_len + added_len > max_len:
+            await message.answer("\n".join(chunk))
+            chunk = [line]
+            chunk_len = len(line)
+        else:
+            chunk.append(line)
+            chunk_len += added_len
+    if chunk:
+        await message.answer("\n".join(chunk))
+
+
+# ------------------------------------------------------------------ #
+#  DB & Client Helpers                                                 #
+# ------------------------------------------------------------------ #
+
+_resolve_session_factory = resolve_session_factory
+_resolve_digiseller_client = resolve_digiseller_client
+
+
+async def upsert_system_setting(
+    session: AsyncSession,
+    key: str,
+    value: str,
+) -> SystemSetting:
+    """Insert or update a SystemSetting row."""
+    setting = await session.get(SystemSetting, key)
+    if setting is None:
+        setting = SystemSetting(key=key, value=value)
+        session.add(setting)
+    else:
+        setting.value = value
+    return setting
+
+
+async def get_default_funding_rate(session: AsyncSession) -> float:
+    """Read DEFAULT_FUNDING_RATE from SystemSetting or fall back to settings."""
+    setting = await session.get(SystemSetting, "DEFAULT_FUNDING_RATE")
+    if setting is not None:
+        try:
+            val = float(setting.value.strip())
+            if math.isfinite(val) and 0.0 < val <= 1.0:
+                return val
+        except ValueError:
+            logger.warning("Invalid DEFAULT_FUNDING_RATE in DB: {!r}", setting.value)
+    return float(settings.DEFAULT_FUNDING_RATE)
+
+
+# ------------------------------------------------------------------ #
+#  Validation & Parsing Helpers (delegated to account_parser.py)       #
+# ------------------------------------------------------------------ #
+
+
+def _parse_kv_args(args_text: str) -> dict[str, str]:
+    """Parse space-separated key=value arguments for /add_acc."""
+    try:
+        tokens = shlex.split(args_text)
+    except ValueError:
+        tokens = args_text.split()
+
+    parsed: dict[str, str] = {}
+    for token in tokens:
+        if "=" not in token:
+            raise ValueError(
+                f"Unexpected token {token!r}. Use key=value format or run /add_acc without arguments."
+            )
+        raw_key, raw_val = token.split("=", 1)
+        canonical_key = ADD_ACC_KEY_ALIASES.get(raw_key.strip().lower())
+        if canonical_key is None:
+            raise ValueError(
+                f"Unknown field {raw_key!r}. Allowed: email, password, totp_secret, proxy_url, balance_usd, funding_rate."
+            )
+        parsed[canonical_key] = raw_val
+    return parsed
+
+
+def _parse_target_and_value(
+    args_text: Optional[str],
+    *,
+    id_keys: tuple[str, ...],
+    val_keys: tuple[str, ...],
+    allow_default: bool = False,
+) -> tuple[str | int, float]:
+    """Parse `<account_id|default> <float>` in positional or key=value format."""
+    if not args_text or not args_text.strip():
+        raise ValueError("Missing arguments.")
+
+    try:
+        tokens = shlex.split(args_text)
+    except ValueError:
+        tokens = args_text.split()
+
+    target_raw: Optional[str] = None
+    val_raw: Optional[str] = None
+
+    if any("=" in tok for tok in tokens):
+        for tok in tokens:
+            if "=" not in tok:
+                raise ValueError(f"Unexpected token {tok!r}.")
+            k, v = tok.split("=", 1)
+            k_low = k.strip().lower()
+            if k_low in id_keys:
+                target_raw = v.strip()
+            elif k_low in val_keys:
+                val_raw = v.strip()
+            else:
+                raise ValueError(f"Unknown parameter {k!r}.")
+    else:
+        if len(tokens) != 2:
+            raise ValueError("Expected exactly 2 arguments.")
+        target_raw, val_raw = tokens[0].strip(), tokens[1].strip()
+
+    if not target_raw or val_raw is None:
+        raise ValueError("Missing target or value.")
+
+    if allow_default and target_raw.lower() == "default":
+        target: str | int = "default"
+    else:
+        try:
+            account_id = int(target_raw)
+        except ValueError as exc:
+            expected = "<account_id|default>" if allow_default else "<account_id>"
+            raise ValueError(f"Invalid {expected}: {target_raw!r}") from exc
+        if account_id <= 0:
+            raise ValueError("account_id must be a positive integer.")
+        target = account_id
+
+    try:
+        num_val = float(val_raw.lstrip("$"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid numeric value: {val_raw!r}") from exc
+    if not math.isfinite(num_val):
+        raise ValueError("Value must be finite.")
+
+    return target, num_val
+
+
+def _high_balance_warning(balance_usd: float) -> Optional[str]:
+    if balance_usd > settings.MAX_ACCOUNT_BALANCE_USD:
+        return (
+            f"⚠️ WARNING | تحذير: Balance ${balance_usd:.2f} exceeds "
+            f"MAX_ACCOUNT_BALANCE_USD (${settings.MAX_ACCOUNT_BALANCE_USD:.2f})."
+        )
+    return None
+
+
+async def _ensure_account_fields_unique(
+    session: AsyncSession,
+    *,
+    email: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+) -> None:
+    """Check DB for duplicate email or proxy_url before saving."""
+    if email is not None:
+        existing_email = await session.scalar(
+            select(MSAccount).where(func.lower(MSAccount.email) == email.lower())
+        )
+        if existing_email is not None:
+            raise DuplicateAccountFieldError(
+                "email",
+                f"❌ Duplicate email | البريد مسجل مسبقاً: {mask_email(email)} (ID #{existing_email.id}).",
+            )
+
+    if proxy_url is not None:
+        existing_proxy = await session.scalar(
+            select(MSAccount).where(MSAccount.proxy_url == proxy_url)
+        )
+        if existing_proxy is not None:
+            raise DuplicateAccountFieldError(
+                "proxy_url",
+                f"❌ Duplicate proxy_url | البروكسي مستخدم مسبقاً لحساب #{existing_proxy.id} "
+                f"({mask_proxy_url(proxy_url)}).",
+            )
+
+
+async def _create_ms_account(
+    session: AsyncSession,
+    *,
+    email: str,
+    password: str,
+    totp_secret: str,
+    proxy_url: str,
+    balance_usd: float,
+    funding_rate: float,
+) -> MSAccount:
+    """Validate uniqueness, encrypt credentials, and persist a new MSAccount."""
+    await _ensure_account_fields_unique(session, email=email, proxy_url=proxy_url)
+
+    key = get_encryption_key()
+    encrypted_password = encrypt(password, key)
+    encrypted_totp_secret = encrypt(totp_secret, key)
+
+    account = MSAccount(
+        email=email,
+        encrypted_password=encrypted_password,
+        encrypted_totp_secret=encrypted_totp_secret,
+        proxy_url=proxy_url,
+        balance_usd=balance_usd,
+        funding_rate=funding_rate,
+        status=MSAccountStatus.active.value,
+    )
+    session.add(account)
+    await session.flush()
+    return account
+
+
+def _prompt_for_add_acc_field(field: str, default_rate: float) -> str:
+    prompts = {
+        "email": (
+            "1/6 📧 Send Microsoft account email (or /cancel):\n"
+            "أرسل البريد الإلكتروني لحساب مايكروسوفت:"
+        ),
+        "password": (
+            "2/6 🔒 Send account password (encrypted immediately with Fernet):\n"
+            "أرسل كلمة المرور (سيتم تشفيرها فوراً):"
+        ),
+        "totp_secret": (
+            "3/6 🔐 Send TOTP 2FA secret key (encrypted immediately with Fernet),\n"
+            "or send 'skip', 'no', 'none', or '-' for a standard/old account (Manual):\n"
+            "أرسل مفتاح التحقق الثنائي TOTP (أو أرسل skip / - للحسابات القديمة بدون 2FA):"
+        ),
+        "proxy_url": (
+            "4/6 🌐 Send static US proxy URL (e.g. socks5://user:pass@host:port),\n"
+            "or send 'skip', 'no', 'none', or '-' for Direct / no proxy:\n"
+            "أرسل رابط البروكسي الثابت (أو أرسل skip / - للعمل بدون بروكسي):"
+        ),
+        "balance_usd": (
+            f"5/6 💵 Send current USD balance (e.g. 250.00; max recommended ${settings.MAX_ACCOUNT_BALANCE_USD:.2f}):\n"
+            "أرسل الرصيد الحالي بالدولار:"
+        ),
+        "funding_rate": (
+            f"6/6 📈 Send funding rate in (0, 1] (e.g. 0.85, or send 'default' for {format_rate(default_rate)}):\n"
+            "أرسل نسبة تكلفة التمويل (أو 'default' للافتراضي):"
+        ),
+    }
+    return prompts[field]
+
+
+def _reply_markup_for_add_acc_field(field: str) -> Optional[InlineKeyboardMarkup]:
+    if field == "totp_secret":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="⏭️ تخطي (حساب عادي / Manual)",
+                        callback_data="add_acc_skip:totp_secret",
+                    )
+                ]
+            ]
+        )
+    if field == "proxy_url":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="⏭️ تخطي (بدون بروكسي / Direct)",
+                        callback_data="add_acc_skip:proxy_url",
+                    )
+                ]
+            ]
+        )
+    return None
+
+
+# ------------------------------------------------------------------ #
+#  Command Handlers                                                    #
+# ------------------------------------------------------------------ #
+
+
+async def cmd_start_or_help(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/start and /help: list admin commands with live DRY_RUN & PANIC_STOP banner."""
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        panic = await is_panic_stopped(session)
+
+    banner = format_status_banner(settings.DRY_RUN, panic)
+    text = (
+        f"🤖 Plati Arbitrage Admin Bot | لوحة تحكم الإدارة\n\n"
+        f"{banner}\n\n"
+        f"📋 Admin Commands | الأوامر المتاحة:\n"
+        f"• /status — System health, balances, rates, listings & orders | ملخص النظام\n"
+        f"• /accounts — List MS accounts (masked email, balance, quotas) | قائمة الحسابات\n"
+        f"• /add_acc — Add MS account (interactive wizard or key=value) | إضافة حساب\n"
+        f"  Example: /add_acc email=... password=... totp_secret=... proxy_url=... balance_usd=500 funding_rate=0.85\n"
+        f"• /import_accs — Bulk import Outlook OAuth2 / TOTP accounts | استيراد حسابات بالجملة\n"
+        f"• /add_steam_keys — Bulk add Steam bonus keys | إضافة مفاتيح Steam للمكافآت\n"
+        f"• /update_rate <account_id|default> <rate> — Update funding rate (0 < rate <= 1) | تحديث النسبة\n"
+        f"• /update_balance <account_id> <balance_usd> — Update balance after top-up | تحديث الرصيد\n"
+        f"• /refill_plan — Calculate smallest gift card top-up to drain dust accounts | خطة تصفير الرصيد المتبقي\n"
+        f"• /retire_acc <account_id> — Retire/disable an MS account manually | إيقاف وتقاعد الحساب\n"
+        f"• /scan — Run immediate market scan & send deal cards | فحص السوق الآن\n"
+        f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
+        f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
+        f"• /auto_sync — Auto-match active Plati listings with Xbox US Store & reprice | مزامنة تلقائية\n"
+        f"• /reprice — Run competitive auto-repricer now | تحديث الأسعار الآن\n"
+        f"• /panic_stop [reason] — Halt operations & pause active listings | إيقاف طارئ\n"
+        f"• /resume — Clear PANIC_STOP (does not re-enable old listings) | استئناف التشغيل\n"
+        f"• /cancel — Cancel active /add_acc wizard | إلغاء الإدخال الحالي"
+    )
+    await message.answer(text)
+
+
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    """/cancel: clear any active FSM state."""
+    current = await state.get_state()
+    await state.clear()
+    if current is None:
+        await message.answer("ℹ️ No active operation to cancel | لا توجد عملية نشطة.")
+    else:
+        await message.answer("❎ Operation cancelled | تم إلغاء العملية.")
+
+
+async def cmd_status(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/status: show active MS accounts, balance, min/max rate, listings, orders, flags."""
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        panic = await is_panic_stopped(session)
+        default_rate = await get_default_funding_rate(session)
+
+        active_accounts = (
+            await session.scalars(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).all()
+        total_accounts = await session.scalar(select(func.count(MSAccount.id))) or 0
+
+        active_listings_count = (
+            await session.scalar(
+                select(func.count(DigisellerListing.id)).where(
+                    DigisellerListing.is_active.is_(True)
+                )
+            )
+            or 0
+        )
+
+        order_rows = (
+            await session.execute(
+                select(Order.status, func.count(Order.id))
+                .where(Order.status.in_(OPEN_ORDER_STATUSES))
+                .group_by(Order.status)
+            )
+        ).all()
+
+        steam_keys_available = (
+            await session.scalar(
+                select(func.count(SteamBonusKey.id)).where(
+                    SteamBonusKey.is_used.is_(False)
+                )
+            )
+            or 0
+        )
+        steam_keys_total = (
+            await session.scalar(select(func.count(SteamBonusKey.id))) or 0
+        )
+
+    active_count = len(active_accounts)
+    total_balance = sum(acc.balance_usd for acc in active_accounts)
+    if active_accounts:
+        min_rate = min(acc.funding_rate for acc in active_accounts)
+        max_rate = max(acc.funding_rate for acc in active_accounts)
+        rate_summary = f"{format_rate(min_rate)} – {format_rate(max_rate)}"
+    else:
+        rate_summary = "N/A"
+
+    orders_by_status = {status: 0 for status in OPEN_ORDER_STATUSES}
+    for status_name, count in order_rows:
+        orders_by_status[str(status_name)] = int(count)
+    total_open_orders = sum(orders_by_status.values())
+
+    order_lines = "\n".join(
+        f"  • {status_name}: {orders_by_status[status_name]}"
+        for status_name in OPEN_ORDER_STATUSES
+    )
+    banner = format_status_banner(settings.DRY_RUN, panic)
+
+    text = (
+        f"📊 System Status | حالة النظام\n\n"
+        f"{banner}\n\n"
+        f"🏦 MS Accounts | حسابات مايكروسوفت:\n"
+        f"• Active accounts: {active_count} (total: {total_accounts})\n"
+        f"• Total available balance: ${total_balance:.2f}\n"
+        f"• Funding rate (min / max): {rate_summary}\n"
+        f"• Default funding rate: {format_rate(default_rate)}\n\n"
+        f"🛒 Digiseller Listings | العروض النشطة:\n"
+        f"• Active listings: {active_listings_count}\n\n"
+        f"🎁 Steam Bonus Keys | مفاتيح المكافآت:\n"
+        f"• Available stock: {steam_keys_available} (total: {steam_keys_total})\n\n"
+        f"📦 Open Orders | الطلبات المفتوحة ({total_open_orders}):\n"
+        f"{order_lines}"
+    )
+    await message.answer(text)
+
+
+async def cmd_accounts(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/accounts: list all MSAccount rows with masked email, balance, rate, quotas, status."""
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        accounts = (
+            await session.scalars(select(MSAccount).order_by(MSAccount.id.asc()))
+        ).all()
+
+    if not accounts:
+        await message.answer(
+            "📭 No MS accounts registered yet. Use /add_acc to add one.\n"
+            "لا توجد حسابات مايكروسوفت مسجلة بعد."
+        )
+        return
+
+    lines = [f"🏦 MS Accounts ({len(accounts)}) | قائمة الحسابات:\n"]
+    for acc in accounts:
+        badge = STATUS_BADGES.get(acc.status, "❔")
+        bal_warn = " ⚠️" if acc.balance_usd > settings.MAX_ACCOUNT_BALANCE_USD else ""
+        auth_mode = _format_auth_mode_label(acc)
+        proxy_display = mask_proxy_url(acc.proxy_url)
+        lines.append(
+            f"{badge} #{acc.id} | {mask_email(acc.email)} | "
+            f"${acc.balance_usd:.2f}{bal_warn} | rate={format_rate(acc.funding_rate)} | "
+            f"Auth: {auth_mode} | Proxy: {proxy_display} | "
+            f"gifts_24h/14d: {acc.gifts_sent_24h}/{acc.gifts_sent_14d} "
+            f"(max {settings.MAX_GIFTS_PER_ACCOUNT_24H}/{settings.MAX_GIFTS_PER_ACCOUNT_14D}) | "
+            f"status={acc.status}"
+        )
+
+    await send_long_message(message, "\n".join(lines))
+
+
+def _resolve_direct_proxy_if_needed(data: dict[str, Any]) -> dict[str, Any]:
+    """Resolve _DIRECT_PROXY_SENTINEL into direct://{email} once email is known."""
+    if data.get("proxy_url") == _DIRECT_PROXY_SENTINEL and data.get("email"):
+        resolved = dict(data)
+        resolved["proxy_url"] = make_direct_proxy_url(str(data["email"]))
+        return resolved
+    return data
+
+
+async def _send_wizard_message(
+    target_message: Optional[Message],
+    text: str,
+    *,
+    bot: Any = None,
+    chat_id: Optional[int] = None,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    if (
+        target_message is not None
+        and hasattr(target_message, "answer")
+        and getattr(target_message, "bot", None) is not None
+    ):
+        await target_message.answer(text, reply_markup=reply_markup)
+        return
+    bot_obj = bot or (getattr(target_message, "bot", None) if target_message is not None else None)
+    target_chat = chat_id
+    if target_chat is None and target_message is not None and getattr(target_message, "chat", None) is not None:
+        target_chat = int(target_message.chat.id)
+    if bot_obj is not None and target_chat is not None and target_chat > 0:
+        from aiogram.methods import SendMessage
+
+        send_fn = getattr(bot_obj, "send_message", None)
+        if callable(send_fn):
+            await send_fn(chat_id=target_chat, text=text, reply_markup=reply_markup)
+        else:
+            await bot_obj(SendMessage(chat_id=target_chat, text=text, reply_markup=reply_markup))
+
+
+async def _finalize_account_creation(
+    message: Optional[Message],
+    state: FSMContext,
+    session_factory: SessionFactory,
+    data: dict[str, Any],
+    *,
+    bot: Any = None,
+    chat_id: Optional[int] = None,
+) -> None:
+    """Persist validated MSAccount fields with encryption and send admin confirmation."""
+    data = _resolve_direct_proxy_if_needed(data)
+    email = data["email"]
+    password = data["password"]
+    totp_secret = data["totp_secret"]
+    proxy_url = data["proxy_url"]
+    balance_usd = float(data.get("balance_usd", 0.0))
+
+    try:
+        async with session_factory() as session:
+            funding_rate = (
+                float(data["funding_rate"])
+                if "funding_rate" in data and data["funding_rate"] is not None
+                else await get_default_funding_rate(session)
+            )
+            account = await _create_ms_account(
+                session,
+                email=email,
+                password=password,
+                totp_secret=totp_secret,
+                proxy_url=proxy_url,
+                balance_usd=balance_usd,
+                funding_rate=funding_rate,
+            )
+    except DuplicateAccountFieldError as exc:
+        await state.clear()
+        await _send_wizard_message(message, str(exc), bot=bot, chat_id=chat_id)
+        return
+    except IntegrityError as exc:
+        await state.clear()
+        logger.warning("IntegrityError creating MSAccount: {}", exc)
+        await _send_wizard_message(
+            message,
+            "❌ Duplicate email or proxy_url rejected by database constraint.\n"
+            "البريد الإلكتروني أو البروكسي مسجل مسبقاً.",
+            bot=bot,
+            chat_id=chat_id,
+        )
+        return
+    except ValueError as exc:
+        await state.clear()
+        logger.error("Failed to encrypt MSAccount credentials: {}", exc)
+        await _send_wizard_message(
+            message,
+            f"❌ Failed to save account (encryption configuration error): {exc}\n"
+            "تعذر تشفير البيانات — تأكد من إعداد ENCRYPTION_KEY.",
+            bot=bot,
+            chat_id=chat_id,
+        )
+        return
+
+    await state.clear()
+
+    is_manual_auth = False
+    try:
+        is_manual_auth = decode_secret_payload(totp_secret).get("type") == "manual"
+    except Exception:
+        pass
+    cred_line = (
+        "• Auth Mode: Manual (بدون 2FA/OAuth — Password encrypted with Fernet 🔐)"
+        if is_manual_auth
+        else "• Credentials: Password & TOTP encrypted with Fernet 🔐"
+    )
+
+    lines = [
+        "✅ MS Account added successfully | تمت إضافة الحساب بنجاح\n",
+        f"• ID: #{account.id}",
+        f"• Email: {mask_email(account.email)}",
+        f"• Proxy: {mask_proxy_url(account.proxy_url)}",
+        f"• Balance: ${account.balance_usd:.2f}",
+        f"• Funding Rate: {format_rate(account.funding_rate)}",
+        f"• Status: {account.status}",
+        cred_line,
+    ]
+    warning = _high_balance_warning(account.balance_usd)
+    if warning:
+        lines.append(f"\n{warning}")
+
+    await _send_wizard_message(message, "\n".join(lines), bot=bot, chat_id=chat_id)
+
+
+async def _advance_add_acc_wizard(
+    message: Optional[Message],
+    state: FSMContext,
+    session_factory: SessionFactory,
+    *,
+    updated_fields: dict[str, Any],
+    extra_notice: Optional[str] = None,
+    bot: Any = None,
+    chat_id: Optional[int] = None,
+) -> None:
+    """Update FSM data, prompt for the next missing field, or finalize creation."""
+    await state.update_data(**updated_fields)
+    data = _resolve_direct_proxy_if_needed(await state.get_data())
+    if data.get("proxy_url") != (await state.get_data()).get("proxy_url"):
+        await state.update_data(proxy_url=data["proxy_url"])
+
+    next_field = next((f for f in ADD_ACC_FIELD_ORDER if f not in data), None)
+    if next_field is None:
+        await _finalize_account_creation(
+            message, state, session_factory, data, bot=bot, chat_id=chat_id
+        )
+        return
+
+    async with session_factory() as session:
+        default_rate = await get_default_funding_rate(session)
+
+    await state.set_state(STATE_BY_FIELD[next_field])
+    prompt = _prompt_for_add_acc_field(next_field, default_rate)
+    if extra_notice:
+        prompt = f"{extra_notice}\n\n{prompt}"
+    markup = _reply_markup_for_add_acc_field(next_field)
+    await _send_wizard_message(
+        message, prompt, bot=bot, chat_id=chat_id, reply_markup=markup
+    )
+
+
+async def cmd_add_acc(
+    message: Message,
+    command: CommandObject,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/add_acc: start interactive FSM wizard or parse key=value arguments."""
+    sf = _resolve_session_factory(session_factory)
+    await state.clear()
+
+    args_text = (command.args or "").strip()
+    if not args_text:
+        async with sf() as session:
+            default_rate = await get_default_funding_rate(session)
+        await state.set_state(AddAccountStates.email)
+        await message.answer(
+            "➕ Add MS Account Wizard | معالج إضافة حساب مايكروسوفت\n\n"
+            + _prompt_for_add_acc_field("email", default_rate)
+        )
+        return
+
+    try:
+        raw_kv = _parse_kv_args(args_text)
+        validated: dict[str, Any] = {}
+        if "email" in raw_kv:
+            validated["email"] = _validate_email(raw_kv["email"])
+        if "password" in raw_kv:
+            validated["password"] = _validate_password(raw_kv["password"])
+        if "totp_secret" in raw_kv:
+            if is_skip_token(raw_kv["totp_secret"]):
+                validated["totp_secret"] = encode_manual_secret()
+            else:
+                validated["totp_secret"] = _validate_totp_secret(raw_kv["totp_secret"])
+        if "proxy_url" in raw_kv:
+            if is_skip_token(raw_kv["proxy_url"]):
+                if "email" in validated:
+                    validated["proxy_url"] = make_direct_proxy_url(validated["email"])
+                else:
+                    validated["proxy_url"] = _DIRECT_PROXY_SENTINEL
+            else:
+                validated["proxy_url"] = _validate_proxy_url(raw_kv["proxy_url"])
+        if "balance_usd" in raw_kv:
+            validated["balance_usd"] = _parse_balance_usd(raw_kv["balance_usd"])
+        if "funding_rate" in raw_kv:
+            validated["funding_rate"] = _parse_funding_rate(raw_kv["funding_rate"])
+    except ValueError as exc:
+        await message.answer(f"❌ Invalid /add_acc argument: {exc}")
+        return
+
+    # Pre-check duplicates for any supplied email / proxy_url
+    proxy_for_dup = (
+        None
+        if validated.get("proxy_url") == _DIRECT_PROXY_SENTINEL
+        else validated.get("proxy_url")
+    )
+    try:
+        async with sf() as session:
+            await _ensure_account_fields_unique(
+                session,
+                email=validated.get("email"),
+                proxy_url=proxy_for_dup,
+            )
+    except DuplicateAccountFieldError as exc:
+        await message.answer(str(exc))
+        return
+
+    required = ("email", "password", "totp_secret", "proxy_url")
+    if all(field in validated for field in required):
+        validated.setdefault("balance_usd", 0.0)
+        await _finalize_account_creation(message, state, sf, validated)
+        return
+
+    notice = None
+    if "balance_usd" in validated:
+        notice = _high_balance_warning(validated["balance_usd"])
+    await _advance_add_acc_wizard(
+        message,
+        state,
+        sf,
+        updated_fields=validated,
+        extra_notice=notice,
+    )
+
+
+async def fsm_add_acc_email(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    if not message.text:
+        await message.answer("❌ Please send the email as text (or /cancel).")
+        return
+    try:
+        email = _validate_email(message.text)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    try:
+        async with sf() as session:
+            await _ensure_account_fields_unique(session, email=email)
+    except DuplicateAccountFieldError as exc:
+        await message.answer(f"{exc}\nSend a different email or /cancel.")
+        return
+
+    await _advance_add_acc_wizard(message, state, sf, updated_fields={"email": email})
+
+
+async def fsm_add_acc_password(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    if not message.text:
+        await message.answer("❌ Please send the password as text (or /cancel).")
+        return
+    try:
+        password = _validate_password(message.text)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    await _advance_add_acc_wizard(message, state, sf, updated_fields={"password": password})
+
+
+async def fsm_add_acc_totp(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    if not message.text:
+        await message.answer(
+            "❌ Please send the TOTP secret as text, send 'skip', or /cancel."
+        )
+        return
+    if is_skip_token(message.text):
+        totp_secret = encode_manual_secret()
+    else:
+        try:
+            totp_secret = _validate_totp_secret(message.text)
+        except ValueError as exc:
+            await message.answer(f"❌ {exc}")
+            return
+
+    sf = _resolve_session_factory(session_factory)
+    await _advance_add_acc_wizard(
+        message, state, sf, updated_fields={"totp_secret": totp_secret}
+    )
+
+
+async def fsm_add_acc_proxy(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    if not message.text:
+        await message.answer(
+            "❌ Please send the proxy URL as text, send 'skip', or /cancel."
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    if is_skip_token(message.text):
+        data = await state.get_data()
+        email = data.get("email")
+        if not email:
+            await message.answer("❌ Missing account email in wizard. Please restart /add_acc.")
+            await state.clear()
+            return
+        proxy_url = make_direct_proxy_url(str(email))
+    else:
+        try:
+            proxy_url = _validate_proxy_url(message.text)
+        except ValueError as exc:
+            await message.answer(f"❌ {exc}")
+            return
+
+    try:
+        async with sf() as session:
+            await _ensure_account_fields_unique(session, proxy_url=proxy_url)
+    except DuplicateAccountFieldError as exc:
+        await message.answer(f"{exc}\nSend a different proxy URL or /cancel.")
+        return
+
+    await _advance_add_acc_wizard(
+        message, state, sf, updated_fields={"proxy_url": proxy_url}
+    )
+
+
+async def cb_add_acc_skip(
+    callback: CallbackQuery,
+    state: FSMContext,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle inline skip buttons for optional TOTP / Proxy steps in /add_acc."""
+    data_str = callback.data or ""
+    field = data_str.split(":", 1)[1].strip() if ":" in data_str else ""
+    current_state = await state.get_state()
+    sf = _resolve_session_factory(session_factory)
+
+    bot_obj = bot or getattr(callback, "bot", None)
+    msg = getattr(callback, "message", None)
+    msg_obj = msg if isinstance(msg, Message) else None
+    chat_id: Optional[int] = None
+    if msg_obj is not None and getattr(msg_obj, "chat", None) is not None:
+        chat_id = int(msg_obj.chat.id)
+    elif getattr(callback, "from_user", None) is not None:
+        chat_id = int(callback.from_user.id)
+
+    async def _answer_cb(text: Optional[str] = None) -> None:
+        if getattr(callback, "bot", None) is not None or bot_obj is not None:
+            try:
+                await callback.answer(text=text)
+            except Exception:
+                pass
+
+    if field == "totp_secret" and current_state == AddAccountStates.totp_secret.state:
+        await _answer_cb("Skipped 2FA (Manual)")
+        await _advance_add_acc_wizard(
+            msg_obj,
+            state,
+            sf,
+            updated_fields={"totp_secret": encode_manual_secret()},
+            bot=bot_obj,
+            chat_id=chat_id,
+        )
+        return
+
+    if field == "proxy_url" and current_state == AddAccountStates.proxy_url.state:
+        fsm_data = await state.get_data()
+        email = fsm_data.get("email")
+        if not email:
+            await _answer_cb("Session expired.")
+            await state.clear()
+            return
+        proxy_url = make_direct_proxy_url(str(email))
+        try:
+            async with sf() as session:
+                await _ensure_account_fields_unique(session, proxy_url=proxy_url)
+        except DuplicateAccountFieldError as exc:
+            await _answer_cb("Duplicate proxy.")
+            await _send_wizard_message(msg_obj, str(exc), bot=bot_obj, chat_id=chat_id)
+            return
+
+        await _answer_cb("Skipped Proxy (Direct)")
+        await _advance_add_acc_wizard(
+            msg_obj,
+            state,
+            sf,
+            updated_fields={"proxy_url": proxy_url},
+            bot=bot_obj,
+            chat_id=chat_id,
+        )
+        return
+
+    await _answer_cb("This step is no longer active.")
+
+
+async def fsm_add_acc_balance(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    if not message.text:
+        await message.answer("❌ Please send the USD balance as a number (or /cancel).")
+        return
+    try:
+        balance_usd = _parse_balance_usd(message.text)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    warning = _high_balance_warning(balance_usd)
+    await _advance_add_acc_wizard(
+        message,
+        state,
+        sf,
+        updated_fields={"balance_usd": balance_usd},
+        extra_notice=warning,
+    )
+
+
+async def fsm_add_acc_rate(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    if not message.text:
+        await message.answer("❌ Please send the funding rate as a number (or /cancel).")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    raw = message.text.strip()
+    if raw.lower() in {"default", "skip", "-"}:
+        async with sf() as session:
+            rate = await get_default_funding_rate(session)
+    else:
+        try:
+            rate = _parse_funding_rate(raw)
+        except ValueError as exc:
+            await message.answer(f"❌ {exc}")
+            return
+
+    await _advance_add_acc_wizard(
+        message, state, sf, updated_fields={"funding_rate": rate}
+    )
+
+
+async def _run_bulk_import(
+    message: Message,
+    raw_text: str,
+    session_factory: SessionFactory,
+) -> None:
+    """Validate, encrypt, and bulk-insert MS accounts from pasted lines."""
+    try:
+        async with session_factory() as session:
+            result = await bulk_import_accounts(session, raw_text)
+    except ValueError as exc:
+        logger.error("Bulk account import failed (encryption/config): {}", exc)
+        await message.answer(
+            f"❌ Failed to import accounts: {exc}\n"
+            "تعذر استيراد الحسابات — تأكد من إعداد ENCRYPTION_KEY."
+        )
+        return
+    except IntegrityError as exc:
+        logger.warning("IntegrityError during /import_accs: {}", exc)
+        await message.answer(
+            "❌ Duplicate email or proxy_url rejected by database constraint.\n"
+            "البريد الإلكتروني أو البروكسي مسجل مسبقاً."
+        )
+        return
+
+    if not result.imported and not result.errors:
+        await message.answer(
+            "ℹ️ No account lines found. Paste one or more lines or /cancel.\n"
+            "لم يتم العثور على أسطر حسابات صالحة."
+        )
+        return
+
+    lines = [
+        f"📥 Bulk Account Import Complete | اكتمل استيراد الحسابات\n",
+        f"• Imported | تم استيراد: {len(result.imported)}",
+        f"• Skipped/Errors | مرفوض/مكرر: {len(result.errors)}",
+    ]
+
+    if result.imported:
+        lines.append("\n✅ Imported Accounts:")
+        for acc in result.imported:
+            warn = " ⚠️" if acc.balance_usd > settings.MAX_ACCOUNT_BALANCE_USD else ""
+            lines.append(
+                f"  • #{acc.id} | {mask_email(acc.email)} | "
+                f"{mask_proxy_url(acc.proxy_url)} | "
+                f"${acc.balance_usd:.2f}{warn} | rate={format_rate(acc.funding_rate)}"
+            )
+
+    if result.errors:
+        lines.append("\n⚠️ Skipped Lines:")
+        for err in result.errors:
+            lines.append(f"  • Line {err.line_number} ({err.email_hint}): {err.reason}")
+
+    await send_long_message(message, "\n".join(lines))
+
+
+async def cmd_import_accs(
+    message: Message,
+    command: CommandObject,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """
+    /import_accs: bulk-import Outlook OAuth2 or TOTP accounts.
+
+    Accepts inline multi-line args or enters FSM to accept pasted lines:
+      email|pass|refresh_token|client_id|proxy_url|balance_usd|funding_rate
+    """
+    sf = _resolve_session_factory(session_factory)
+    await state.clear()
+
+    args_text = (command.args or "").strip()
+    if args_text:
+        await _run_bulk_import(message, args_text, sf)
+        return
+
+    await state.set_state(ImportAccountsStates.waiting_for_lines)
+    await message.answer(
+        "📥 Bulk Import MS Accounts | استيراد حسابات مايكروسوفت بالجملة\n\n"
+        "Paste one or multiple lines (or /cancel):\n"
+        "email|pass|refresh_token|client_id|proxy_url|balance_usd|funding_rate\n\n"
+        "Example:\n"
+        "user1@outlook.com|P@ss123|M.C501_...|9e5f94bc-...|socks5://u:p@1.2.3.4:1080|250.00|0.85\n\n"
+        "Also supports standard TOTP:\n"
+        "user2@live.com|P@ss456|JBSWY3DPEHPK3PXP|http://u:p@5.6.7.8:8080|100.00|0.86",
+    )
+
+
+async def fsm_import_accs_lines(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle pasted multi-line accounts in ImportAccountsStates.waiting_for_lines."""
+    if not message.text or not message.text.strip():
+        await message.answer("❌ Please paste account lines as text (or /cancel).")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    await state.clear()
+    await _run_bulk_import(message, message.text, sf)
+
+
+async def import_steam_bonus_keys(
+    session: AsyncSession,
+    raw_text: str,
+) -> tuple[list[str], list[str], int]:
+    """
+    Parse one-per-line Steam bonus keys, skip duplicates (DB + batch), and
+    persist new ``SteamBonusKey`` rows.
+
+    Returns:
+        ``(added_keys, skipped_keys, available_stock_after)``
+    """
+    candidates: list[str] = []
+    for raw_line in raw_text.splitlines():
+        cleaned = raw_line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        candidates.append(cleaned)
+
+    if not candidates:
+        available = (
+            await session.scalar(
+                select(func.count(SteamBonusKey.id)).where(
+                    SteamBonusKey.is_used.is_(False)
+                )
+            )
+            or 0
+        )
+        return [], [], int(available)
+
+    existing_vals = set(
+        (await session.scalars(select(SteamBonusKey.key_value))).all()
+    )
+    existing_lower = {v.lower() for v in existing_vals}
+    seen_batch_lower: set[str] = set()
+
+    added: list[str] = []
+    skipped: list[str] = []
+
+    for key_val in candidates:
+        if len(key_val) > 64:
+            skipped.append(key_val)
+            continue
+        low = key_val.lower()
+        if low in existing_lower or low in seen_batch_lower:
+            skipped.append(key_val)
+            continue
+        seen_batch_lower.add(low)
+        session.add(SteamBonusKey(key_value=key_val, is_used=False))
+        added.append(key_val)
+
+    await session.flush()
+
+    available_after = (
+        await session.scalar(
+            select(func.count(SteamBonusKey.id)).where(
+                SteamBonusKey.is_used.is_(False)
+            )
+        )
+        or 0
+    )
+    return added, skipped, int(available_after)
+
+
+async def _run_steam_keys_import(
+    message: Message,
+    raw_text: str,
+    session_factory: SessionFactory,
+) -> None:
+    try:
+        async with session_factory() as session:
+            added, skipped, available = await import_steam_bonus_keys(
+                session, raw_text
+            )
+    except IntegrityError as exc:
+        logger.warning("IntegrityError during /add_steam_keys: {}", exc)
+        await message.answer(
+            "❌ Duplicate Steam key rejected by database constraint."
+        )
+        return
+
+    if not added and not skipped:
+        await message.answer(
+            "ℹ️ No Steam keys found. Paste one key per line or /cancel."
+        )
+        return
+
+    await message.answer(
+        f"🎁 Steam Bonus Keys Updated | تم تحديث مخزون مفاتيح Steam\n\n"
+        f"• Added | تمت إضافة: {len(added)}\n"
+        f"• Skipped (duplicates/invalid) | مكرر/مرفوض: {len(skipped)}\n"
+        f"• Available stock | المتاح حالياً: {available}"
+    )
+
+
+async def cmd_add_steam_keys(
+    message: Message,
+    command: CommandObject,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/add_steam_keys: stock the SteamBonusKey table (one key per line)."""
+    sf = _resolve_session_factory(session_factory)
+    await state.clear()
+
+    args_text = (command.args or "").strip()
+    if args_text:
+        await _run_steam_keys_import(message, args_text, sf)
+        return
+
+    await state.set_state(AddSteamKeysStates.waiting_for_keys)
+    await message.answer(
+        "🎁 Add Steam Bonus Keys | إضافة مفاتيح Steam للمكافآت\n\n"
+        "Paste one Steam key per line (or /cancel):\n"
+        "أرسل مفاتيح Steam (مفتاح واحد في كل سطر):"
+    )
+
+
+async def fsm_add_steam_keys(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle pasted Steam keys in AddSteamKeysStates.waiting_for_keys."""
+    if not message.text or not message.text.strip():
+        await message.answer("❌ Please paste Steam keys as text (or /cancel).")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    await state.clear()
+    await _run_steam_keys_import(message, message.text, sf)
+
+
+async def cmd_update_rate(
+    message: Message,
+    command: CommandObject,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/update_rate <account_id|default> <rate>: update account or default funding rate."""
+    try:
+        target, rate = _parse_target_and_value(
+            command.args,
+            id_keys=("account_id", "id", "target"),
+            val_keys=("rate", "funding_rate"),
+            allow_default=True,
+        )
+        if rate <= 0.0 or rate > 1.0:
+            raise ValueError("Funding rate must satisfy 0 < rate <= 1.")
+    except ValueError as exc:
+        await message.answer(
+            f"❌ {exc}\n"
+            "Usage | الاستخدام:\n"
+            "• /update_rate <account_id|default> <rate>\n"
+            "• /update_rate account_id=3 rate=0.87"
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        if target == "default":
+            await upsert_system_setting(
+                session, "DEFAULT_FUNDING_RATE", format_rate(rate)
+            )
+            await message.answer(
+                f"✅ Default funding rate updated | تم تحديث نسبة التمويل الافتراضية\n"
+                f"• SystemSetting['DEFAULT_FUNDING_RATE'] = {format_rate(rate)}"
+            )
+            return
+
+        account = await session.scalar(
+            select(MSAccount).where(MSAccount.id == target).with_for_update()
+        )
+        if account is None:
+            await message.answer(
+                f"❌ MSAccount #{target} not found | الحساب #{target} غير موجود."
+            )
+            return
+
+        old_rate = account.funding_rate
+        account.funding_rate = rate
+        masked = mask_email(account.email)
+
+    await message.answer(
+        f"✅ Funding rate updated | تم تحديث نسبة الحساب\n"
+        f"• Account: #{target} ({masked})\n"
+        f"• Rate: {format_rate(old_rate)} → {format_rate(rate)}"
+    )
+
+
+async def cmd_update_balance(
+    message: Message,
+    command: CommandObject,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/update_balance <account_id> <balance_usd>: update account USD balance."""
+    try:
+        target, balance_usd = _parse_target_and_value(
+            command.args,
+            id_keys=("account_id", "id"),
+            val_keys=("balance_usd", "balance"),
+            allow_default=False,
+        )
+        if balance_usd < 0.0:
+            raise ValueError("Balance must be >= 0 USD.")
+    except ValueError as exc:
+        await message.answer(
+            f"❌ {exc}\n"
+            "Usage | الاستخدام:\n"
+            "• /update_balance <account_id> <balance_usd>\n"
+            "• /update_balance account_id=3 balance_usd=450.00"
+        )
+        return
+
+    assert isinstance(target, int)
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        account = await session.scalar(
+            select(MSAccount).where(MSAccount.id == target).with_for_update()
+        )
+        if account is None:
+            await message.answer(
+                f"❌ MSAccount #{target} not found | الحساب #{target} غير موجود."
+            )
+            return
+
+        old_balance = account.balance_usd
+        account.balance_usd = balance_usd
+        masked = mask_email(account.email)
+
+    lines = [
+        "✅ Account balance updated | تم تحديث رصيد الحساب",
+        f"• Account: #{target} ({masked})",
+        f"• Balance: ${old_balance:.2f} → ${balance_usd:.2f}",
+    ]
+    warning = _high_balance_warning(balance_usd)
+    if warning:
+        lines.append(f"\n{warning}")
+
+    await message.answer("\n".join(lines))
+
+
+_GIFT_CARD_DENOMINATIONS: tuple[int, ...] = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 75, 100)
+_DUST_BALANCE_CEILING_USD = Decimal("25.00")
+_RETIRE_THRESHOLD_USD = Decimal("1.00")
+
+
+def _find_best_refill_option(
+    *,
+    balance: Decimal,
+    funding_rate: Decimal,
+    listing_candidates: list[tuple[DigisellerListing, XboxGame, Decimal]],
+    fee_pct: Decimal,
+    min_profit: Decimal,
+) -> Optional[tuple[bool, int, Decimal, Decimal, Decimal, XboxGame]]:
+    """
+    Find the best (zero_out_ok, card_usd, remainder, net_profit, xbox_cost, game) plan
+    for topping up a dust MS account to buy one profitable listed game and drain < $1.00.
+    """
+    exact_matches: list[tuple[int, Decimal, Decimal, Decimal, XboxGame]] = []
+    fallback_matches: list[tuple[int, Decimal, Decimal, Decimal, XboxGame]] = []
+
+    for listing, game, xbox_cost in listing_candidates:
+        sell_price = Decimal(str(listing.current_price_usd)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        net_profit = calculate_net_profit(
+            sell_price_usd=sell_price,
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=funding_rate,
+            total_fee_pct=fee_pct,
+        )
+        if net_profit <= Decimal("0.00"):
+            continue
+        meets_min = net_profit >= min_profit
+        for card_usd in _GIFT_CARD_DENOMINATIONS:
+            new_balance = balance + Decimal(str(card_usd))
+            if new_balance < xbox_cost:
+                continue
+            remainder = (new_balance - xbox_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            entry = (card_usd, remainder, -net_profit, xbox_cost, game)
+            if remainder < _RETIRE_THRESHOLD_USD and meets_min:
+                exact_matches.append(entry)
+            elif remainder < _RETIRE_THRESHOLD_USD:
+                fallback_matches.append(entry)
+            elif meets_min:
+                fallback_matches.append(entry)
+
+    if exact_matches:
+        exact_matches.sort(key=lambda item: (item[0], item[1], item[2]))
+        card_usd, remainder, neg_profit, xbox_cost, game = exact_matches[0]
+        return (True, card_usd, remainder, -neg_profit, xbox_cost, game)
+
+    if fallback_matches:
+        fallback_matches.sort(key=lambda item: (item[1] >= _RETIRE_THRESHOLD_USD, item[0], item[1], item[2]))
+        card_usd, remainder, neg_profit, xbox_cost, game = fallback_matches[0]
+        return (remainder < _RETIRE_THRESHOLD_USD, card_usd, remainder, -neg_profit, xbox_cost, game)
+
+    return None
+
+
+async def cmd_refill_plan(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """
+    /refill_plan:
+      Inspect active MS accounts with dust balances ($1.00 <= balance < $25.00 or
+      unable to cover the cheapest active listing) and suggest the smallest USD gift card
+      top-up needed to fulfill one profitable active listing and drain balance < $1.00.
+    """
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        active_accounts = list(
+            await session.scalars(
+                select(MSAccount)
+                .where(MSAccount.status == MSAccountStatus.active.value)
+                .order_by(MSAccount.balance_usd.asc(), MSAccount.id.asc())
+            )
+        )
+        listing_rows = list(
+            (
+                await session.execute(
+                    select(DigisellerListing, XboxGame)
+                    .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                    .where(DigisellerListing.is_active.is_(True))
+                    .order_by(DigisellerListing.id.asc())
+                )
+            ).all()
+        )
+
+    if not active_accounts:
+        await message.answer("⚪ No active MS accounts found | لا توجد حسابات مايكروسوفت نشطة.")
+        return
+
+    listing_candidates: list[tuple[DigisellerListing, XboxGame, Decimal]] = []
+    for listing, game in listing_rows:
+        raw_cost = (
+            game.us_sale_price_usd
+            if game.is_on_sale and game.us_sale_price_usd is not None
+            else game.us_list_price_usd
+        )
+        if raw_cost is None:
+            continue
+        xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if xbox_cost > Decimal("0.00"):
+            listing_candidates.append((listing, game, xbox_cost))
+
+    cheapest_cost = min((item[2] for item in listing_candidates), default=None)
+    dust_accounts: list[MSAccount] = []
+    for acc in active_accounts:
+        bal = Decimal(str(acc.balance_usd)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if bal < _DUST_BALANCE_CEILING_USD or (cheapest_cost is not None and bal < cheapest_cost):
+            dust_accounts.append(acc)
+
+    if not dust_accounts:
+        cheapest_str = f"${cheapest_cost:.2f}" if cheapest_cost is not None else "N/A"
+        await message.answer(
+            "✅ No dust accounts found | لا توجد حسابات بأرصدة متبقية صغيرة.\n"
+            f"All active accounts are >= $25.00 and cover cheapest active listing ({cheapest_str})."
+        )
+        return
+
+    fee_pct = settings.total_fee_decimal
+    min_profit = settings.min_net_profit_decimal
+    lines = ["🧮 Gift Card Refill & Zero-Out Plan | خطة شحن وتصفير الحسابات:\n"]
+
+    for acc in dust_accounts:
+        bal = Decimal(str(acc.balance_usd)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        masked = mask_email(acc.email)
+        if bal < _RETIRE_THRESHOLD_USD:
+            lines.append(
+                f"• #{acc.id} ({masked}) | Balance: ${bal:.2f}\n"
+                f"  ♻️ Ready to retire now (< $1.00) — run /retire_acc {acc.id}"
+            )
+            continue
+
+        if not listing_candidates:
+            lines.append(
+                f"• #{acc.id} ({masked}) | Balance: ${bal:.2f}\n"
+                "  ℹ️ No active listings in DB to match against yet."
+            )
+            continue
+
+        acc_rate = Decimal(str(acc.funding_rate))
+        plan = _find_best_refill_option(
+            balance=bal,
+            funding_rate=acc_rate,
+            listing_candidates=listing_candidates,
+            fee_pct=fee_pct,
+            min_profit=min_profit,
+        )
+        if plan is None:
+            lines.append(
+                f"• #{acc.id} ({masked}) | Balance: ${bal:.2f}\n"
+                f"  ⚠️ No profitable listing match found with standard gift cards; consider /retire_acc {acc.id}"
+            )
+            continue
+
+        zero_out_ok, card_usd, remainder, net_profit, xbox_cost, game = plan
+        new_bal = (bal + Decimal(str(card_usd))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        tag = "✅ Auto-retire (< $1.00)" if zero_out_ok else "ℹ️ Partial drain"
+        lines.append(
+            f"• #{acc.id} ({masked}) | Balance: ${bal:.2f}\n"
+            f"  💳 Top-up +${card_usd} gift card → ${new_bal:.2f}\n"
+            f"  🎮 Fulfill: {game.title} (${xbox_cost:.2f}) | Est. Net Profit: ${net_profit:.2f}\n"
+            f"  🧾 Remaining after 1 sale: ${remainder:.2f} [{tag}]"
+        )
+
+    await send_long_message(message, "\n".join(lines))
+
+
+async def cmd_retire_acc(
+    message: Message,
+    command: CommandObject,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/retire_acc <account_id> — Manually retire/disable an MS account."""
+    raw_args = (command.args or "").strip()
+    if raw_args.startswith("#"):
+        raw_args = raw_args[1:].strip()
+    acc_id: Optional[int] = None
+    if "=" in raw_args:
+        kv = _parse_kv_args(raw_args)
+        val = kv.get("account_id") or kv.get("id")
+        if val is not None and val.lstrip("#").isdigit():
+            acc_id = int(val.lstrip("#"))
+    elif raw_args.isdigit():
+        acc_id = int(raw_args)
+
+    if acc_id is None or acc_id <= 0:
+        await message.answer(
+            "❌ Usage | الاستخدام:\n"
+            "• /retire_acc <account_id>\n"
+            "• /retire_acc account_id=3"
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        account = await session.scalar(
+            select(MSAccount).where(MSAccount.id == acc_id).with_for_update()
+        )
+        if account is None:
+            await message.answer(
+                f"❌ MSAccount #{acc_id} not found | الحساب #{acc_id} غير موجود."
+            )
+            return
+
+        bal = Decimal(str(account.balance_usd)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        note = "retired_zeroed" if bal < _RETIRE_THRESHOLD_USD else "retired_manual"
+        account.status = MSAccountStatus.disabled.value
+        account.notes = note
+        masked = mask_email(account.email)
+
+    await message.answer(
+        f"♻️ MS Account retired | تم إيقاف وتقاعد الحساب\n"
+        f"• Account: #{acc_id} ({masked})\n"
+        f"• Remaining Balance: ${bal:.2f}\n"
+        f"• Status: disabled ({note})"
+    )
+
+
+async def cmd_panic_stop(
+    message: Message,
+    command: CommandObject,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """
+    /panic_stop [reason]:
+      1. Set SystemSetting('PANIC_STOP', 'true') immediately.
+      2. Pause all active DigisellerListing rows via digiseller_client.set_product_active(pid, False).
+      3. Mark paused rows is_active=False in DB and report count.
+    """
+    reason = (command.args or "").strip() or None
+    sf = _resolve_session_factory(session_factory)
+
+    # Step 1: persist PANIC_STOP=true immediately before remote API calls
+    async with sf() as session:
+        await upsert_system_setting(session, "PANIC_STOP", "true")
+        if reason is not None:
+            await upsert_system_setting(session, "PANIC_STOP_REASON", reason)
+
+        active_rows = (
+            await session.execute(
+                select(DigisellerListing.id, DigisellerListing.digiseller_product_id)
+                .where(DigisellerListing.is_active.is_(True))
+                .order_by(DigisellerListing.id.asc())
+            )
+        ).all()
+
+    logger.warning(
+        "PANIC_STOP triggered by admin (reason={!r}), active_listings={}",
+        reason,
+        len(active_rows),
+    )
+
+    paused_listing_ids: list[int] = []
+    failed_listings: list[tuple[int, str]] = []
+
+    async with _resolve_digiseller_client(digiseller_client, sf) as client:
+        for listing_id, product_id in active_rows:
+            try:
+                await client.set_product_active(product_id, False)
+            except Exception as exc:
+                logger.error(
+                    "PANIC_STOP failed to pause Digiseller product_id={}: {}",
+                    product_id,
+                    exc,
+                )
+                failed_listings.append((product_id, str(exc)))
+            else:
+                paused_listing_ids.append(listing_id)
+
+    if paused_listing_ids:
+        async with sf() as session:
+            listings = (
+                await session.scalars(
+                    select(DigisellerListing)
+                    .where(DigisellerListing.id.in_(paused_listing_ids))
+                    .with_for_update()
+                )
+            ).all()
+            for listing in listings:
+                listing.is_active = False
+
+    lines = [
+        "⛔ PANIC STOP activated. All operations halted.",
+        "تم تفعيل الإيقاف الطارئ وإيقاف جميع العمليات.",
+    ]
+    if reason:
+        lines.append(f"• Reason | السبب: {reason}")
+    lines.append(
+        f"• Listings paused | العروض المتوقفة: {len(paused_listing_ids)}/{len(active_rows)}"
+    )
+    if settings.DRY_RUN:
+        lines.append("• Mode: DRY_RUN=True (API pause simulated; DB updated)")
+    if failed_listings:
+        failed_ids = ", ".join(str(pid) for pid, _ in failed_listings)
+        lines.append(
+            f"⚠️ Failed to pause {len(failed_listings)} listing(s) ({failed_ids}); "
+            "they remain is_active=True for retry."
+        )
+
+    await message.answer("\n".join(lines))
+
+
+async def cmd_resume(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/resume: clear PANIC_STOP without blindly re-enabling old listings."""
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        await upsert_system_setting(session, "PANIC_STOP", "false")
+
+    logger.info("PANIC_STOP cleared via /resume by admin")
+    await message.answer(
+        "✅ PANIC STOP cleared (PANIC_STOP=false) | تم رفع الإيقاف الطارئ\n\n"
+        "• Previously paused listings remain disabled (is_active=False) and were NOT "
+        "blindly re-enabled.\n"
+        "• العروض المتوقفة سابقاً ما زالت معطلة حفاظاً على الأسعار.\n"
+        f"• Current DRY_RUN={settings.DRY_RUN}\n\n"
+        "👉 Please run /scan to re-evaluate current prices and sales before re-listing.\n"
+        "👉 يُرجى تشغيل /scan لمراجعة الأسعار قبل إعادة تفعيل أي عرض."
+    )
+
+
+async def cmd_scan(
+    message: Message,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    scanner_service: Optional[ScannerService] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """/scan: trigger one immediate ScannerService cycle and send Deal Cards."""
+    if _scan_lock.locked():
+        await message.answer(
+            "⏳ فحص السوق قيد التشغيل حالياً، انتظر انتهاء الدورة الحالية..."
+        )
+        return
+
+    async with _scan_lock:
+        token = _scan_lock_held.set(True)
+        try:
+            sf = _resolve_session_factory(session_factory)
+            bot_obj = bot or message.bot
+            target_chat_id = (
+                int(message.chat.id)
+                if getattr(message, "chat", None) is not None and isinstance(message.chat.id, int)
+                else settings.TELEGRAM_ADMIN_ID
+            )
+
+            try:
+                async with sf() as session:
+                    if await is_panic_stopped(session):
+                        await message.answer(
+                            "⛔ PANIC_STOP is active — /scan aborted. Run /resume first.\n"
+                            "الإيقاف الطارئ مفعل — تم إيقاف الفحص."
+                        )
+                        return
+
+                    async with resolve_scanner_service(scanner_service) as scanner:
+                        scan_result = await scanner.run_scan_cycle(session)
+
+                    if scan_result.panic_stopped:
+                        await message.answer(
+                            "⛔ PANIC_STOP is active — /scan aborted. Run /resume first."
+                        )
+                        return
+
+                    pending_opps = [
+                        opp
+                        for opp in scan_result.opportunities
+                        if opp.status == OpportunityStatus.pending_approval.value
+                    ]
+                    games_by_pid: dict[str, XboxGame] = {}
+                    if pending_opps:
+                        pids = list({opp.xbox_product_id for opp in pending_opps})
+                        rows = (
+                            await session.scalars(
+                                select(XboxGame).where(XboxGame.product_id.in_(pids))
+                            )
+                        ).all()
+                        games_by_pid = {row.product_id: row for row in rows}
+            except Exception as exc:
+                logger.exception("Manual /scan failed: {}", exc)
+                await message.answer(f"❌ Market scan failed | فشل فحص السوق: {exc}")
+                return
+
+            paused_pids: list[int] = []
+            if scan_result.listings_to_pause:
+                paused_pids, _ = await pause_listings_from_alerts(
+                    session_factory=sf,
+                    digiseller_client=digiseller_client,
+                    bot=bot_obj,
+                    alerts=scan_result.listings_to_pause,
+                    admin_id=target_chat_id,
+                )
+
+            sent_cards = 0
+            if bot_obj is not None:
+                for opp in pending_opps:
+                    game = games_by_pid.get(opp.xbox_product_id)
+                    if game is None:
+                        continue
+                    await send_deal_card(bot_obj, opp, game, chat_id=target_chat_id)
+                    sent_cards += 1
+
+            lines = [
+                "🔍 Market Scan Complete | اكتمل فحص السوق\n",
+                f"• Games scanned: {scan_result.games_scanned} (upserted: {scan_result.games_upserted})",
+                f"• Deal cards sent (pending_approval): {sent_cards}",
+            ]
+            if paused_pids:
+                lines.append(f"• Listings paused (expiry/margin guard): {len(paused_pids)}")
+            if sent_cards == 0:
+                lines.append("• No new profitable opportunities staged.")
+
+            await message.answer("\n".join(lines))
+        finally:
+            _scan_lock_held.reset(token)
+
+
+async def cmd_listings(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/listings: show active Digiseller listings with current price, hard floor, net profit & status."""
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = (
+            await session.scalars(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).all()
+        active_rows = (
+            await session.execute(
+                select(DigisellerListing, XboxGame)
+                .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .where(DigisellerListing.is_active.is_(True))
+                .order_by(DigisellerListing.id.asc())
+            )
+        ).all()
+        inactive_count = (
+            await session.scalar(
+                select(func.count(DigisellerListing.id)).where(
+                    DigisellerListing.is_active.is_(False)
+                )
+            )
+            or 0
+        )
+
+    if not active_rows:
+        await message.answer(
+            f"📭 No active Digiseller listings found (paused/inactive: {inactive_count}).\n"
+            "لا توجد عروض نشطة حالياً."
+        )
+        return
+
+    min_profit = settings.min_net_profit_decimal
+    total_fee = settings.total_fee_decimal
+    lines = [
+        f"🛒 Active Plati Listings ({len(active_rows)}, paused: {inactive_count}) | العروض النشطة:\n"
+    ]
+
+    for listing, game in active_rows:
+        raw_cost = (
+            game.us_sale_price_usd
+            if game.is_on_sale and game.us_sale_price_usd is not None
+            else game.us_list_price_usd
+        )
+        xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        curr_price = Decimal(str(listing.current_price_usd)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        eff_rate = compute_effective_funding_rate(
+            accounts, xbox_cost, default_rate=default_rate
+        )
+        floor_price = calculate_min_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            min_profit_usd=min_profit,
+            total_fee_pct=total_fee,
+        )
+        net_profit = calculate_net_profit(
+            sell_price_usd=curr_price,
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            total_fee_pct=total_fee,
+        )
+        status_label = (
+            "🟢 OK"
+            if net_profit >= min_profit
+            else f"🛑 BELOW FLOOR (<${min_profit:.2f})"
+        )
+        lines.append(
+            f"• #{listing.digiseller_product_id} | {game.title} ({game.product_id})\n"
+            f"  Price: ${curr_price:.2f} | Floor: ${floor_price:.2f} | "
+            f"Net Profit: ${net_profit:.2f} | {status_label}\n"
+            f"  🔗 https://plati.market/itm/{listing.digiseller_product_id}"
+        )
+
+    await send_long_message(message, "\n".join(lines))
+
+
+async def cmd_reprice(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    repricer_service: Optional[RepricerService] = None,
+) -> None:
+    """/reprice: trigger an immediate competitive repricing cycle and report results."""
+    sf = _resolve_session_factory(session_factory)
+    repricer = repricer_service or RepricerService()
+
+    try:
+        async with sf() as session:
+            async with _resolve_digiseller_client(digiseller_client, sf) as client:
+                if plati_analyzer is not None:
+                    result = await repricer.run_reprice_cycle(
+                        session,
+                        plati_analyzer,
+                        client,
+                        bot=None,
+                    )
+                else:
+                    async with httpx.AsyncClient(
+                        timeout=30.0, follow_redirects=True
+                    ) as http:
+                        analyzer = PlatiAnalyzer(http)
+                        result = await repricer.run_reprice_cycle(
+                            session,
+                            analyzer,
+                            client,
+                            bot=None,
+                        )
+    except Exception as exc:
+        logger.exception("Manual /reprice failed: {}", exc)
+        await message.answer(f"❌ Auto-repricer failed | فشل تحديث الأسعار: {exc}")
+        return
+
+    summary = format_reprice_summary(result)
+    markup = build_reprice_alert_keyboard(result)
+    if len(summary) > 3800 and getattr(message, "bot", None) is not None:
+        await send_telegram_text(
+            message.bot,
+            int(message.chat.id),
+            summary,
+            reply_markup=markup,
+        )
+        return
+    await message.answer(summary, reply_markup=markup)
+
+
+def _extract_command_args(message: Message, command: Optional[CommandObject]) -> str:
+    """Return command argument string from CommandObject or message.text fallback."""
+    if command is not None and command.args is not None:
+        return command.args.strip()
+    text = (getattr(message, "text", None) or "").strip()
+    parts = text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _parse_digiseller_product_payload(
+    data: dict[str, Any],
+    digi_pid: int,
+) -> tuple[str, Decimal]:
+    """Extract (title, price_usd) from GET /api/products/{id}/data response."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid Digiseller response for #{digi_pid}")
+
+    retval = data.get("retval")
+    if retval is not None and str(retval) != "0":
+        desc = data.get("retdesc") or data.get("desc") or data.get("message") or f"retval={retval}"
+        raise ValueError(f"Digiseller API error for #{digi_pid}: {desc}")
+
+    product = data.get("product") if isinstance(data.get("product"), dict) else data
+    if not isinstance(product, dict) or not product:
+        raise ValueError(f"Product #{digi_pid} payload missing")
+
+    title = str(product.get("name") or product.get("title") or "").strip()
+    if not title:
+        raise ValueError(f"Product #{digi_pid} returned an empty title")
+
+    prices = product.get("prices") if isinstance(product.get("prices"), dict) else {}
+    default_prices = prices.get("default") if isinstance(prices.get("default"), dict) else {}
+    initial_prices = prices.get("initial") if isinstance(prices.get("initial"), dict) else {}
+
+    raw_price = next(
+        (
+            val
+            for val in (
+                default_prices.get("USD"),
+                initial_prices.get("USD"),
+                prices.get("USD"),
+                product.get("price_usd"),
+                product.get("price"),
+            )
+            if val is not None and val != ""
+        ),
+        None,
+    )
+    if raw_price is None:
+        raise ValueError(f"Product #{digi_pid} has no USD price in response")
+
+    try:
+        price_usd = Decimal(str(raw_price).replace(",", ".").strip()).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid USD price for #{digi_pid}: {raw_price!r}") from exc
+
+    if price_usd < Decimal("0.00"):
+        raise ValueError(f"Negative price for #{digi_pid}: {price_usd}")
+
+    return title, price_usd
+
+
+async def _fetch_live_digiseller_product(
+    digi_pid: int,
+    *,
+    sf: SessionFactory,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Fetch GET /api/products/{digi_pid}/data?currency=USD&lang=en-US cleanly."""
+    if http_client is not None:
+        resp = await http_client.get(
+            f"https://api.digiseller.ru/api/products/{digi_pid}/data",
+            params={"currency": "USD", "lang": "en-US"},
+            headers={"Accept": "application/json"},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload if isinstance(payload, dict) else {}
+
+    if digiseller_client is not None and callable(
+        getattr(digiseller_client, "get_product_data", None)
+    ):
+        maybe_coro = digiseller_client.get_product_data(digi_pid)
+        if inspect.isawaitable(maybe_coro):
+            res = await maybe_coro
+            return res if isinstance(res, dict) else {}
+
+    async with _resolve_digiseller_client(None, sf) as tmp_client:
+        return await tmp_client.get_product_data(digi_pid)
+
+
+def _extract_seller_good_fields(item: dict[str, Any]) -> tuple[int, str, int, Optional[Decimal]]:
+    """Normalize a row returned by POST /api/seller-goods into (pid, title, sales, price_usd)."""
+    raw_pid = next(
+        (item.get(k) for k in ("id_goods", "id", "product_id") if item.get(k) is not None),
+        0,
+    )
+    try:
+        pid = int(float(str(raw_pid).strip()))
+    except (ValueError, TypeError):
+        pid = 0
+
+    title = str(
+        item.get("name_goods")
+        or item.get("name")
+        or item.get("title")
+        or f"Product #{pid}"
+    ).strip()
+
+    raw_sales = next(
+        (
+            item.get(k)
+            for k in ("cnt_sell", "cntsell", "sales_count", "sales", "sells")
+            if item.get(k) is not None and item.get(k) != ""
+        ),
+        0,
+    )
+    try:
+        sales_count = int(float(str(raw_sales).strip()))
+    except (ValueError, TypeError):
+        sales_count = 0
+
+    prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
+    default_prices = prices.get("default") if isinstance(prices.get("default"), dict) else {}
+    raw_price = next(
+        (
+            val
+            for val in (
+                item.get("price_usd"),
+                default_prices.get("USD"),
+                prices.get("USD"),
+                item.get("price"),
+            )
+            if val is not None and val != ""
+        ),
+        None,
+    )
+    price_usd: Optional[Decimal] = None
+    if raw_price is not None:
+        try:
+            price_usd = Decimal(str(raw_price).replace(",", ".").strip()).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        except (InvalidOperation, ValueError):
+            price_usd = None
+
+    return pid, title, sales_count, price_usd
+
+
+_AUTO_SYNC_IGNORE_PREFIX = "AUTO_SYNC_IGNORED:"
+
+
+def _is_seller_good_active(item: dict[str, Any]) -> bool:
+    """Return True unless Digiseller /api/seller-goods marks the product inactive/unavailable."""
+    for flag_key in ("is_available", "in_stock", "enabled", "is_active"):
+        if flag_key in item and item[flag_key] in (0, "0", False, "false", "disabled", "inactive"):
+            return False
+    for state_key in ("status", "state"):
+        val = item.get(state_key)
+        if isinstance(val, str) and val.strip().lower() in {"disabled", "inactive", "hidden"}:
+            return False
+    return True
+
+
+def _build_auto_sync_keyboard(
+    reprice_res: Any,
+    unmatched_items: list[tuple[int, str, Optional[Decimal], str]],
+) -> Optional[InlineKeyboardMarkup]:
+    rows: list[list[InlineKeyboardButton]] = []
+    stop_markup = build_reprice_alert_keyboard(reprice_res) if reprice_res is not None else None
+    if stop_markup is not None:
+        rows.extend(stop_markup.inline_keyboard)
+
+    for pid, _title, _price, _reason in unmatched_items[:20]:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🙈 Ignore #{pid}",
+                    callback_data=f"autosync_ignore:{pid}",
+                ),
+                InlineKeyboardButton(
+                    text=f"🔍 Review #{pid}",
+                    callback_data=f"autosync_review:{pid}",
+                ),
+            ]
+        )
+
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def cmd_auto_sync(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    repricer_service: Optional[RepricerService] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """
+    /auto_sync:
+      1. Fetch all active seller products via DigisellerClient.get_seller_goods().
+      2. For each product not yet in DigisellerListing (and not ignored), match against
+         the Xbox US Store via search_xbox_product_by_title().
+      3. Upsert XboxGame, insert DigisellerListing(is_active=True), and run an immediate
+         RepricerService check.
+      4. Send a clean Telegram report listing synced products (Xbox US price, Stop-Loss
+         floor, competitor status) and flagging unmatched listings with Ignore/Review buttons.
+    """
+    sf = _resolve_session_factory(session_factory)
+
+    # Step 1: Fetch all active seller goods from Digiseller
+    all_goods: list[dict[str, Any]] = []
+    seen_good_pids: set[int] = set()
+    try:
+        async with _resolve_digiseller_client(digiseller_client, sf) as client:
+            for page in range(1, 11):
+                batch = await client.get_seller_goods(page=page, rows=100)
+                if not batch:
+                    break
+                for item in batch:
+                    if not isinstance(item, dict) or not _is_seller_good_active(item):
+                        continue
+                    pid, title, sales_count, price_usd = _extract_seller_good_fields(item)
+                    if pid <= 0 or pid in seen_good_pids:
+                        continue
+                    seen_good_pids.add(pid)
+                    all_goods.append(
+                        {
+                            "pid": pid,
+                            "title": title,
+                            "sales_count": sales_count,
+                            "price_usd": price_usd,
+                        }
+                    )
+                if len(batch) < 100:
+                    break
+
+            # Hydrate any missing USD price before DB transaction
+            for good in all_goods:
+                if good["price_usd"] is None:
+                    try:
+                        raw_data = await _fetch_live_digiseller_product(
+                            good["pid"],
+                            sf=sf,
+                            digiseller_client=client,
+                            http_client=http_client,
+                        )
+                        parsed_title, live_price = _parse_digiseller_product_payload(
+                            raw_data, good["pid"]
+                        )
+                        if parsed_title:
+                            good["title"] = parsed_title
+                        good["price_usd"] = live_price
+                    except Exception as exc:
+                        logger.debug(
+                            "/auto_sync failed hydrating price for #{}: {}", good["pid"], exc
+                        )
+    except Exception as exc:
+        logger.exception("/auto_sync failed fetching seller goods: {}", exc)
+        await message.answer(
+            f"❌ Failed to fetch seller goods from Digiseller | تعذر جلب منتجاتك:\n{exc}"
+        )
+        return
+
+    if not all_goods:
+        await message.answer(
+            "📭 No active products found on your Digiseller account.\n"
+            "لا توجد منتجات نشطة في حسابك حالياً."
+        )
+        return
+
+    # Step 2: Inspect existing DB tracking & ignored flags (read-only)
+    async with sf() as session:
+        existing_rows = (
+            await session.execute(
+                select(
+                    DigisellerListing.digiseller_product_id,
+                    DigisellerListing.xbox_product_id,
+                )
+            )
+        ).all()
+        ignored_rows = (
+            await session.scalars(
+                select(SystemSetting).where(
+                    SystemSetting.key.startswith(_AUTO_SYNC_IGNORE_PREFIX)
+                )
+            )
+        ).all()
+
+    tracked_digi_pids = {int(digi_pid) for digi_pid, _ in existing_rows}
+    tracked_xbox_to_digi = {str(xbox_pid): int(digi_pid) for digi_pid, xbox_pid in existing_rows}
+    ignored_pids: set[int] = set()
+    for row in ignored_rows:
+        if row.value.strip().lower() == "true":
+            suffix = row.key[len(_AUTO_SYNC_IGNORE_PREFIX) :].strip()
+            if suffix.isdigit():
+                ignored_pids.add(int(suffix))
+
+    candidates = [
+        g
+        for g in all_goods
+        if g["pid"] not in tracked_digi_pids and g["pid"] not in ignored_pids
+    ]
+    already_tracked_count = sum(1 for g in all_goods if g["pid"] in tracked_digi_pids)
+    ignored_count = sum(
+        1 for g in all_goods if g["pid"] not in tracked_digi_pids and g["pid"] in ignored_pids
+    )
+
+    if not candidates:
+        await message.answer(
+            f"✅ Auto-Sync Complete | اكتملت المزامنة التلقائية\n\n"
+            f"• Active Digiseller products: {len(all_goods)}\n"
+            f"• Already tracked: {already_tracked_count}\n"
+            f"• Ignored: {ignored_count}\n"
+            f"• New listings to sync: 0"
+        )
+        return
+
+    # Step 3: Match each untracked candidate against Xbox US Store OUTSIDE any DB write lock
+    matched_entries: list[tuple[int, str, Decimal, Any]] = []
+    unmatched_entries: list[tuple[int, str, Optional[Decimal], str]] = []
+
+    owns_http = http_client is None and xbox_catalog is None
+    managed_http = (
+        httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+        if owns_http
+        else http_client
+    )
+    try:
+        for cand in candidates:
+            pid: int = cand["pid"]
+            title: str = cand["title"]
+            live_price: Optional[Decimal] = cand["price_usd"]
+
+            try:
+                if xbox_catalog is not None:
+                    xbox_match = await xbox_catalog.search_xbox_product_by_title(title)
+                else:
+                    xbox_match = await search_xbox_product_by_title(
+                        title, httpx_client=managed_http
+                    )
+            except Exception as exc:
+                logger.warning("/auto_sync Xbox lookup error for #{} ({}): {}", pid, title, exc)
+                unmatched_entries.append((pid, title, live_price, f"Xbox lookup error: {exc}"))
+                continue
+
+            if xbox_match is None:
+                unmatched_entries.append(
+                    (pid, title, live_price, "No matching giftable Xbox US game found")
+                )
+                continue
+
+            if xbox_match.product_id in tracked_xbox_to_digi:
+                linked_pid = tracked_xbox_to_digi[xbox_match.product_id]
+                unmatched_entries.append(
+                    (
+                        pid,
+                        title,
+                        live_price,
+                        f"Xbox ID {xbox_match.product_id} already linked to #{linked_pid}",
+                    )
+                )
+                continue
+
+            tracked_xbox_to_digi[xbox_match.product_id] = pid
+            matched_entries.append(
+                (pid, title, live_price or Decimal("0.00"), xbox_match)
+            )
+    finally:
+        if owns_http and managed_http is not None:
+            await managed_http.aclose()
+
+    # Step 4: Upsert XboxGame and insert DigisellerListing(is_active=True)
+    synced_pids: list[int] = []
+    if matched_entries:
+        async with sf() as session:
+            await upsert_xbox_games(session, [entry[3] for entry in matched_entries])
+            for pid, _title, live_price, xbox_match in matched_entries:
+                session.add(
+                    DigisellerListing(
+                        digiseller_product_id=pid,
+                        xbox_product_id=xbox_match.product_id,
+                        current_price_usd=float(live_price),
+                        is_active=True,
+                    )
+                )
+                synced_pids.append(pid)
+            await session.flush()
+
+    # Step 5: Run immediate RepricerService check on newly synced listings
+    reprice_res = None
+    outcome_by_pid: dict[int, Any] = {}
+    default_rate = Decimal(str(settings.DEFAULT_FUNDING_RATE))
+    accounts: list[MSAccount] = []
+
+    if synced_pids:
+        repricer = repricer_service or RepricerService()
+        try:
+            async with sf() as session:
+                default_rate = Decimal(str(await get_default_funding_rate(session)))
+                accounts = list(
+                    (
+                        await session.scalars(
+                            select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                        )
+                    ).all()
+                )
+                async with _resolve_digiseller_client(digiseller_client, sf) as client:
+                    if plati_analyzer is not None:
+                        reprice_res = await repricer.run_reprice_cycle(
+                            session,
+                            plati_analyzer,
+                            client,
+                            bot=None,
+                            digiseller_product_ids=synced_pids,
+                        )
+                    elif http_client is not None:
+                        analyzer = PlatiAnalyzer(http_client)
+                        reprice_res = await repricer.run_reprice_cycle(
+                            session,
+                            analyzer,
+                            client,
+                            bot=None,
+                            digiseller_product_ids=synced_pids,
+                        )
+                    else:
+                        async with httpx.AsyncClient(
+                            timeout=30.0, follow_redirects=True
+                        ) as http:
+                            analyzer = PlatiAnalyzer(http)
+                            reprice_res = await repricer.run_reprice_cycle(
+                                session,
+                                analyzer,
+                                client,
+                                bot=None,
+                                digiseller_product_ids=synced_pids,
+                            )
+            if reprice_res is not None:
+                outcome_by_pid = {
+                    o.digiseller_product_id: o for o in reprice_res.outcomes
+                }
+        except Exception as exc:
+            logger.exception("/auto_sync repricer check failed: {}", exc)
+
+    # Step 6: Build clean Telegram report
+    mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
+    lines = [
+        f"🔄 Auto-Sync Report{mode_tag} | تقرير المزامنة التلقائية\n",
+        f"• Active seller products scanned: {len(all_goods)}",
+        f"• Newly synced & tracked: {len(matched_entries)}",
+        f"• Already tracked: {already_tracked_count} | Ignored: {ignored_count}",
+        f"• Unmatched / Needs review: {len(unmatched_entries)}",
+    ]
+
+    if matched_entries:
+        lines.append("\n✅ Auto-Synced Products | المنتجات المتزامنة:")
+        for pid, _digi_title, live_price, xbox_match in matched_entries:
+            xbox_cost = (
+                xbox_match.us_sale_price_usd
+                if xbox_match.is_on_sale and xbox_match.us_sale_price_usd is not None
+                else xbox_match.us_list_price_usd
+            )
+            sale_tag = (
+                f" (Sale, list ${xbox_match.us_list_price_usd:.2f})"
+                if xbox_match.is_on_sale and xbox_match.us_sale_price_usd is not None
+                else ""
+            )
+            outcome = outcome_by_pid.get(pid)
+            if outcome is not None:
+                d = outcome.decision
+                if d.lowest_competitor_usd is not None:
+                    comp_label = outcome.competitor_seller_name or (
+                        f"#{outcome.competitor_product_id}"
+                        if outcome.competitor_product_id is not None
+                        else "Competitor"
+                    )
+                    comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
+                else:
+                    comp_str = "None found (holding above floor)"
+
+                if d.should_update:
+                    price_status = (
+                        f"Simulated ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} (DRY_RUN)"
+                        if reprice_res is not None and reprice_res.dry_run
+                        else f"Updated ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f}"
+                    )
+                else:
+                    price_status = f"Hold @ ${d.target_price_usd:.2f}"
+
+                stop_note = " 🛑 STOP-LOSS" if d.stop_loss_hit else ""
+                lines.append(
+                    f"• #{pid} | {xbox_match.title} ({xbox_match.product_id}, {xbox_match.edition or 'Standard'})\n"
+                    f"  Xbox US Price: ${xbox_cost:.2f}{sale_tag} | Stop-Loss Floor: ${d.floor_price_usd:.2f}\n"
+                    f"  Competitor: {comp_str} | {price_status} [{d.action}]{stop_note} | "
+                    f"Net Profit: ${d.expected_net_profit_usd:.2f}"
+                )
+            else:
+                eff_rate = compute_effective_funding_rate(
+                    accounts, xbox_cost, default_rate=default_rate
+                )
+                floor_price = calculate_min_sell_price(
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    min_profit_usd=settings.min_net_profit_decimal,
+                    total_fee_pct=settings.total_fee_decimal,
+                )
+                status_note = (
+                    "PANIC_STOP active"
+                    if reprice_res is not None and reprice_res.panic_stopped
+                    else "Competitor check pending"
+                )
+                lines.append(
+                    f"• #{pid} | {xbox_match.title} ({xbox_match.product_id})\n"
+                    f"  Xbox US Price: ${xbox_cost:.2f}{sale_tag} | Stop-Loss Floor: ${floor_price:.2f} | "
+                    f"Live Price: ${live_price:.2f} ({status_note})"
+                )
+
+    if unmatched_entries:
+        lines.append("\n⚠️ Unmatched Listings (Ignore or Review) | إعلانات غير متطابقة:")
+        for pid, title, live_price, reason in unmatched_entries[:25]:
+            price_str = f"${live_price:.2f}" if live_price is not None else "N/A"
+            lines.append(
+                f"• #{pid} | {title} ({price_str})\n"
+                f"  Reason: {reason}"
+            )
+
+    summary = "\n".join(lines)
+    markup = _build_auto_sync_keyboard(reprice_res, unmatched_entries)
+    if len(summary) > 3800:
+        if getattr(message, "bot", None) is not None:
+            await send_telegram_text(
+                message.bot,
+                int(message.chat.id),
+                summary,
+                reply_markup=markup,
+            )
+            return
+        await send_long_message(message, summary)
+        if markup is not None:
+            await message.answer("👇 Review or ignore unmatched listings:", reply_markup=markup)
+        return
+    await message.answer(summary, reply_markup=markup)
+
+
+async def cb_autosync_ignore(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle [🙈 Ignore #{pid}] callback from /auto_sync unmatched reports."""
+    bot_obj = bot or getattr(callback, "bot", None)
+    msg_obj = getattr(callback, "message", None)
+    target_msg = msg_obj if isinstance(msg_obj, Message) else None
+    target_chat = (
+        callback.from_user.id
+        if getattr(callback, "from_user", None)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+
+    async def _answer_cb(text: str, *, show_alert: bool = False) -> None:
+        if getattr(callback, "bot", None) is not None or bot_obj is not None:
+            try:
+                await callback.answer(text, show_alert=show_alert)
+            except Exception:
+                pass
+
+    raw = (
+        (callback.data or "").split(":", 1)[1].strip()
+        if callback.data and ":" in callback.data
+        else ""
+    )
+    if not raw.isdigit() or int(raw) <= 0:
+        await _answer_cb("Invalid product ID.", show_alert=True)
+        return
+
+    digi_pid = int(raw)
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        await upsert_system_setting(
+            session, f"{_AUTO_SYNC_IGNORE_PREFIX}{digi_pid}", "true"
+        )
+
+    await _answer_cb(f"Ignored #{digi_pid}")
+    await _send_wizard_message(
+        target_msg,
+        f"🙈 Listing #{digi_pid} ignored for future /auto_sync runs.\n"
+        f"تم تجاهل الإعلان #{digi_pid} في عمليات المزامنة القادمة.",
+        bot=bot_obj,
+        chat_id=target_chat,
+    )
+
+
+async def cb_autosync_review(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """Handle [🔍 Review #{pid}] callback from /auto_sync unmatched reports."""
+    bot_obj = bot or getattr(callback, "bot", None)
+    msg_obj = getattr(callback, "message", None)
+    target_msg = msg_obj if isinstance(msg_obj, Message) else None
+    target_chat = (
+        callback.from_user.id
+        if getattr(callback, "from_user", None)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+
+    async def _answer_cb(text: str, *, show_alert: bool = False) -> None:
+        if getattr(callback, "bot", None) is not None or bot_obj is not None:
+            try:
+                await callback.answer(text, show_alert=show_alert)
+            except Exception:
+                pass
+
+    raw = (
+        (callback.data or "").split(":", 1)[1].strip()
+        if callback.data and ":" in callback.data
+        else ""
+    )
+    if not raw.isdigit() or int(raw) <= 0:
+        await _answer_cb("Invalid product ID.", show_alert=True)
+        return
+
+    digi_pid = int(raw)
+    sf = _resolve_session_factory(session_factory)
+    title_str = f"Digiseller Product #{digi_pid}"
+    price_str = "N/A"
+    try:
+        raw_payload = await _fetch_live_digiseller_product(
+            digi_pid,
+            sf=sf,
+            digiseller_client=digiseller_client,
+        )
+        title_str, price_val = _parse_digiseller_product_payload(raw_payload, digi_pid)
+        price_str = f"${price_val:.2f}"
+    except Exception:
+        pass
+
+    plati_url = f"https://plati.market/itm/{digi_pid}"
+    xbox_search_url = f"https://www.xbox.com/en-US/games/search?q={quote(title_str[:80])}"
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🙈 Ignore #{digi_pid}",
+                    callback_data=f"autosync_ignore:{digi_pid}",
+                )
+            ]
+        ]
+    )
+
+    await _answer_cb(f"Review #{digi_pid}")
+    await _send_wizard_message(
+        target_msg,
+        f"🔍 Review Unmatched Listing #{digi_pid} | مراجعة إعلان غير متطابق\n\n"
+        f"• Title: {title_str}\n"
+        f"• Live Digiseller Price: {price_str}\n"
+        f"• Plati URL: {plati_url}\n"
+        f"• Xbox US Store Search: {xbox_search_url}",
+        bot=bot_obj,
+        chat_id=target_chat,
+        reply_markup=markup,
+    )
+
+
+async def cmd_sync_listings(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """
+    /sync_listings [page]: fetch the seller's live Plati products via
+    DigisellerClient.get_seller_goods() and display tracked vs untracked status.
+    """
+    raw_args = _extract_command_args(message, command)
+    page = 1
+    if raw_args:
+        try:
+            page = int(raw_args.split()[0])
+            if page <= 0:
+                raise ValueError
+        except ValueError:
+            await message.answer("❌ Usage: /sync_listings [page] (page must be a positive integer)")
+            return
+
+    sf = _resolve_session_factory(session_factory)
+    try:
+        async with _resolve_digiseller_client(digiseller_client, sf) as client:
+            goods = await client.get_seller_goods(page=page, rows=100)
+    except Exception as exc:
+        logger.exception("/sync_listings failed fetching seller goods: {}", exc)
+        await message.answer(
+            f"❌ Failed to fetch seller goods from Digiseller | تعذر جلب منتجاتك:\n{exc}"
+        )
+        return
+
+    if not goods:
+        await message.answer(
+            "📭 No products found on your Digiseller account.\n"
+            "لا توجد منتجات مسجلة في حسابك حالياً."
+        )
+        return
+
+    async with sf() as session:
+        existing_rows = (
+            await session.execute(
+                select(
+                    DigisellerListing.digiseller_product_id,
+                    DigisellerListing.xbox_product_id,
+                    DigisellerListing.is_active,
+                )
+            )
+        ).all()
+
+    tracked_map = {
+        int(digi_pid): (str(xbox_pid), bool(is_active))
+        for digi_pid, xbox_pid, is_active in existing_rows
+    }
+
+    lines = [
+        f"📦 Digiseller Live Products (Page {page}, Count: {len(goods)}) | منتجاتك على Plati:\n"
+    ]
+    first_untracked_id: Optional[int] = None
+
+    for item in goods:
+        pid, title, sales_count, price_usd = _extract_seller_good_fields(item)
+        if pid <= 0:
+            continue
+        price_str = f"${price_usd:.2f}" if price_usd is not None else "N/A"
+        sales_str = "Hidden" if sales_count < 0 else str(sales_count)
+
+        if pid in tracked_map:
+            xbox_pid, active = tracked_map[pid]
+            status_tag = (
+                f"✅ Tracked (Active, {xbox_pid})"
+                if active
+                else f"⏸️ Tracked (Paused, {xbox_pid})"
+            )
+            lines.append(
+                f"• #{pid} | {title}\n"
+                f"  Sales: {sales_str} | Price: {price_str} | {status_tag}"
+            )
+        else:
+            if first_untracked_id is None:
+                first_untracked_id = pid
+            lines.append(
+                f"• #{pid} | {title}\n"
+                f"  Sales: {sales_str} | Price: {price_str} | 🆕 Untracked\n"
+                f"  👉 Run /auto_sync to auto-match & track"
+            )
+
+    if first_untracked_id is not None:
+        lines.append(
+            "\n💡 Run /auto_sync to automatically match untracked products against the Xbox US Store."
+        )
+
+    await send_long_message(message, "\n".join(lines))
+
+
+async def cb_pause_listing(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """Handle [⏸️ إيقاف الإعلان مؤقتاً] (pause_listing:{listing_id}) from repricer alerts."""
+    bot_obj = bot or getattr(callback, "bot", None)
+    msg_obj = getattr(callback, "message", None)
+    target_msg = msg_obj if isinstance(msg_obj, Message) else None
+    target_chat = (
+        callback.from_user.id
+        if getattr(callback, "from_user", None)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+
+    async def _answer_cb(text: str, *, show_alert: bool = False) -> None:
+        if getattr(callback, "bot", None) is not None or bot_obj is not None:
+            try:
+                await callback.answer(text, show_alert=show_alert)
+            except Exception:
+                pass
+
+    async def _reply_pause(text: str) -> None:
+        await _send_wizard_message(target_msg, text, bot=bot_obj, chat_id=target_chat)
+
+    raw = (
+        (callback.data or "").split(":", 1)[1].strip()
+        if callback.data and ":" in callback.data
+        else ""
+    )
+    try:
+        listing_id = int(raw)
+        if listing_id <= 0:
+            raise ValueError
+    except ValueError:
+        await _answer_cb("Invalid listing ID.", show_alert=True)
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        listing = await session.scalar(
+            select(DigisellerListing)
+            .where(DigisellerListing.id == listing_id)
+            .with_for_update()
+        )
+        if listing is None:
+            await _reply_pause(f"❌ Listing #{listing_id} not found.")
+            return
+        digi_pid = listing.digiseller_product_id
+        xbox_pid = listing.xbox_product_id
+        if not listing.is_active:
+            await _reply_pause(f"ℹ️ Listing #{digi_pid} ({xbox_pid}) is already paused.")
+            return
+
+    try:
+        async with _resolve_digiseller_client(digiseller_client, sf) as client:
+            await client.set_product_active(digi_pid, False)
+    except Exception as exc:
+        await _reply_pause(f"❌ Failed to pause listing #{digi_pid}: {exc}")
+        return
+
+    async with sf() as session:
+        listing = await session.scalar(
+            select(DigisellerListing)
+            .where(DigisellerListing.id == listing_id)
+            .with_for_update()
+        )
+        if listing is not None:
+            listing.is_active = False
+
+    await _answer_cb(f"Paused #{digi_pid}")
+    await _reply_pause(
+        f"⏸️ Listing #{digi_pid} ({xbox_pid}) paused successfully.\n"
+        f"تم إيقاف الإعلان #{digi_pid} مؤقتاً."
+    )
+
+
+# ------------------------------------------------------------------ #
+#  Router Builder                                                      #
+# ------------------------------------------------------------------ #
+
+
+def build_admin_router(admin_id: Optional[int] = None) -> Router:
+    """Create a fresh Router with all admin command and FSM handlers bound."""
+    router = Router(name="admin_commands")
+    admin_filter = AdminOnlyFilter(admin_id=admin_id)
+    router.message.filter(admin_filter)
+    router.callback_query.filter(admin_filter)
+
+    # Register slash commands first so commands like /cancel work inside FSM states.
+    router.message.register(cmd_start_or_help, Command("start", "help"))
+    router.message.register(cmd_cancel, Command("cancel"))
+    router.message.register(cmd_status, Command("status"))
+    router.message.register(cmd_accounts, Command("accounts"))
+    router.message.register(cmd_add_acc, Command("add_acc"))
+    router.message.register(cmd_import_accs, Command("import_accs"))
+    router.message.register(cmd_add_steam_keys, Command("add_steam_keys"))
+    router.message.register(cmd_update_rate, Command("update_rate"))
+    router.message.register(cmd_update_balance, Command("update_balance"))
+    router.message.register(cmd_refill_plan, Command("refill_plan"))
+    router.message.register(cmd_retire_acc, Command("retire_acc"))
+    router.message.register(cmd_scan, Command("scan"))
+    router.message.register(cmd_listings, Command("listings"))
+    router.message.register(cmd_auto_sync, Command("auto_sync"))
+    router.message.register(cmd_sync_listings, Command("sync_listings"))
+    router.message.register(cmd_reprice, Command("reprice"))
+    router.message.register(cmd_panic_stop, Command("panic_stop"))
+    router.message.register(cmd_resume, Command("resume"))
+
+    # FSM state handlers (ignore slash-prefixed commands just in case)
+    non_cmd = ~F.text.startswith("/")
+    router.message.register(fsm_add_acc_email, StateFilter(AddAccountStates.email), non_cmd)
+    router.message.register(fsm_add_acc_password, StateFilter(AddAccountStates.password), non_cmd)
+    router.message.register(fsm_add_acc_totp, StateFilter(AddAccountStates.totp_secret), non_cmd)
+    router.message.register(fsm_add_acc_proxy, StateFilter(AddAccountStates.proxy_url), non_cmd)
+    router.message.register(fsm_add_acc_balance, StateFilter(AddAccountStates.balance_usd), non_cmd)
+    router.message.register(fsm_add_acc_rate, StateFilter(AddAccountStates.funding_rate), non_cmd)
+    router.message.register(
+        fsm_import_accs_lines,
+        StateFilter(ImportAccountsStates.waiting_for_lines),
+        non_cmd,
+    )
+    router.message.register(
+        fsm_add_steam_keys,
+        StateFilter(AddSteamKeysStates.waiting_for_keys),
+        non_cmd,
+    )
+    router.callback_query.register(cb_add_acc_skip, F.data.startswith("add_acc_skip:"))
+    router.callback_query.register(cb_pause_listing, F.data.startswith("pause_listing:"))
+    router.callback_query.register(cb_autosync_ignore, F.data.startswith("autosync_ignore:"))
+    router.callback_query.register(cb_autosync_review, F.data.startswith("autosync_review:"))
+
+    return router

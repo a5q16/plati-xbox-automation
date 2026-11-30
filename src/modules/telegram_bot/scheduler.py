@@ -1,0 +1,604 @@
+"""
+src/modules/telegram_bot/scheduler.py
+=====================================
+APScheduler-driven background jobs for Module C:
+  - Job 1 (every 30 minutes): Market Scan & Expiry/Margin Guard
+  - Job 2 (hourly): 24h MSAccount Quota Reset & Low-Balance Listing Guard
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Optional
+
+import httpx
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+from loguru import logger
+from sqlalchemy import select, update
+
+from src.core.config import settings
+from src.core.pricing import select_best_ms_account
+from src.db.models import (
+    DigisellerListing,
+    MSAccount,
+    MarketOpportunity,
+    OpportunityStatus,
+    Order,
+    OrderStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+from src.modules.market_scanner.repricer import RepriceRunResult, RepricerService
+from src.modules.market_scanner.scanner_service import ScanResult, ScannerService
+from src.modules.telegram_bot._helpers import (
+    SessionFactory,
+    ensure_utc,
+    is_panic_stopped,
+    resolve_digiseller_client,
+    resolve_runtime_setting,
+    resolve_scanner_service,
+    resolve_session_factory,
+    send_telegram_text,
+)
+from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts, send_deal_card
+
+_TWO_DP = Decimal("0.01")
+
+
+def _resolve_xbox_price(game: XboxGame) -> Decimal:
+    raw = (
+        game.us_sale_price_usd
+        if game.is_on_sale and game.us_sale_price_usd is not None
+        else game.us_list_price_usd
+    )
+    return Decimal(str(raw)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+
+class BotScheduler:
+    """Coordinates periodic market scans, expiry pauses, quota resets, low-balance guards, and chat redirects."""
+
+    JOB_SCAN_ID = "market_scan_and_expiry_guard"
+    JOB_HOURLY_ID = "quota_reset_and_low_balance_guard"
+    JOB_CHAT_REDIRECT_ID = "sales_chat_redirect_worker"
+    JOB_REPRICER_ID = "competitive_auto_repricer"
+
+    def __init__(
+        self,
+        bot: Any,
+        *,
+        session_factory: Optional[SessionFactory] = None,
+        digiseller_client: Optional[DigisellerClient] = None,
+        scanner_service: Optional[ScannerService] = None,
+        plati_analyzer: Optional[PlatiAnalyzer] = None,
+        repricer_service: Optional[RepricerService] = None,
+        admin_id: Optional[int] = None,
+        scan_interval_minutes: int = 30,
+        hourly_interval_minutes: int = 60,
+        sales_poll_interval_minutes: int = 2,
+        repricer_interval_minutes: Optional[int] = None,
+        scheduler: Optional[AsyncIOScheduler] = None,
+    ) -> None:
+        self._bot = bot
+        self._session_factory = resolve_session_factory(session_factory)
+        self._digiseller_client = digiseller_client
+        self._scanner_service = scanner_service
+        self._plati_analyzer = plati_analyzer
+        self._repricer_service = repricer_service
+        self._admin_id = admin_id
+        self._scan_interval_minutes = max(1, int(scan_interval_minutes))
+        self._hourly_interval_minutes = max(1, int(hourly_interval_minutes))
+        self._sales_poll_interval_minutes = max(1, int(sales_poll_interval_minutes))
+        rep_interval = (
+            repricer_interval_minutes
+            if repricer_interval_minutes is not None
+            else settings.REPRICER_INTERVAL_MINUTES
+        )
+        self._repricer_interval_minutes = max(1, int(rep_interval))
+        self._scheduler = scheduler or AsyncIOScheduler(timezone=timezone.utc)
+        self._notified_opp_signatures: dict[int | str, tuple[float, Optional[float]]] = {}
+        self._welcomed_invoices: set[str] = set()
+
+        self._register_jobs()
+
+    @property
+    def scheduler(self) -> AsyncIOScheduler:
+        return self._scheduler
+
+    @property
+    def running(self) -> bool:
+        return bool(self._scheduler.running)
+
+    def _target_admin_id(self) -> int:
+        return self._admin_id if self._admin_id is not None else settings.TELEGRAM_ADMIN_ID
+
+    def _register_jobs(self) -> None:
+        self._scheduler.add_job(
+            self._safe_run_market_scan_job,
+            trigger=IntervalTrigger(minutes=self._scan_interval_minutes),
+            id=self.JOB_SCAN_ID,
+            name="Market Scan & Expiry Guard",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        self._scheduler.add_job(
+            self._safe_run_hourly_job,
+            trigger=IntervalTrigger(minutes=self._hourly_interval_minutes),
+            id=self.JOB_HOURLY_ID,
+            name="Quota Reset & Low-Balance Guard",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        self._scheduler.add_job(
+            self._safe_run_chat_redirect_job,
+            trigger=IntervalTrigger(minutes=self._sales_poll_interval_minutes),
+            id=self.JOB_CHAT_REDIRECT_ID,
+            name="Digiseller Sales Chat Redirect Worker",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        self._scheduler.add_job(
+            self._safe_run_repricer_job,
+            trigger=IntervalTrigger(minutes=self._repricer_interval_minutes),
+            id=self.JOB_REPRICER_ID,
+            name="Competitive Auto-Repricer",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+
+    def start(self) -> None:
+        """Start the underlying AsyncIOScheduler if not already running."""
+        if not self._scheduler.running:
+            self._scheduler.start()
+            logger.info(
+                "BotScheduler started (scan={}m, hourly={}m, chat_redirect={}m, repricer={}m)",
+                self._scan_interval_minutes,
+                self._hourly_interval_minutes,
+                self._sales_poll_interval_minutes,
+                self._repricer_interval_minutes,
+            )
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        """Stop the underlying AsyncIOScheduler if currently running."""
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=wait)
+            logger.info("BotScheduler stopped")
+
+    async def _safe_run_market_scan_job(self) -> None:
+        try:
+            await self.run_market_scan_and_expiry_guard()
+        except Exception as exc:
+            logger.exception("Scheduled Job 1 (Market Scan & Expiry Guard) failed: {}", exc)
+
+    async def _safe_run_hourly_job(self) -> None:
+        try:
+            await self.run_quota_reset_and_low_balance_guard()
+        except Exception as exc:
+            logger.exception("Scheduled Job 2 (Quota Reset & Low-Balance Guard) failed: {}", exc)
+
+    async def _safe_run_chat_redirect_job(self) -> None:
+        try:
+            await self.run_chat_redirect_worker()
+        except Exception as exc:
+            logger.exception("Scheduled Job 3 (Sales Chat Redirect Worker) failed: {}", exc)
+
+    async def _safe_run_repricer_job(self) -> None:
+        try:
+            await self.run_auto_repricer()
+        except Exception as exc:
+            logger.exception("Scheduled Job 4 (Competitive Auto-Repricer) failed: {}", exc)
+
+    async def run_auto_repricer(
+        self,
+        *,
+        now: Optional[datetime] = None,
+    ) -> RepriceRunResult:
+        """
+        Job 4 (every REPRICER_INTERVAL_MINUTES):
+          Run ``RepricerService.run_reprice_cycle(...)`` across active listings.
+        """
+        repricer = self._repricer_service or RepricerService()
+        async with self._session_factory() as session:
+            async with resolve_digiseller_client(
+                self._digiseller_client, self._session_factory
+            ) as client:
+                if self._plati_analyzer is not None:
+                    return await repricer.run_reprice_cycle(
+                        session,
+                        self._plati_analyzer,
+                        client,
+                        self._bot,
+                        admin_id=self._target_admin_id(),
+                        now=now,
+                    )
+                async with httpx.AsyncClient(
+                    timeout=30.0, follow_redirects=True
+                ) as http:
+                    analyzer = PlatiAnalyzer(http)
+                    return await repricer.run_reprice_cycle(
+                        session,
+                        analyzer,
+                        client,
+                        self._bot,
+                        admin_id=self._target_admin_id(),
+                        now=now,
+                    )
+
+    async def run_market_scan_and_expiry_guard(
+        self,
+        *,
+        now: Optional[datetime] = None,
+    ) -> ScanResult:
+        """
+        Job 1 (every 30 minutes):
+          1. Skip if PANIC_STOP is active.
+          2. Run ScannerService scan cycle.
+          3. Pause any listing in ``scan_result.listings_to_pause`` via DigisellerClient,
+             set ``DigisellerListing.is_active=False``, and send urgent Telegram alert.
+          4. Send Deal Cards for newly discovered ``pending_approval`` opportunities.
+        """
+        async with self._session_factory() as session:
+            if await is_panic_stopped(session):
+                logger.warning("Job 1 skipped: PANIC_STOP is active")
+                return ScanResult(panic_stopped=True)
+
+            async with resolve_scanner_service(self._scanner_service) as scanner:
+                scan_result = await scanner.run_scan_cycle(session, now=now)
+
+            if scan_result.panic_stopped:
+                logger.warning("Job 1 aborted by ScannerService: PANIC_STOP is active")
+                return scan_result
+
+            pending_opps = [
+                opp
+                for opp in scan_result.opportunities
+                if opp.status == OpportunityStatus.pending_approval.value
+            ]
+            games_by_pid: dict[str, XboxGame] = {}
+            if pending_opps:
+                pids = list({opp.xbox_product_id for opp in pending_opps})
+                rows = (
+                    await session.scalars(
+                        select(XboxGame).where(XboxGame.product_id.in_(pids))
+                    )
+                ).all()
+                games_by_pid = {row.product_id: row for row in rows}
+
+        # Pause flagged expiring/low-margin listings outside the scan transaction
+        if scan_result.listings_to_pause:
+            await pause_listings_from_alerts(
+                session_factory=self._session_factory,
+                digiseller_client=self._digiseller_client,
+                bot=self._bot,
+                alerts=scan_result.listings_to_pause,
+                admin_id=self._target_admin_id(),
+            )
+
+        # Send Deal Cards for newly discovered (or updated price/profit) opportunities
+        target_admin = self._target_admin_id()
+        for opp in pending_opps:
+            game = games_by_pid.get(opp.xbox_product_id)
+            if game is None:
+                continue
+
+            cache_key: int | str = opp.id if opp.id is not None else opp.xbox_product_id
+            sig = (
+                round(float(opp.suggested_sell_price_usd), 2),
+                round(float(opp.expected_net_profit_usd), 2)
+                if opp.expected_net_profit_usd is not None
+                else None,
+            )
+            if self._notified_opp_signatures.get(cache_key) == sig:
+                continue
+
+            sig_str = f"{sig[0]:.2f}:{f'{sig[1]:.2f}' if sig[1] is not None else 'none'}"
+            setting_key = f"DEAL_NOTIFIED:{cache_key}"
+            async with self._session_factory() as session:
+                notified_row = await session.get(SystemSetting, setting_key)
+                if notified_row is not None and notified_row.value == sig_str:
+                    self._notified_opp_signatures[cache_key] = sig
+                    continue
+
+            await send_deal_card(
+                self._bot,
+                opp,
+                game,
+                chat_id=target_admin,
+                now=now,
+            )
+            async with self._session_factory() as session:
+                notified_row = await session.get(SystemSetting, setting_key)
+                if notified_row is None:
+                    session.add(SystemSetting(key=setting_key, value=sig_str))
+                else:
+                    notified_row.value = sig_str
+
+            if len(self._notified_opp_signatures) > 5000:
+                self._notified_opp_signatures.clear()
+            self._notified_opp_signatures[cache_key] = sig
+
+        return scan_result
+
+    async def run_quota_reset_and_low_balance_guard(
+        self,
+        *,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """
+        Job 2 (hourly):
+          1. Reset ``MSAccount.gifts_sent_24h = 0`` where ``last_gift_at < now - 24h`` (UTC).
+          2. Check every active ``DigisellerListing`` against eligible active ``MSAccount``
+             balances; if NO eligible account can cover ``xbox_us_price_usd``, pause the
+             listing automatically and alert admin on Telegram.
+        """
+        now_utc = ensure_utc(now) or datetime.now(tz=timezone.utc)
+        cutoff = now_utc - timedelta(hours=24)
+
+        uncovered: list[tuple[int, int, str, str, Decimal]] = []
+
+        async with self._session_factory() as session:
+            reset_res = await session.execute(
+                update(MSAccount)
+                .where(
+                    MSAccount.last_gift_at.is_not(None),
+                    MSAccount.last_gift_at < cutoff,
+                    MSAccount.gifts_sent_24h > 0,
+                )
+                .values(gifts_sent_24h=0)
+            )
+            reset_count = int(reset_res.rowcount or 0)
+            await session.flush()
+
+            accounts = (await session.scalars(select(MSAccount))).all()
+            active_rows = (
+                await session.execute(
+                    select(DigisellerListing, XboxGame)
+                    .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                    .where(DigisellerListing.is_active.is_(True))
+                    .order_by(DigisellerListing.id.asc())
+                )
+            ).all()
+
+            max_active_balance = max(
+                (
+                    Decimal(str(acc.balance_usd))
+                    for acc in accounts
+                    if acc.status == "active"
+                ),
+                default=Decimal("0.00"),
+            ).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+            for listing, game in active_rows:
+                xbox_us_price = _resolve_xbox_price(game)
+                eligible = select_best_ms_account(
+                    accounts,
+                    required_amount_usd=xbox_us_price,
+                    max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+                    max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+                    max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+                )
+                if eligible is None:
+                    uncovered.append(
+                        (
+                            listing.id,
+                            listing.digiseller_product_id,
+                            game.product_id,
+                            game.title,
+                            xbox_us_price,
+                        )
+                    )
+
+        paused_pids: list[int] = []
+        failed_pids: list[int] = []
+        target_admin = self._target_admin_id()
+
+        if uncovered:
+            async with resolve_digiseller_client(
+                self._digiseller_client, self._session_factory
+            ) as client:
+                for listing_id, digi_pid, xbox_pid, title, xbox_us_price in uncovered:
+                    try:
+                        await client.set_product_active(digi_pid, False)
+                    except Exception as exc:
+                        logger.error(
+                            "Low-Balance Guard failed to pause Digiseller product_id={}: {}",
+                            digi_pid,
+                            exc,
+                        )
+                        failed_pids.append(digi_pid)
+                        if self._bot is not None and target_admin > 0:
+                            await send_telegram_text(
+                                self._bot,
+                                target_admin,
+                                f"🚨 LOW-BALANCE GUARD ERROR: Failed to pause listing #{digi_pid} "
+                                f"({title}): {exc}",
+                            )
+                        continue
+
+                    async with self._session_factory() as session:
+                        listing = await session.scalar(
+                            select(DigisellerListing)
+                            .where(DigisellerListing.id == listing_id)
+                            .with_for_update()
+                        )
+                        if listing is not None:
+                            listing.is_active = False
+
+                    paused_pids.append(digi_pid)
+                    mode_note = (
+                        "\n• Mode: DRY_RUN=True (API pause simulated; DB marked inactive)"
+                        if settings.DRY_RUN
+                        else ""
+                    )
+                    if self._bot is not None and target_admin > 0:
+                        await send_telegram_text(
+                            self._bot,
+                            target_admin,
+                            f"⚠️ LOW-BALANCE GUARD: Listing Paused | إيقاف عرض بسبب نقص الرصيد\n\n"
+                            f"• Game: {title} ({xbox_pid})\n"
+                            f"• Digiseller Product ID: {digi_pid}\n"
+                            f"• Required Xbox US Price: ${xbox_us_price:.2f}\n"
+                            f"• Highest Active Account Balance: ${max_active_balance:.2f}\n"
+                            f"• Reason: No eligible active MS account can cover ${xbox_us_price:.2f} "
+                            f"(balance/quota/cooldown/cap check).\n"
+                            f"👉 Top up an account or run /update_balance then /scan.{mode_note}",
+                        )
+
+        logger.info(
+            "Hourly maintenance complete: quotas_reset={}, active_checked={}, "
+            "low_balance_paused={}, pause_failed={}",
+            reset_count,
+            len(active_rows),
+            len(paused_pids),
+            len(failed_pids),
+        )
+        return {
+            "reset_count": reset_count,
+            "checked_listings": len(active_rows),
+            "paused_product_ids": paused_pids,
+            "failed_product_ids": failed_pids,
+        }
+
+    async def run_chat_redirect_worker(
+        self,
+        *,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """
+        Job 3 (every 2 minutes):
+          Poll ``digiseller_client.get_recent_sales(...)`` and for each new paid
+          sale that hasn't received a welcome chat message yet, send a polite
+          RU/EN redirect message directing the buyer to ``{PORTAL_BASE_URL}/redeem``
+          with their ``unique_code``.
+        """
+        now_utc = ensure_utc(now) or datetime.now(tz=timezone.utc)
+        since_utc = now_utc - timedelta(hours=24)
+
+        async with self._session_factory() as session:
+            if await is_panic_stopped(session):
+                logger.warning("Job 3 (chat redirect) skipped: PANIC_STOP is active")
+                return {"skipped_panic": True, "checked": 0, "welcomed": 0}
+
+            portal_base = await resolve_runtime_setting(
+                session, "PORTAL_BASE_URL", default=settings.PORTAL_BASE_URL
+            )
+        portal_base = portal_base.rstrip("/")
+
+        async with resolve_digiseller_client(
+            self._digiseller_client, self._session_factory
+        ) as client:
+            sales_payload = await client.get_recent_sales(
+                date_start=since_utc,
+                date_finish=now_utc,
+                returned=0,
+                page=1,
+                rows=50,
+            )
+
+            raw_rows: list[Any] = []
+            if isinstance(sales_payload, dict):
+                for key in ("rows", "sales", "items", "sell"):
+                    val = sales_payload.get(key)
+                    if isinstance(val, list):
+                        raw_rows = val
+                        break
+                if not raw_rows and isinstance(sales_payload.get("content"), dict):
+                    for key in ("rows", "sales", "items"):
+                        val = sales_payload["content"].get(key)
+                        if isinstance(val, list):
+                            raw_rows = val
+                            break
+
+            welcomed = 0
+            checked = 0
+            for item in raw_rows:
+                if not isinstance(item, dict):
+                    continue
+                checked += 1
+
+                if item.get("returned") in (1, "1", True):
+                    continue
+                if "paid" in item and item.get("paid") in (0, "0", False):
+                    continue
+                if "is_paid" in item and item.get("is_paid") in (0, "0", False):
+                    continue
+
+                raw_inv = (
+                    item.get("invoice_id")
+                    or item.get("id_i")
+                    or item.get("inv")
+                    or item.get("id")
+                )
+                invoice_id = str(raw_inv).strip() if raw_inv not in (None, "") else ""
+                if not invoice_id or invoice_id in self._welcomed_invoices:
+                    continue
+
+                raw_code = (
+                    item.get("unique_code")
+                    or item.get("uniquecode")
+                    or item.get("code")
+                )
+                unique_code = str(raw_code).strip() if raw_code not in (None, "") else ""
+
+                setting_key = f"CHAT_WELCOMED:{invoice_id}"
+                async with self._session_factory() as session:
+                    already_welcomed = await session.get(SystemSetting, setting_key)
+                    if already_welcomed is not None:
+                        self._welcomed_invoices.add(invoice_id)
+                        continue
+
+                    existing_order = await session.scalar(
+                        select(Order).where(Order.invoice_id == invoice_id)
+                    )
+                    if (
+                        existing_order is not None
+                        and existing_order.status == OrderStatus.delivered.value
+                    ):
+                        self._welcomed_invoices.add(invoice_id)
+                        continue
+
+                redeem_url = (
+                    f"{portal_base}/redeem?uniquecode={unique_code}"
+                    if unique_code
+                    else f"{portal_base}/redeem"
+                )
+                code_ru = f" (ваш unique_code: {unique_code})" if unique_code else ""
+                code_en = f" (your unique_code: {unique_code})" if unique_code else ""
+                welcome_msg = (
+                    "👋 Спасибо за покупку! / Thank you for your purchase!\n\n"
+                    f"🇷🇺 Для получения вашего ключа Xbox перейдите на наш портал выдачи{code_ru}:\n"
+                    f"👉 {redeem_url}\n\n"
+                    f"🇬🇧 To receive your Xbox key, please open our fulfillment portal{code_en}:\n"
+                    f"👉 {redeem_url}"
+                )
+
+                try:
+                    await client.reply_to_chat(invoice_id, welcome_msg)
+                except Exception as exc:
+                    logger.warning(
+                        "Chat redirect worker failed replying to invoice={}: {}",
+                        invoice_id,
+                        exc,
+                    )
+                    continue
+
+                async with self._session_factory() as session:
+                    row = await session.get(SystemSetting, setting_key)
+                    if row is None:
+                        session.add(
+                            SystemSetting(key=setting_key, value=now_utc.isoformat())
+                        )
+
+                if len(self._welcomed_invoices) > 5000:
+                    self._welcomed_invoices.clear()
+                self._welcomed_invoices.add(invoice_id)
+                welcomed += 1
+
+        return {"skipped_panic": False, "checked": checked, "welcomed": welcomed}

@@ -1,0 +1,383 @@
+"""
+tests/test_listing_generator.py
+===============================
+Offline unit tests for src/modules/digiseller_client/listing_generator.py.
+Uses httpx.MockTransport and in-memory Pillow images — no live network calls.
+"""
+
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
+import pytest
+from PIL import Image
+
+from src.core.schemas import XboxGameData
+from src.modules.digiseller_client.listing_generator import (
+    COVER_BADGES,
+    ListingCopy,
+    generate_cover_image,
+    generate_listing_copy,
+)
+
+
+def _sample_game(
+    *,
+    title: str = "Elden Ring",
+    edition: str | None = "Deluxe",
+    cover_image_url: str | None = "https://cdn.example.com/elden.jpg",
+) -> XboxGameData:
+    return XboxGameData(
+        product_id="9N35J89412AB",
+        title=title,
+        edition=edition,
+        us_list_price_usd=Decimal("79.99"),
+        us_sale_price_usd=Decimal("47.99"),
+        is_on_sale=True,
+        cover_image_url=cover_image_url,
+        is_giftable=True,
+    )
+
+
+def _make_solid_image_bytes(
+    color: tuple[int, int, int],
+    *,
+    size: tuple[int, int] = (1200, 600),
+    fmt: str = "JPEG",
+) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+# ============================================================
+#  1. generate_listing_copy — Deterministic Template Tests
+# ============================================================
+
+
+class TestGenerateListingCopyTemplates:
+    @pytest.mark.asyncio
+    async def test_default_template_copy_no_llm_call(self, monkeypatch, tmp_path: Path):
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        empty_env = tmp_path / ".env"
+        empty_env.write_text("# No LLM key configured\nDRY_RUN=true\n", encoding="utf-8")
+
+        def fail_if_called(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("No HTTP request should be sent when LLM_API_KEY is unset")
+
+        game = _sample_game(title="Alan Wake 2", edition="Deluxe")
+        portal_url = "https://portal.example.com/redeem"
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as http:
+            copy = await generate_listing_copy(
+                game,
+                portal_url,
+                httpx_client=http,
+                env_file=empty_env,
+            )
+
+        assert isinstance(copy, ListingCopy)
+        assert copy.used_llm is False
+
+        # Titles: bilingual SEO keywords + game + edition
+        assert "Alan Wake 2" in copy.title_en
+        assert "Deluxe Edition" in copy.title_en
+        assert "25-Digit Key" in copy.title_en
+        assert "US" in copy.title_en
+        assert "Instant" in copy.title_en
+
+        assert "Alan Wake 2" in copy.title_ru
+        assert "Deluxe Edition" in copy.title_ru
+        assert "25" in copy.title_ru
+        assert "US" in copy.title_ru
+        assert "Xbox" in copy.title_ru
+
+        # EN description requirements
+        en_low = copy.description_en.lower()
+        assert portal_url in copy.description_en
+        assert "25-digit" in en_low
+        assert "instant" in en_low
+        assert "us vpn" in en_low
+        assert "no account login" in en_low
+
+        # RU description requirements
+        ru_low = copy.description_ru.lower()
+        assert portal_url in copy.description_ru
+        assert "25-значн" in ru_low
+        assert "мгновенн" in ru_low
+        assert "us vpn" in ru_low
+        assert "без входа" in ru_low or "не требуются" in ru_low
+
+    @pytest.mark.asyncio
+    async def test_does_not_duplicate_edition_already_in_title(self, monkeypatch, tmp_path: Path):
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        empty_env = tmp_path / ".env"
+        empty_env.write_text("", encoding="utf-8")
+
+        game = _sample_game(title="Cyberpunk 2077: Ultimate Edition", edition="Ultimate")
+        copy = await generate_listing_copy(
+            game,
+            "https://portal.example.com/redeem",
+            env_file=empty_env,
+        )
+
+        assert copy.title_en.count("Ultimate") == 1
+        assert copy.title_ru.count("Ultimate") == 1
+
+    @pytest.mark.asyncio
+    async def test_handles_none_edition_and_rejects_empty_portal_url(
+        self, monkeypatch, tmp_path: Path
+    ):
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        empty_env = tmp_path / ".env"
+        empty_env.write_text("", encoding="utf-8")
+
+        game = _sample_game(title="Hollow Knight", edition=None)
+        copy = await generate_listing_copy(
+            game,
+            "https://portal.example.com/redeem",
+            env_file=empty_env,
+        )
+        assert "None" not in copy.title_en
+        assert "None" not in copy.title_ru
+
+        with pytest.raises(ValueError):
+            await generate_listing_copy(game, "   ", env_file=empty_env)
+
+
+# ============================================================
+#  2. generate_listing_copy — Optional LLM & Safe Fallback
+# ============================================================
+
+
+class TestGenerateListingCopyLLM:
+    @pytest.mark.asyncio
+    async def test_uses_openai_compatible_endpoint_from_dotenv(self, monkeypatch, tmp_path: Path):
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.delenv("LLM_BASE_URL", raising=False)
+        monkeypatch.delenv("LLM_MODEL", raising=False)
+
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text(
+            "\n".join(
+                [
+                    'LLM_API_KEY="sk-test-openai-key"',
+                    "LLM_BASE_URL=https://llm.mock.local/v1",
+                    "LLM_MODEL=gpt-4o-mini-test",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        seen_requests: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            assert str(request.url) == "https://llm.mock.local/v1/chat/completions"
+            assert request.headers.get("Authorization") == "Bearer sk-test-openai-key"
+            body = json.loads(request.content.decode("utf-8"))
+            seen_requests.append(body)
+
+            llm_json = {
+                "title_ru": "Forza Horizon 5 — Ключ 25 символов Xbox Series X|S (US) Автовыдача",
+                "title_en": "Forza Horizon 5 — 25-Digit Xbox Series X|S Key (US) Instant",
+                "description_ru": (
+                    "25-значный цифровой ключ Xbox US. Мгновенная выдача на портале. "
+                    "Нужен US VPN только при активации. Без входа в аккаунт."
+                ),
+                "description_en": (
+                    "25-digit Xbox US key. Instant delivery via https://portal.example.com/redeem. "
+                    "US VPN required for activation only. No account login needed."
+                ),
+            }
+            # Wrap in markdown fences to test defensive fence stripping
+            wrapped = f"```json\n{json.dumps(llm_json, ensure_ascii=False)}\n```"
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": wrapped}}]},
+            )
+
+        game = _sample_game(title="Forza Horizon 5", edition=None)
+        portal_url = "https://portal.example.com/redeem"
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            copy = await generate_listing_copy(
+                game,
+                portal_url,
+                httpx_client=http,
+                env_file=dotenv_path,
+            )
+
+        assert len(seen_requests) == 1
+        assert seen_requests[0]["model"] == "gpt-4o-mini-test"
+        assert copy.used_llm is True
+        assert copy.title_en.startswith("Forza Horizon 5")
+        # Portal URL auto-appended to description_ru if LLM omitted exact URL
+        assert portal_url in copy.description_ru
+        assert portal_url in copy.description_en
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        ["http_500", "connect_error", "invalid_json", "missing_field"],
+    )
+    async def test_llm_errors_fall_back_safely_to_template(
+        self, monkeypatch, tmp_path: Path, mode: str
+    ):
+        monkeypatch.setenv("LLM_API_KEY", "sk-failing-key")
+        monkeypatch.setenv("LLM_BASE_URL", "https://llm.mock.local/v1")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if mode == "http_500":
+                return httpx.Response(500, json={"error": "upstream error"})
+            if mode == "connect_error":
+                raise httpx.ConnectError("LLM unreachable", request=request)
+            if mode == "invalid_json":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": "not valid json {{"}}]},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({"title_ru": "Only RU title"})
+                            }
+                        }
+                    ]
+                },
+            )
+
+        game = _sample_game(title="Starfield", edition="Standard")
+        portal_url = "https://portal.example.com/redeem"
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            copy = await generate_listing_copy(
+                game,
+                portal_url,
+                httpx_client=http,
+                env_file=tmp_path / ".env",
+            )
+
+        assert copy.used_llm is False
+        assert "Starfield" in copy.title_en
+        assert "Starfield" in copy.title_ru
+        assert portal_url in copy.description_en
+        assert portal_url in copy.description_ru
+
+
+# ============================================================
+#  3. generate_cover_image — Download, Fallback & Badges
+# ============================================================
+
+
+class TestGenerateCoverImage:
+    @pytest.mark.asyncio
+    async def test_none_cover_url_renders_dark_fallback_png_without_http(self):
+        def fail_if_called(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("No HTTP request should occur when cover_url is None")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as http:
+            png_bytes = await generate_cover_image(
+                None,
+                "Elden Ring: Shadow of the Erdtree",
+                "Deluxe",
+                httpx_client=http,
+            )
+
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(BytesIO(png_bytes)) as img:
+            assert img.format == "PNG"
+            assert img.size == (800, 800)
+            # Center-ish dark background should remain predominantly dark
+            r, g, b = img.getpixel((400, 120))
+            assert max(r, g, b) < 80
+
+    @pytest.mark.asyncio
+    async def test_downloads_cover_image_and_overlays_badges(self):
+        source_jpeg = _make_solid_image_bytes((220, 40, 40), size=(1200, 600), fmt="JPEG")
+        seen_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            assert urlparse(str(request.url)).path == "/boxart.jpg"
+            return httpx.Response(
+                200,
+                content=source_jpeg,
+                headers={"content-type": "image/jpeg"},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            png_bytes = await generate_cover_image(
+                "https://cdn.example.com/boxart.jpg",
+                "Halo Infinite",
+                "Campaign",
+                httpx_client=http,
+            )
+
+        assert seen_urls == ["https://cdn.example.com/boxart.jpg"]
+        assert COVER_BADGES == ("XBOX SERIES X|S", "25-DIGIT KEY", "US • INSTANT")
+
+        with Image.open(BytesIO(png_bytes)) as img:
+            assert img.format == "PNG"
+            assert img.size == (800, 800)
+            # Center retains downloaded bright-red source art
+            cr, cg, cb = img.getpixel((400, 400))
+            assert cr > 180 and cg < 80 and cb < 80
+            # Badge pill fills in top-left, bottom-left, bottom-right, and edition top-right
+            tl_bg = img.getpixel((38, 38))
+            tr_bg = img.getpixel((762, 38))
+            bl_bg = img.getpixel((38, 762))
+            br_bg = img.getpixel((762, 762))
+            assert tl_bg[1] > tl_bg[0]  # green XBOX SERIES X|S badge
+            assert tr_bg[0] < 60 and tr_bg[2] < 80  # dark Campaign Edition pill
+            assert bl_bg[2] > bl_bg[0]  # dark slate 25-DIGIT KEY badge
+            assert br_bg[1] > br_bg[0]  # green US • INSTANT badge
+            # Crisp white badge text pixels exist inside top-left pill
+            tl_crop = img.crop((45, 36, 250, 72))
+            get_pixels = getattr(tl_crop, "get_flattened_data", tl_crop.getdata)
+            assert any(r > 230 and g > 230 and b > 230 for r, g, b in get_pixels())
+
+    @pytest.mark.asyncio
+    async def test_default_args_work_without_httpx_client(self, monkeypatch, tmp_path: Path):
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text("DRY_RUN=true\n", encoding="utf-8")
+
+        game = _sample_game(title="DOOM Eternal", edition="Standard")
+        copy = await generate_listing_copy(game, "https://portal.example.com/redeem")
+        assert copy.used_llm is False
+        assert "DOOM Eternal" in copy.title_en
+
+        png_bytes = await generate_cover_image(None, "DOOM Eternal", None)
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure_mode", ["http_404", "connect_error", "corrupt_bytes"])
+    async def test_offline_or_corrupt_cover_falls_back_cleanly(self, failure_mode: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if failure_mode == "http_404":
+                return httpx.Response(404, text="Not Found")
+            if failure_mode == "connect_error":
+                raise httpx.ConnectError("Network down", request=request)
+            return httpx.Response(200, content=b"<html>not an image</html>")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            png_bytes = await generate_cover_image(
+                "https://cdn.example.com/broken.png",
+                "Very Long Game Title With Many Words That Wraps Cleanly Across Multiple Lines",
+                None,
+                httpx_client=http,
+            )
+
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(BytesIO(png_bytes)) as img:
+            assert img.format == "PNG"
+            assert img.size == (800, 800)

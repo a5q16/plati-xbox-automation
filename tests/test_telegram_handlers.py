@@ -1,0 +1,960 @@
+"""
+tests/test_telegram_handlers.py
+===============================
+Unit tests for Module C Part 1 (src/modules/telegram_bot/):
+  - AdminGuardMiddleware & AdminOnlyFilter strict blocking (messages & callbacks)
+  - /start, /help, /status, /accounts
+  - /add_acc (FSM flow + key=value args, Fernet encryption, duplicate rejection, >$850 warning)
+  - /update_rate (specific account & SystemSetting DEFAULT_FUNDING_RATE + validation)
+  - /update_balance (account top-up + high balance warning)
+  - /panic_stop (sets PANIC_STOP='true', pauses active listings via DigisellerClient)
+  - /resume (sets PANIC_STOP='false' without re-enabling old listings, reminds /scan)
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from aiogram import Bot, Dispatcher
+from aiogram.methods import SendMessage
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from cryptography.fernet import Fernet
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from src.core.config import settings
+from src.core.crypto import decrypt
+from src.core.exceptions import DigisellerAPIError
+from src.db.models import (
+    Base,
+    DigisellerListing,
+    MSAccount,
+    MSAccountStatus,
+    Order,
+    OrderStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.main import warn_if_encryption_key_missing
+from src.modules.digiseller_client.auth import DigisellerAuth
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.ms_gifter_worker.account_parser import (
+    decrypt_account_secret,
+    encode_manual_secret,
+    encode_outlook_oauth2_secret,
+    encode_totp_secret,
+)
+from src.modules.telegram_bot.bot import create_bot_and_dispatcher
+from src.modules.telegram_bot.guards import AdminGuardMiddleware, AdminOnlyFilter
+
+ADMIN_ID = 987654321
+NON_ADMIN_ID = 111222333
+TEST_BOT_TOKEN = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+
+
+class RecordingBot:
+    """Minimal Bot double capturing aiogram SendMessage method calls."""
+
+    def __init__(self, bot_id: int = 123456) -> None:
+        self.id = bot_id
+        self.sent_messages: list[str] = []
+        self.calls: list[SendMessage] = []
+        self.session = MagicMock()
+        self.session.close = AsyncMock()
+
+    async def __call__(self, method: object, request_timeout: object = None) -> MagicMock:
+        if isinstance(method, SendMessage):
+            self.calls.append(method)
+            self.sent_messages.append(method.text)
+        return MagicMock()
+
+
+def make_message_update(
+    text: str,
+    *,
+    user_id: int = ADMIN_ID,
+    update_id: int = 1,
+    message_id: int = 10,
+) -> Update:
+    return Update(
+        update_id=update_id,
+        message=Message(
+            message_id=message_id,
+            date=1700000000,
+            chat=Chat(id=user_id, type="private"),
+            from_user=User(id=user_id, is_bot=False, first_name="Tester"),
+            text=text,
+        ),
+    )
+
+
+def make_callback_update(
+    data: str,
+    *,
+    user_id: int = NON_ADMIN_ID,
+    update_id: int = 2,
+) -> Update:
+    return Update(
+        update_id=update_id,
+        callback_query=CallbackQuery(
+            id="cb_test_1",
+            from_user=User(id=user_id, is_bot=False, first_name="Tester"),
+            chat_instance="ci_1",
+            data=data,
+        ),
+    )
+
+
+@pytest.fixture
+async def db_setup(tmp_path):
+    """Create an isolated SQLite DB and matching get_session-style factory."""
+    db_path = tmp_path / "telegram_bot_test.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory() -> AsyncGenerator[AsyncSession, None]:
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    yield session_factory
+    await engine.dispose()
+
+
+@pytest.fixture
+def fernet_key(monkeypatch) -> bytes:
+    key_bytes = Fernet.generate_key()
+    monkeypatch.setattr(settings, "ENCRYPTION_KEY", key_bytes.decode("ascii"))
+    return key_bytes
+
+
+@pytest.fixture
+def configured_settings(monkeypatch, fernet_key):
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    monkeypatch.setattr(settings, "MAX_ACCOUNT_BALANCE_USD", 850.0)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    return fernet_key
+
+
+def build_test_app(
+    session_factory,
+    *,
+    digiseller_client=None,
+) -> tuple[RecordingBot, Dispatcher]:
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=session_factory,
+        digiseller_client=digiseller_client,
+    )
+    return bot, dp
+
+
+# ------------------------------------------------------------------ #
+#  1. Strict Admin Guard Tests                                         #
+# ------------------------------------------------------------------ #
+
+
+async def test_non_admin_user_strictly_blocked_on_messages_and_callbacks(
+    db_setup, configured_settings
+):
+    bot, dp = build_test_app(db_setup)
+
+    # Non-admin tries /status, /add_acc, /panic_stop
+    for idx, cmd in enumerate(("/start", "/status", "/panic_stop hacked", "/add_acc"), start=1):
+        await dp.feed_update(
+            bot,  # type: ignore[arg-type]
+            make_message_update(cmd, user_id=NON_ADMIN_ID, update_id=idx),
+        )
+
+    assert bot.sent_messages == []
+
+    # Non-admin callback query is also strictly dropped by AdminGuardMiddleware
+    guard = AdminGuardMiddleware()
+    inner_handler = AsyncMock()
+    cb_update = make_callback_update("approve:42", user_id=NON_ADMIN_ID)
+    result = await guard(inner_handler, cb_update, {})
+    assert result is None
+    inner_handler.assert_not_awaited()
+
+    # Ensure PANIC_STOP was NOT written to DB by blocked non-admin /panic_stop
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, "PANIC_STOP") is None
+
+
+async def test_admin_guard_blocks_when_admin_id_unconfigured(monkeypatch):
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 0)
+    guard = AdminGuardMiddleware()
+    admin_filter = AdminOnlyFilter()
+
+    inner_handler = AsyncMock()
+    upd = make_message_update("/status", user_id=ADMIN_ID)
+
+    assert await guard(inner_handler, upd, {}) is None
+    inner_handler.assert_not_awaited()
+    assert await admin_filter(upd.message) is False
+
+
+async def test_admin_guard_allows_mock_message_for_admin(configured_settings):
+    guard = AdminGuardMiddleware()
+    inner_handler = AsyncMock(return_value="ok")
+    mock_msg = MagicMock()
+    mock_msg.from_user = MagicMock(id=ADMIN_ID)
+
+    assert await guard(inner_handler, mock_msg, {}) == "ok"
+    inner_handler.assert_awaited_once()
+
+    mock_non_admin = MagicMock()
+    mock_non_admin.from_user = MagicMock(id=NON_ADMIN_ID)
+    inner_handler.reset_mock()
+    assert await guard(inner_handler, mock_non_admin, {}) is None
+    inner_handler.assert_not_awaited()
+
+
+# ------------------------------------------------------------------ #
+#  2. /add_acc Tests (Encryption, Duplicates, FSM, Warning)            #
+# ------------------------------------------------------------------ #
+
+
+async def test_add_acc_kv_encrypts_credentials_and_rejects_duplicates(
+    db_setup, configured_settings
+):
+    fernet_key = configured_settings
+    bot, dp = build_test_app(db_setup)
+
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/add_acc email=VendorOne@Live.com password=MySuperSecret!123 "
+            "totp_secret='JBSW Y3DP EHPK 3PXP' proxy_url=socks5://user:pass@10.0.0.1:1080 "
+            "balance_usd=420.50 funding_rate=0.86",
+            update_id=1,
+        ),
+    )
+
+    assert len(bot.sent_messages) == 1
+    reply = bot.sent_messages[-1]
+    assert "added successfully" in reply
+    assert "MySuperSecret!123" not in reply
+    assert "JBSWY3DPEHPK3PXP" not in reply
+    assert "user:pass" not in reply
+
+    async with db_setup() as session:
+        acc = await session.scalar(select(MSAccount).where(MSAccount.email == "vendorone@live.com"))
+        assert acc is not None
+        assert acc.encrypted_password != "MySuperSecret!123"
+        assert acc.encrypted_totp_secret != "JBSWY3DPEHPK3PXP"
+        assert decrypt(acc.encrypted_password, fernet_key) == "MySuperSecret!123"
+        assert decrypt(acc.encrypted_totp_secret, fernet_key) == "JBSWY3DPEHPK3PXP"
+        assert acc.balance_usd == pytest.approx(420.50)
+        assert acc.funding_rate == pytest.approx(0.86)
+        assert acc.status == MSAccountStatus.active.value
+
+    # Duplicate proxy_url must be rejected cleanly
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/add_acc email=second@live.com password=pw2 totp_secret=ABCDEF "
+            "proxy_url=socks5://user:pass@10.0.0.1:1080 balance_usd=100 funding_rate=0.85",
+            update_id=2,
+        ),
+    )
+    assert "Duplicate proxy_url" in bot.sent_messages[-1]
+
+    # Duplicate email must also be rejected cleanly
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/add_acc email=vendorone@live.com password=pw2 totp_secret=ABCDEF "
+            "proxy_url=socks5://user:pass@10.0.0.2:1080 balance_usd=100 funding_rate=0.85",
+            update_id=3,
+        ),
+    )
+    assert "Duplicate email" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        rows = (await session.scalars(select(MSAccount))).all()
+        assert len(rows) == 1
+
+
+async def test_add_acc_fsm_flow_with_high_balance_warning_and_duplicate_proxy_guard(
+    db_setup, configured_settings
+):
+    fernet_key = configured_settings
+    bot, dp = build_test_app(db_setup)
+
+    # Pre-seed an account with an existing proxy
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="existing@live.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@1.1.1.1:1080",
+                balance_usd=100.0,
+                funding_rate=0.85,
+            )
+        )
+
+    steps = [
+        "/add_acc",
+        "fsm.user@outlook.com",
+        "FsmPass#99",
+        "SECRET2FAKEY",
+        "socks5://u:p@1.1.1.1:1080",  # duplicate proxy -> rejected inline in FSM
+        "socks5://u:p@2.2.2.2:1080",  # valid unique proxy
+        "920.00",  # > $850 MAX_ACCOUNT_BALANCE_USD -> triggers warning
+        "0.84",
+    ]
+    for idx, text in enumerate(steps, start=10):
+        await dp.feed_update(bot, make_message_update(text, update_id=idx))  # type: ignore[arg-type]
+
+    # Duplicate proxy prompt warning appeared
+    assert any("Duplicate proxy_url" in msg for msg in bot.sent_messages)
+    # Balance > $850 warning appeared at balance prompt and final summary
+    assert any("exceeds MAX_ACCOUNT_BALANCE_USD ($850.00)" in msg for msg in bot.sent_messages)
+    final_reply = bot.sent_messages[-1]
+    assert "added successfully" in final_reply
+    assert "WARNING" in final_reply
+
+    async with db_setup() as session:
+        acc = await session.scalar(select(MSAccount).where(MSAccount.email == "fsm.user@outlook.com"))
+        assert acc is not None
+        assert decrypt(acc.encrypted_password, fernet_key) == "FsmPass#99"
+        assert decrypt(acc.encrypted_totp_secret, fernet_key) == "SECRET2FAKEY"
+        assert acc.balance_usd == pytest.approx(920.0)
+        assert acc.funding_rate == pytest.approx(0.84)
+
+
+async def test_add_acc_fsm_cancel_aborts_cleanly(db_setup, configured_settings):
+    bot, dp = build_test_app(db_setup)
+    await dp.feed_update(bot, make_message_update("/add_acc", update_id=1))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("/cancel", update_id=2))  # type: ignore[arg-type]
+    assert "cancelled" in bot.sent_messages[-1].lower()
+
+
+# ------------------------------------------------------------------ #
+#  3. /update_rate & /update_balance Tests                             #
+# ------------------------------------------------------------------ #
+
+
+async def test_update_rate_account_and_default_setting(db_setup, configured_settings):
+    bot, dp = build_test_app(db_setup)
+
+    async with db_setup() as session:
+        acc = MSAccount(
+            email="rate@live.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="socks5://127.0.0.1:9001",
+            balance_usd=200.0,
+            funding_rate=0.85,
+        )
+        session.add(acc)
+        await session.flush()
+        acc_id = acc.id
+
+    # Update specific account (positional)
+    await dp.feed_update(
+        bot, make_message_update(f"/update_rate {acc_id} 0.88", update_id=1)  # type: ignore[arg-type]
+    )
+    assert "0.85 → 0.88" in bot.sent_messages[-1]
+
+    # Update default setting
+    await dp.feed_update(
+        bot, make_message_update("/update_rate default 0.82", update_id=2)  # type: ignore[arg-type]
+    )
+    assert "DEFAULT_FUNDING_RATE" in bot.sent_messages[-1]
+
+    # Invalid rate (0 or >1) is rejected
+    await dp.feed_update(
+        bot, make_message_update(f"/update_rate {acc_id} 1.25", update_id=3)  # type: ignore[arg-type]
+    )
+    assert "0 < rate <= 1" in bot.sent_messages[-1]
+    await dp.feed_update(
+        bot, make_message_update("/update_rate default 0", update_id=4)  # type: ignore[arg-type]
+    )
+    assert "0 < rate <= 1" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        updated_acc = await session.get(MSAccount, acc_id)
+        assert updated_acc is not None
+        assert updated_acc.funding_rate == pytest.approx(0.88)
+
+        default_setting = await session.get(SystemSetting, "DEFAULT_FUNDING_RATE")
+        assert default_setting is not None
+        assert default_setting.value == "0.82"
+
+
+async def test_update_balance_updates_and_warns_above_limit(db_setup, configured_settings):
+    bot, dp = build_test_app(db_setup)
+
+    async with db_setup() as session:
+        acc = MSAccount(
+            email="bal@live.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="socks5://127.0.0.1:9002",
+            balance_usd=150.0,
+            funding_rate=0.85,
+        )
+        session.add(acc)
+        await session.flush()
+        acc_id = acc.id
+
+    await dp.feed_update(
+        bot, make_message_update(f"/update_balance {acc_id} 910.25", update_id=1)  # type: ignore[arg-type]
+    )
+    reply = bot.sent_messages[-1]
+    assert "$150.00 → $910.25" in reply
+    assert "WARNING" in reply
+
+    async with db_setup() as session:
+        updated = await session.get(MSAccount, acc_id)
+        assert updated is not None
+        assert updated.balance_usd == pytest.approx(910.25)
+
+
+# ------------------------------------------------------------------ #
+#  4. /panic_stop & /resume Tests                                      #
+# ------------------------------------------------------------------ #
+
+
+async def test_panic_stop_activates_flag_and_pauses_all_active_listings(
+    db_setup, configured_settings
+):
+    mock_client = MagicMock(spec=DigisellerClient)
+    mock_client.set_product_active = AsyncMock(return_value=None)
+
+    bot, dp = build_test_app(db_setup, digiseller_client=mock_client)
+
+    async with db_setup() as session:
+        session.add_all(
+            [
+                XboxGame(product_id="9NBLGGH00001", title="Game One", us_list_price_usd=59.99),
+                XboxGame(product_id="9NBLGGH00002", title="Game Two", us_list_price_usd=39.99),
+                XboxGame(product_id="9NBLGGH00003", title="Game Three", us_list_price_usd=19.99),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=1001,
+                    xbox_product_id="9NBLGGH00001",
+                    current_price_usd=29.99,
+                    is_active=True,
+                ),
+                DigisellerListing(
+                    digiseller_product_id=1002,
+                    xbox_product_id="9NBLGGH00002",
+                    current_price_usd=19.99,
+                    is_active=True,
+                ),
+                DigisellerListing(
+                    digiseller_product_id=1003,
+                    xbox_product_id="9NBLGGH00003",
+                    current_price_usd=9.99,
+                    is_active=False,  # already paused
+                ),
+            ]
+        )
+
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/panic_stop MS account rate-limited", update_id=1),
+    )
+
+    reply = bot.sent_messages[-1]
+    assert "⛔ PANIC STOP activated. All operations halted." in reply
+    assert "MS account rate-limited" in reply
+    assert "2/2" in reply
+
+    # Only the 2 active listings should have been paused via DigisellerClient
+    assert mock_client.set_product_active.await_count == 2
+    mock_client.set_product_active.assert_any_await(1001, False)
+    mock_client.set_product_active.assert_any_await(1002, False)
+
+    async with db_setup() as session:
+        panic = await session.get(SystemSetting, "PANIC_STOP")
+        assert panic is not None
+        assert panic.value == "true"
+
+        listings = (
+            await session.scalars(select(DigisellerListing).order_by(DigisellerListing.id.asc()))
+        ).all()
+        assert all(not listing.is_active for listing in listings)
+
+    # /resume clears PANIC_STOP without blindly re-enabling old listings and reminds /scan
+    await dp.feed_update(bot, make_message_update("/resume", update_id=2))  # type: ignore[arg-type]
+    resume_reply = bot.sent_messages[-1]
+    assert "PANIC_STOP=false" in resume_reply
+    assert "/scan" in resume_reply
+
+    async with db_setup() as session:
+        panic = await session.get(SystemSetting, "PANIC_STOP")
+        assert panic is not None
+        assert panic.value == "false"
+
+        listings = (await session.scalars(select(DigisellerListing))).all()
+        assert all(not listing.is_active for listing in listings)
+
+
+async def test_panic_stop_with_real_digiseller_client_partial_failure_keeps_failed_active(
+    db_setup, configured_settings, monkeypatch
+):
+    """Verify real DigisellerClient.set_product_active(pid, False) works while PANIC_STOP=true."""
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    async def _panic_checker() -> bool:
+        async with db_setup() as session:
+            row = await session.get(SystemSetting, "PANIC_STOP")
+            return row is not None and row.value == "true"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "tok_test"})
+        if request.url.path == "/api/product/edit/V2/status":
+            if b"2002" in request.content:
+                return httpx.Response(200, json={"retval": 500, "retdesc": "Simulated error"})
+            return httpx.Response(200, json={"retval": 0})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    auth = DigisellerAuth(seller_id=123, api_key="secret_key")
+    async with httpx.AsyncClient(transport=transport) as http:
+        real_client = DigisellerClient(auth, http, panic_checker=_panic_checker)
+        bot, dp = build_test_app(db_setup, digiseller_client=real_client)
+
+        async with db_setup() as session:
+            session.add_all(
+                [
+                    XboxGame(product_id="9NBLGGH00011", title="G1", us_list_price_usd=49.99),
+                    XboxGame(product_id="9NBLGGH00012", title="G2", us_list_price_usd=49.99),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    DigisellerListing(
+                        digiseller_product_id=2001,
+                        xbox_product_id="9NBLGGH00011",
+                        current_price_usd=25.0,
+                        is_active=True,
+                    ),
+                    DigisellerListing(
+                        digiseller_product_id=2002,
+                        xbox_product_id="9NBLGGH00012",
+                        current_price_usd=25.0,
+                        is_active=True,
+                    ),
+                ]
+            )
+
+        await dp.feed_update(bot, make_message_update("/panic_stop", update_id=1))  # type: ignore[arg-type]
+
+    reply = bot.sent_messages[-1]
+    assert "1/2" in reply
+    assert "2002" in reply
+
+    async with db_setup() as session:
+        l1 = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 2001)
+        )
+        l2 = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 2002)
+        )
+        assert l1 is not None and l1.is_active is False
+        assert l2 is not None and l2.is_active is True
+
+
+# ------------------------------------------------------------------ #
+#  5. /start, /help, /status & /accounts Tests                         #
+# ------------------------------------------------------------------ #
+
+
+async def test_start_help_status_and_accounts_reporting(db_setup, configured_settings):
+    bot, dp = build_test_app(db_setup)
+
+    async with db_setup() as session:
+        session.add_all(
+            [
+                MSAccount(
+                    email="alice.one@outlook.com",
+                    encrypted_password="enc",
+                    encrypted_totp_secret="enc",
+                    proxy_url="socks5://u:p@10.0.0.10:1080",
+                    balance_usd=300.0,
+                    funding_rate=0.84,
+                    gifts_sent_24h=2,
+                    gifts_sent_14d=5,
+                    status=MSAccountStatus.active.value,
+                ),
+                MSAccount(
+                    email="bob.two@live.com",
+                    encrypted_password="enc",
+                    encrypted_totp_secret="enc",
+                    proxy_url="socks5://u:p@10.0.0.11:1080",
+                    balance_usd=200.0,
+                    funding_rate=0.88,
+                    gifts_sent_24h=1,
+                    gifts_sent_14d=3,
+                    status=MSAccountStatus.active.value,
+                ),
+                MSAccount(
+                    email="cool.three@live.com",
+                    encrypted_password="enc",
+                    encrypted_totp_secret="enc",
+                    proxy_url="socks5://u:p@10.0.0.12:1080",
+                    balance_usd=900.0,
+                    funding_rate=0.85,
+                    gifts_sent_24h=3,
+                    gifts_sent_14d=8,
+                    status=MSAccountStatus.cooldown.value,
+                ),
+            ]
+        )
+        session.add(
+            XboxGame(product_id="9NBLGGH00099", title="Status Game", us_list_price_usd=59.99)
+        )
+        await session.flush()
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=5001,
+                xbox_product_id="9NBLGGH00099",
+                current_price_usd=35.0,
+                is_active=True,
+            )
+        )
+        session.add_all(
+            [
+                Order(
+                    invoice_id="INV-1",
+                    unique_code="UC-1",
+                    digiseller_product_id=5001,
+                    xbox_product_id="9NBLGGH00099",
+                    sell_price_usd=35.0,
+                    status=OrderStatus.new.value,
+                ),
+                Order(
+                    invoice_id="INV-2",
+                    unique_code="UC-2",
+                    digiseller_product_id=5001,
+                    xbox_product_id="9NBLGGH00099",
+                    sell_price_usd=35.0,
+                    status=OrderStatus.processing.value,
+                ),
+                Order(
+                    invoice_id="INV-3",
+                    unique_code="UC-3",
+                    digiseller_product_id=5001,
+                    xbox_product_id="9NBLGGH00099",
+                    sell_price_usd=35.0,
+                    status=OrderStatus.delivered.value,  # closed, should not count as open
+                ),
+            ]
+        )
+
+    await dp.feed_update(bot, make_message_update("/start", update_id=1))  # type: ignore[arg-type]
+    start_msg = bot.sent_messages[-1]
+    assert "DRY_RUN: True" in start_msg
+    assert "PANIC_STOP: False" in start_msg
+    assert "/panic_stop" in start_msg
+
+    await dp.feed_update(bot, make_message_update("/status", update_id=2))  # type: ignore[arg-type]
+    status_msg = bot.sent_messages[-1]
+    assert "Active accounts: 2 (total: 3)" in status_msg
+    assert "$500.00" in status_msg
+    assert "0.84 – 0.88" in status_msg
+    assert "Active listings: 1" in status_msg
+    assert "Open Orders" in status_msg and "(2)" in status_msg
+    assert "new: 1" in status_msg
+    assert "processing: 1" in status_msg
+
+    await dp.feed_update(bot, make_message_update("/accounts", update_id=3))  # type: ignore[arg-type]
+    acc_msg = bot.sent_messages[-1]
+    assert "al***@outlook.com" in acc_msg
+    assert "alice.one@outlook.com" not in acc_msg
+    assert "gifts_24h/14d: 2/5" in acc_msg
+    assert "status=cooldown" in acc_msg
+    assert "$900.00 ⚠️" in acc_msg
+
+
+# ------------------------------------------------------------------ #
+#  6. Upgrade Tests: ENCRYPTION_KEY warning & Manual/Direct MS Accs    #
+# ------------------------------------------------------------------ #
+
+
+def test_env_example_and_startup_encryption_key_warning(monkeypatch):
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    content = env_example.read_text(encoding="utf-8")
+    assert "ENCRYPTION_KEY=" in content
+    assert "Fernet.generate_key()" in content
+
+    logged_warnings: list[str] = []
+    sink_id = logger.add(
+        lambda msg: logged_warnings.append(str(msg)),
+        level="WARNING",
+    )
+    try:
+        monkeypatch.setattr(settings, "ENCRYPTION_KEY", "")
+        assert warn_if_encryption_key_missing() is False
+        assert any("ENCRYPTION_KEY is missing" in w for w in logged_warnings)
+
+        logged_warnings.clear()
+        monkeypatch.setattr(settings, "ENCRYPTION_KEY", "not-a-valid-key")
+        assert warn_if_encryption_key_missing() is False
+        assert any("ENCRYPTION_KEY is invalid" in w for w in logged_warnings)
+
+        logged_warnings.clear()
+        monkeypatch.setattr(
+            settings,
+            "ENCRYPTION_KEY",
+            Fernet.generate_key().decode("ascii"),
+        )
+        assert warn_if_encryption_key_missing() is True
+        assert logged_warnings == []
+    finally:
+        logger.remove(sink_id)
+
+
+async def test_add_acc_optional_totp_and_proxy_skip_wizard_kv_and_accounts_display(
+    db_setup, configured_settings
+):
+    fernet_key = configured_settings
+    bot, dp = build_test_app(db_setup)
+
+    # 1. Interactive FSM wizard with 'skip' for TOTP and 'no' for proxy
+    wizard_steps = [
+        "/add_acc",
+        "OldAccountOne@Hotmail.com",
+        "OldPass#1",
+        "skip",  # TOTP skipped -> {"type": "manual"}
+        "no",    # Proxy skipped -> direct://oldaccountone@hotmail.com
+        "125.00",
+        "default",
+    ]
+    for idx, text in enumerate(wizard_steps, start=1):
+        await dp.feed_update(bot, make_message_update(text, update_id=idx))  # type: ignore[arg-type]
+
+    assert "added successfully" in bot.sent_messages[-1]
+    assert "Direct / Manual (بدون بروكسي)" in bot.sent_messages[-1]
+    assert "Auth Mode: Manual" in bot.sent_messages[-1]
+
+    # 2. key=value command with '-' / 'none' (and proxy_url before email)
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/add_acc proxy_url=none totp_secret=- email=OldAccountTwo@Live.com "
+            "password=OldPass#2 balance_usd=60.00 funding_rate=0.87",
+            update_id=20,
+        ),
+    )
+    assert "added successfully" in bot.sent_messages[-1]
+    assert "Direct / Manual (بدون بروكسي)" in bot.sent_messages[-1]
+
+    # 3. Also add an OAuth2 and a TOTP account to verify /accounts Auth & Proxy labels
+    async with db_setup() as session:
+        from src.core.crypto import encrypt
+
+        session.add_all(
+            [
+                MSAccount(
+                    email="oauth.acc@outlook.com",
+                    encrypted_password=encrypt("pw_oa", fernet_key),
+                    encrypted_totp_secret=encrypt(
+                        encode_outlook_oauth2_secret("RT_1", "CID_1"),
+                        fernet_key,
+                    ),
+                    proxy_url="socks5://u:p@10.0.0.50:1080",
+                    balance_usd=200.0,
+                    funding_rate=0.85,
+                ),
+                MSAccount(
+                    email="totp.acc@live.com",
+                    encrypted_password=encrypt("pw_totp", fernet_key),
+                    encrypted_totp_secret=encrypt(
+                        encode_totp_secret("JBSWY3DPEHPK3PXP"),
+                        fernet_key,
+                    ),
+                    proxy_url="http://u:p@10.0.0.51:8080",
+                    balance_usd=180.0,
+                    funding_rate=0.86,
+                ),
+            ]
+        )
+
+    async with db_setup() as session:
+        acc1 = await session.scalar(
+            select(MSAccount).where(MSAccount.email == "oldaccountone@hotmail.com")
+        )
+        acc2 = await session.scalar(
+            select(MSAccount).where(MSAccount.email == "oldaccounttwo@live.com")
+        )
+        assert acc1 is not None and acc2 is not None
+        assert acc1.proxy_url == "direct://oldaccountone@hotmail.com"
+        assert acc2.proxy_url == "direct://oldaccounttwo@live.com"
+        assert decrypt_account_secret(acc1, key=fernet_key) == {"type": "manual"}
+        assert decrypt_account_secret(acc2, key=fernet_key) == {"type": "manual"}
+        assert decrypt(acc1.encrypted_totp_secret, fernet_key) == encode_manual_secret()
+
+    await dp.feed_update(bot, make_message_update("/accounts", update_id=30))  # type: ignore[arg-type]
+    accounts_reply = bot.sent_messages[-1]
+    assert "Direct / Manual (بدون بروكسي)" in accounts_reply
+    assert "Auth: Manual" in accounts_reply
+    assert "Auth: OAuth2" in accounts_reply
+    assert "Auth: TOTP" in accounts_reply
+
+
+async def test_add_acc_inline_skip_buttons_work(db_setup, configured_settings):
+    fernet_key = configured_settings
+    bot, dp = build_test_app(db_setup)
+
+    await dp.feed_update(bot, make_message_update("/add_acc", update_id=1))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("inline.skip@live.com", update_id=2))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("InlinePass!1", update_id=3))  # type: ignore[arg-type]
+
+    # Step 3 inline skip button
+    cb_totp = Update(
+        update_id=4,
+        callback_query=CallbackQuery(
+            id="cb_skip_totp",
+            from_user=User(id=ADMIN_ID, is_bot=False, first_name="Tester"),
+            chat_instance="ci_skip",
+            data="add_acc_skip:totp_secret",
+            message=Message(
+                message_id=40,
+                date=1700000000,
+                chat=Chat(id=ADMIN_ID, type="private"),
+                from_user=User(id=123456, is_bot=True, first_name="Bot"),
+                text="3/6",
+            ),
+        ),
+    )
+    await dp.feed_update(bot, cb_totp)  # type: ignore[arg-type]
+    assert "4/6" in bot.sent_messages[-1]
+
+    # Step 4 inline skip button
+    cb_proxy = Update(
+        update_id=5,
+        callback_query=CallbackQuery(
+            id="cb_skip_proxy",
+            from_user=User(id=ADMIN_ID, is_bot=False, first_name="Tester"),
+            chat_instance="ci_skip",
+            data="add_acc_skip:proxy_url",
+            message=Message(
+                message_id=41,
+                date=1700000000,
+                chat=Chat(id=ADMIN_ID, type="private"),
+                from_user=User(id=123456, is_bot=True, first_name="Bot"),
+                text="4/6",
+            ),
+        ),
+    )
+    await dp.feed_update(bot, cb_proxy)  # type: ignore[arg-type]
+    assert "5/6" in bot.sent_messages[-1]
+
+    await dp.feed_update(bot, make_message_update("90.00", update_id=6))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("0.85", update_id=7))  # type: ignore[arg-type]
+
+    async with db_setup() as session:
+        acc = await session.scalar(
+            select(MSAccount).where(MSAccount.email == "inline.skip@live.com")
+        )
+        assert acc is not None
+        assert acc.proxy_url == "direct://inline.skip@live.com"
+        assert decrypt_account_secret(acc, key=fernet_key) == {"type": "manual"}
+
+
+async def test_refill_plan_and_retire_acc_commands(db_setup, configured_settings):
+    from src.core.crypto import encrypt
+
+    fernet_key = configured_settings
+    bot, dp = build_test_app(db_setup)
+
+    async with db_setup() as session:
+        acc_dust = MSAccount(
+            email="dust15@live.com",
+            encrypted_password=encrypt("Pass!1", key=fernet_key),
+            encrypted_totp_secret=encrypt('{"type": "manual"}', key=fernet_key),
+            proxy_url="direct://dust15@live.com",
+            balance_usd=10.50,
+            funding_rate=0.80,
+            status=MSAccountStatus.active.value,
+        )
+        acc_zero = MSAccount(
+            email="tiny@live.com",
+            encrypted_password=encrypt("Pass!2", key=fernet_key),
+            encrypted_totp_secret=encrypt('{"type": "manual"}', key=fernet_key),
+            proxy_url="direct://tiny@live.com",
+            balance_usd=0.45,
+            funding_rate=0.80,
+            status=MSAccountStatus.active.value,
+        )
+        session.add_all([acc_dust, acc_zero])
+        session.add(
+            XboxGame(
+                product_id="9NREFILL0001",
+                title="Target Drain Game",
+                edition="Standard",
+                us_list_price_usd=19.99,
+                us_sale_price_usd=19.99,
+                is_on_sale=True,
+            )
+        )
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=77001,
+                xbox_product_id="9NREFILL0001",
+                current_price_usd=24.00,
+                is_active=True,
+            )
+        )
+        await session.flush()
+        dust_id = acc_dust.id
+        zero_id = acc_zero.id
+
+    await dp.feed_update(bot, make_message_update("/refill_plan", update_id=80))  # type: ignore[arg-type]
+    plan_msg = bot.sent_messages[-1]
+    assert f"#{dust_id}" in plan_msg
+    # Balance $10.50 + $10 gift card = $20.50 -> buys $19.99 game -> leaves $0.51 (< $1.00 auto-retire!)
+    assert "+$10 gift card" in plan_msg
+    assert "Target Drain Game" in plan_msg
+    assert "$0.51" in plan_msg
+    assert f"/retire_acc {zero_id}" in plan_msg
+
+    # Manually retire acc_dust via /retire_acc
+    await dp.feed_update(bot, make_message_update(f"/retire_acc {dust_id}", update_id=81))  # type: ignore[arg-type]
+    assert "retired_manual" in bot.sent_messages[-1]
+
+    # Retire acc_zero (< $1.00 -> retired_zeroed)
+    await dp.feed_update(bot, make_message_update(f"/retire_acc {zero_id}", update_id=82))  # type: ignore[arg-type]
+    assert "retired_zeroed" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        a1 = await session.get(MSAccount, dust_id)
+        a2 = await session.get(MSAccount, zero_id)
+        assert a1 is not None and a1.status == MSAccountStatus.disabled.value and a1.notes == "retired_manual"
+        assert a2 is not None and a2.status == MSAccountStatus.disabled.value and a2.notes == "retired_zeroed"

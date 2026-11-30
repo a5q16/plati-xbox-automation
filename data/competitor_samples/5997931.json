@@ -1,0 +1,365 @@
+{
+  "retval": 0,
+  "retdesc": "",
+  "product": {
+    "id": 5997931,
+    "id_prev": 0,
+    "id_next": 0,
+    "name": "EA SPORTS FC™ 27 Standard Edition XBOX ONE|SERIES XS KEY NOW",
+    "price": 32.0,
+    "currency": "USD",
+    "url": "",
+    "card_url": "https://plati.market/itm/5997931",
+    "info": "<attention><delivery>❗Instant delivery of the license key after payment❗<br />❗You can find reviews and the rest of the assortment here https://plati.market/seller/lmao-94/278387❗<br />❗Opening hours of technical support from 10:00 to 18:00 Moscow time❗</delivery><delivery>✅ After payment, you will immediately receive the OFFICIAL key:<br />EA SPORTS FC™ 27 for XBOX ONE|SERIES XS🔑 The key will be sent to the email specified during payment<br /><br />This key contains:<br />EA SPORTS FC™ 27<br /><br />Activation Region: will be mentioned with delivered key<br />To activate the key, a change of location is required, detailed information in the ❗INSTRUCTIONS FOR USE ❗WILL BE AVAILABLE AFTER PURCHASE<br />The game is forever associated with your Microsoft account<br />📌The availability of languages can be checked in the description of the game on the website xbox.com on the MORE tab. If this information is not available, then it has not been officially announced<br />🔥 To download, you need to change the CONSOLE region to any other than the Russian Federation</delivery><delivery>❗❗❗Please note that digital goods of proper quality are not subject to return or exchange.❗❗❗</delivery><delivery>📱💻  Activation from a computer or phone.<br />Detailed activation instructions are located on the page under the key on the \"INSTRUCTIONS FOR USE\" button<br />❗If necessary, you can use the key activation service to your account https://www.plati.market/itm/3398627❗</delivery></attention>",
+    "add_info": "",
+    "release_date": "24.09.2026 19:59:31",
+    "agency_fee": 0.0,
+    "agency_sum": 0.0,
+    "agency_id": 0,
+    "collection": "pins",
+    "propertygood": 2,
+    "is_available": 1,
+    "show_rest": 0,
+    "num_in_lock": 0,
+    "owner": 1,
+    "section_id": 21794,
+    "pwyw": 0,
+    "label": "",
+    "no_cart": 0,
+    "prices": {
+      "initial": {
+        "RUB": 2632.74,
+        "USD": 32.0,
+        "EUR": 29.45,
+        "UAH": 1515.56,
+        "mBTC": 0.57,
+        "mLTC": 871.0
+      },
+      "default": {
+        "RUB": 2659.08,
+        "USD": 32.0,
+        "EUR": 29.45,
+        "UAH": 1515.56,
+        "mBTC": 0.67,
+        "mLTC": 871.3
+      }
+    },
+    "payment_methods": [
+      {
+        "name": "API",
+        "code": "api",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "API",
+            "price": 32.0
+          }
+        ]
+      },
+      {
+        "name": "Card",
+        "code": "credit-card",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "CL1",
+            "price": 3111.65,
+            "limit": {
+              "min": 10.0,
+              "max": 24500.0,
+              "currency": "RUB"
+            }
+          },
+          {
+            "currency": "USD",
+            "code": "PS1",
+            "price": 2.81
+          },
+          {
+            "currency": "EUR",
+            "code": "PS2",
+            "price": 2.56
+          }
+        ]
+      },
+      {
+        "name": "SberPay",
+        "code": "sber-bank",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "SMS",
+            "price": 3248.54,
+            "limit": {
+              "min": 1.0,
+              "max": 500000.0,
+              "currency": "RUB"
+            }
+          }
+        ]
+      },
+      {
+        "name": "Card",
+        "code": "p2p-card",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "USDT",
+            "code": "BNK",
+            "price": 32.0,
+            "limit": {
+              "min": 5.0,
+              "max": 100.0,
+              "currency": "USD"
+            }
+          }
+        ]
+      },
+      {
+        "name": "WebMoney",
+        "code": "webmoney",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "WMZ",
+            "code": "WMZ",
+            "price": 41.6
+          },
+          {
+            "currency": "mBTC",
+            "code": "WMX",
+            "price": 0.57
+          },
+          {
+            "currency": "mLTC",
+            "code": "WML",
+            "price": 871.0
+          },
+          {
+            "currency": "WMT",
+            "code": "WMT",
+            "price": 32.0
+          }
+        ]
+      },
+      {
+        "name": "Digiseller",
+        "code": "digiseller",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "WMZ",
+            "code": "PRZ",
+            "price": 41.6,
+            "limit": {
+              "max": 300.0
+            }
+          },
+          {
+            "currency": "WMR",
+            "code": "PRR",
+            "price": 3422.57,
+            "limit": {
+              "max": 30000.0,
+              "currency": "RUB"
+            }
+          },
+          {
+            "currency": "mLTC",
+            "code": "PRL",
+            "price": 871.0,
+            "limit": {
+              "max": 7.3
+            }
+          },
+          {
+            "currency": "mBTC",
+            "code": "PRX",
+            "price": 0.57,
+            "limit": {
+              "max": 0.03
+            }
+          }
+        ]
+      },
+      {
+        "name": "Ethereum",
+        "code": "ethereum",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "ETH",
+            "code": "GMH",
+            "price": 21.37
+          }
+        ]
+      },
+      {
+        "name": "PAYMER",
+        "code": "wm-card",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "PPR",
+            "price": 2632.74
+          },
+          {
+            "currency": "USD",
+            "code": "PPZ",
+            "price": 41.6
+          }
+        ]
+      },
+      {
+        "name": "Gift Card",
+        "code": "gift-card",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "GCR",
+            "price": 2632.74
+          },
+          {
+            "currency": "USD",
+            "code": "GCZ",
+            "price": 41.6
+          },
+          {
+            "currency": "mBTC",
+            "code": "GCX",
+            "price": 0.57
+          }
+        ]
+      },
+      {
+        "name": "Bitcoin",
+        "code": "bitcoin",
+        "hide": 1,
+        "currencies": [
+          {
+            "currency": "mBTC",
+            "code": "BTC",
+            "price": 0.67
+          }
+        ]
+      },
+      {
+        "name": "Litecoin",
+        "code": "litecoin",
+        "hide": 1,
+        "currencies": [
+          {
+            "currency": "mLTC",
+            "code": "LTC",
+            "price": 871.3
+          }
+        ]
+      },
+      {
+        "name": "Faster Payments System",
+        "code": "sbp",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "ATM",
+            "price": 3082.02,
+            "limit": {
+              "min": 100.0,
+              "max": 24500.0,
+              "currency": "RUB"
+            }
+          }
+        ]
+      },
+      {
+        "name": "Payment Terminal",
+        "code": "terminals",
+        "hide": 0,
+        "currencies": [
+          {
+            "currency": "RUB",
+            "code": "RUB",
+            "price": 2659.08
+          }
+        ]
+      }
+    ],
+    "preview_imgs": [
+      {
+        "id": 10605673,
+        "url": "https://digiseller.mycdn.ink/imgwebp.ashx?idp=10605673",
+        "width": 800,
+        "height": 800
+      }
+    ],
+    "type_good": 1,
+    "type": "text",
+    "text": {
+      "date": "24.11.2026 12:05:08",
+      "size": null
+    },
+    "category_id": 0,
+    "breadcrumbs": [],
+    "discounts": [
+      {
+        "summa": 30.0,
+        "percent": 1.0
+      }
+    ],
+    "options": [
+      {
+        "id": 5706512,
+        "name": "option_radio_5706512",
+        "label": "Service of key redeeming",
+        "comment": "",
+        "type": "radio",
+        "separate_content": 0,
+        "required": 1,
+        "modifier_visible": 0,
+        "variants": [
+          {
+            "value": 26053769,
+            "text": "Dont need",
+            "default": 1,
+            "modify": "",
+            "modify_value": 0.0,
+            "modify_value_default": 0.0,
+            "modify_type": "",
+            "visible": 1
+          },
+          {
+            "value": 26053772,
+            "text": "Need help to redeem code on my account",
+            "default": 0,
+            "modify": "+3,20 USD",
+            "modify_value": 3.2,
+            "modify_value_default": 3.2,
+            "modify_type": "USD",
+            "visible": 1
+          }
+        ]
+      }
+    ],
+    "options_check": 0,
+    "statistics": {
+      "sales": 706,
+      "sales_hidden": 0,
+      "refunds": 0,
+      "refunds_hidden": 0,
+      "good_reviews": 83,
+      "good_reviews_hidden": 0,
+      "bad_reviews": 0,
+      "bad_reviews_hidden": 0
+    },
+    "seller": {
+      "id": 278387,
+      "name": "LMAO_94"
+    }
+  }
+}

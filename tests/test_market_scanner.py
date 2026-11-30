@@ -1,0 +1,1680 @@
+"""
+tests/test_market_scanner.py
+============================
+Unit tests for Module A (src/modules/market_scanner/) using mocked HTTP
+responses (httpx.MockTransport) and an in-memory SQLite database.
+No live network calls are made.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from src.core.config import settings
+from src.db.models import (
+    Base,
+    DigisellerListing,
+    MSAccount,
+    MarketOpportunity,
+    OpportunityStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.modules.market_scanner.plati_analyzer import (
+    PlatiAnalyzer,
+    is_valid_xbox_key_listing,
+    parse_product_data_payload,
+)
+from src.modules.market_scanner.scanner_service import (
+    ScannerService,
+    compute_effective_funding_rate,
+    score_deal,
+)
+from src.modules.market_scanner.xbox_catalog import (
+    XboxCatalogClient,
+    parse_displaycatalog_product,
+    parse_iso_utc,
+)
+
+
+# ============================================================
+#  Fixtures & Helpers
+# ============================================================
+
+
+@pytest_asyncio.fixture(scope="function")
+async def db():
+    """Fresh in-memory async SQLite DB per test."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+    yield session_factory
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+def make_dc_product(
+    *,
+    product_id: str,
+    title: str,
+    list_price: float,
+    msrp: float,
+    end_date: str = "2026-12-10T10:00:00.0000000Z",
+    product_type: str = "Game",
+    product_kind: str = "Game",
+    actions: list[str] | None = None,
+    allowed_platforms: list[str] | None = None,
+    is_giftable: bool | None = True,
+    is_trial: bool = False,
+    remediations: list[dict[str, Any]] | None = None,
+    extra_availabilities: list[dict[str, Any]] | None = None,
+    cover_uri: str = "//store-images.s-microsoft.com/image/apps.boxart.png",
+) -> dict[str, Any]:
+    """Build a realistic Microsoft DisplayCatalog Product JSON object."""
+    if actions is None:
+        actions = ["Browse", "Details", "Gift", "Purchase", "Redeem"]
+    if allowed_platforms is None:
+        allowed_platforms = ["Windows.Xbox"]
+
+    av: dict[str, Any] = {
+        "AvailabilityId": "AVAIL001",
+        "Actions": actions,
+        "Conditions": {
+            "EndDate": end_date,
+            "ClientConditions": {
+                "AllowedPlatforms": [{"PlatformName": p} for p in allowed_platforms]
+            },
+        },
+        "OrderManagementData": {
+            "Price": {
+                "CurrencyCode": "USD",
+                "ListPrice": list_price,
+                "MSRP": msrp,
+            }
+        },
+    }
+    if remediations:
+        av["Remediations"] = remediations
+        av["RemediationRequired"] = True
+
+    availabilities = [av]
+    if extra_availabilities:
+        availabilities.extend(extra_availabilities)
+
+    sku_props: dict[str, Any] = {"IsTrial": is_trial}
+    if is_giftable is not None:
+        sku_props["IsGiftable"] = is_giftable
+
+    return {
+        "ProductId": product_id,
+        "ProductType": product_type,
+        "ProductKind": product_kind,
+        "LocalizedProperties": [
+            {
+                "ProductTitle": title,
+                "Images": [
+                    {"ImagePurpose": "SuperHeroArt", "Uri": "//store-images.s-microsoft.com/hero.jpg"},
+                    {"ImagePurpose": "BoxArt", "Uri": cover_uri},
+                ],
+            }
+        ],
+        "DisplaySkuAvailabilities": [
+            {
+                "Sku": {
+                    "SkuId": "0010",
+                    "SkuType": "Trial" if is_trial else "Full",
+                    "Properties": sku_props,
+                },
+                "Availabilities": availabilities,
+            }
+        ],
+    }
+
+
+def make_digiseller_detail(
+    *,
+    product_id: int,
+    name: str,
+    price_usd: str,
+    sells: int = 20,
+    good_reviews: int = 18,
+    seller_id: int = 77777,
+    seller_name: str = "KeyMasterUS",
+    info: str = "<attention><delivery>Official 25-digit Xbox digital key. US/Global.</delivery></attention>",
+    is_available: int = 1,
+    category_id: int = 0,
+    section_id: int = 20884,
+) -> dict[str, Any]:
+    """Build a Digiseller /api/products/{id}/data JSON response mirroring 5957900.json / 5997931.json."""
+    usd_val = float(price_usd)
+    return {
+        "retval": 0,
+        "retdesc": "",
+        "product": {
+            "id": product_id,
+            "name": name,
+            "price": usd_val,
+            "currency": "USD",
+            "info": info,
+            "add_info": "",
+            "collection": "pins",
+            "propertygood": 2,
+            "is_available": is_available,
+            "show_rest": 0,
+            "num_in_lock": 0,
+            "section_id": section_id,
+            "category_id": category_id,
+            "breadcrumbs": [],
+            "type_good": 1,
+            "type": "text",
+            "prices": {
+                "initial": {"RUB": round(usd_val * 82.27, 2), "USD": usd_val},
+                "default": {"RUB": round(usd_val * 83.10, 2), "USD": usd_val},
+            },
+            "statistics": {
+                "sales": sells,
+                "sales_hidden": 0,
+                "refunds": 0,
+                "refunds_hidden": 0,
+                "good_reviews": good_reviews,
+                "good_reviews_hidden": 0,
+                "bad_reviews": 0,
+                "bad_reviews_hidden": 0,
+            },
+            "seller": {
+                "id": seller_id,
+                "name": seller_name,
+            },
+        },
+    }
+
+
+# ============================================================
+#  Section 1: XboxCatalogClient & DisplayCatalog Parsing
+# ============================================================
+
+
+class TestXboxCatalog:
+    def test_parse_iso_utc_handles_7_digits_and_sentinel(self):
+        dt = parse_iso_utc("2026-12-03T10:15:30.1234567Z")
+        assert dt == datetime(2026, 12, 3, 10, 15, 30, 123456, tzinfo=timezone.utc)
+        assert parse_iso_utc("9998-12-30T00:00:00.0000000Z") is None
+        assert parse_iso_utc("9999-12-31T23:59:59Z") is None
+
+    def test_excludes_virtual_currency_and_f2p_and_non_giftable(self):
+        # 1. Valid discounted game
+        valid_game = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9NBLGGH537BL",
+                title="Elden Ring Deluxe Edition",
+                list_price=39.99,
+                msrp=79.99,
+                end_date="2026-12-05T10:00:00.0000000Z",
+            )
+        )
+        assert valid_game is not None
+        assert valid_game.product_id == "9NBLGGH537BL"
+        assert valid_game.edition == "Deluxe"
+        assert valid_game.us_list_price_usd == Decimal("79.99")
+        assert valid_game.us_sale_price_usd == Decimal("39.99")
+        assert valid_game.is_on_sale is True
+        assert valid_game.sale_end_at == datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+        assert valid_game.cover_image_url == "https://store-images.s-microsoft.com/image/apps.boxart.png"
+
+        # 2. Virtual currency packs (FC Points, V-Bucks, Shark Cards)
+        fc_points = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PFCPTS00001",
+                title="EA SPORTS FC 25 - 12000 FC Points",
+                list_price=89.99,
+                msrp=99.99,
+                product_type="Consumable",
+            )
+        )
+        vbucks = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PVBUCKS0001",
+                title="Fortnite - 2,800 V-Bucks",
+                list_price=22.99,
+                msrp=22.99,
+            )
+        )
+        shark_card = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PSHARK00001",
+                title="Megalodon Shark Cash Card",
+                list_price=84.99,
+                msrp=99.99,
+            )
+        )
+        assert fc_points is None
+        assert vbucks is None
+        assert shark_card is None
+
+        # 3. Free-to-play base game
+        f2p = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PFORTNITE01",
+                title="Fortnite",
+                list_price=0.0,
+                msrp=0.0,
+            )
+        )
+        assert f2p is None
+
+        # 4. Non-giftable / PC-only / Trial
+        non_giftable = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PNOGIFT0001",
+                title="Some Preorder Game",
+                list_price=59.99,
+                msrp=59.99,
+                is_giftable=False,
+                actions=["Purchase", "Redeem"],
+            )
+        )
+        pc_only = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PPCONLY0001",
+                title="PC Exclusive Game",
+                list_price=19.99,
+                msrp=29.99,
+                allowed_platforms=["Windows.Desktop"],
+            )
+        )
+        trial = parse_displaycatalog_product(
+            make_dc_product(
+                product_id="9PTRIAL00001",
+                title="Trial Game",
+                list_price=9.99,
+                msrp=9.99,
+                is_trial=True,
+            )
+        )
+        assert non_giftable is None
+        assert pc_only is None
+        assert trial is None
+
+    def test_ignores_game_pass_remediation_offer_and_uses_retail_offer(self):
+        """A Game Pass $0.00 / discounted availability with Remediations must be skipped."""
+        gp_avail = {
+            "AvailabilityId": "GP001",
+            "Actions": ["Details", "Purchase", "Fulfill"],
+            "Remediations": [{"RemediationId": "GAMEPASS"}],
+            "RemediationRequired": True,
+            "Conditions": {"EndDate": "2026-12-31T00:00:00Z"},
+            "OrderManagementData": {
+                "Price": {"CurrencyCode": "USD", "ListPrice": 0.0, "MSRP": 59.99}
+            },
+        }
+        product = make_dc_product(
+            product_id="9PGAMEPASS01",
+            title="Indiana Jones and the Great Circle",
+            list_price=34.99,
+            msrp=69.99,
+            extra_availabilities=[gp_avail],
+        )
+        parsed = parse_displaycatalog_product(product)
+        assert parsed is not None
+        assert parsed.us_sale_price_usd == Decimal("34.99")
+        assert parsed.us_list_price_usd == Decimal("69.99")
+
+    def test_parses_real_displaycatalog_split_purchase_and_gift_availabilities(self):
+        """Real DisplayCatalog splits Purchase and Gift into separate Availabilities with IsGiftable=None."""
+        gift_avail = {
+            "AvailabilityId": "AV_GIFT",
+            "Actions": ["Details", "Browse", "Curate", "Gift"],
+            "Conditions": {
+                "EndDate": "2026-12-03T09:59:59.0000000Z",
+                "ClientConditions": {"AllowedPlatforms": [{"PlatformName": "Windows.Xbox"}]},
+            },
+            "OrderManagementData": {
+                "Price": {"CurrencyCode": "USD", "ListPrice": 14.99, "MSRP": 59.99}
+            },
+        }
+        product = make_dc_product(
+            product_id="9N2ZDN7NWQKV",
+            title="Red Dead Redemption 2",
+            list_price=14.99,
+            msrp=59.99,
+            end_date="2026-12-03T09:59:59.0000000Z",
+            is_giftable=None,
+            actions=["Details", "Purchase", "Browse", "Curate", "Redeem"],
+            extra_availabilities=[gift_avail],
+        )
+        parsed = parse_displaycatalog_product(product)
+        assert parsed is not None
+        assert parsed.product_id == "9N2ZDN7NWQKV"
+        assert parsed.us_list_price_usd == Decimal("59.99")
+        assert parsed.us_sale_price_usd == Decimal("14.99")
+        assert parsed.is_on_sale is True
+
+    @pytest.mark.asyncio
+    async def test_fetch_deals_and_top_games_with_retry_and_dedup(self):
+        attempts = {"dc": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            if "xbox.com/en-US/games/browse" in url_str:
+                if "Price=OnSale" in url_str:
+                    state = {
+                        "core2": {
+                            "channels": {
+                                "channelData": {
+                                    "DEALS_CHAN": {
+                                        "data": {
+                                            "products": [{"productId": "9NGAME000001"}],
+                                            "encodedCT": "PAGE2_CT",
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return httpx.Response(
+                        200,
+                        text=f"<html><script>window.__PRELOADED_STATE__ = {json.dumps(state)};</script></html>",
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "channels": {
+                            "TOP_CHAN": {
+                                "data": {
+                                    "products": [
+                                        {"productId": "9NGAME000001"},  # duplicate across lists
+                                        {"productId": "9NGAME000002"},
+                                    ],
+                                    "encodedCT": None,
+                                }
+                            }
+                        }
+                    },
+                )
+            if "emerald.xboxservices.com/xboxcomfd/browse" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "channels": {
+                            "DEALS_CHAN": {
+                                "products": [{"productId": "9NVBUCKS0002"}],
+                                "encodedCT": None,
+                            }
+                        }
+                    },
+                )
+            if "displaycatalog.mp.microsoft.com" in url_str:
+                attempts["dc"] += 1
+                if attempts["dc"] == 1:
+                    # Simulate transient 429 rate limit once
+                    return httpx.Response(429, headers={"Retry-After": "0"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "Products": [
+                            make_dc_product(
+                                product_id="9NGAME000001",
+                                title="Cyberpunk 2077: Ultimate Edition",
+                                list_price=39.99,
+                                msrp=79.99,
+                            ),
+                            make_dc_product(
+                                product_id="9NVBUCKS0002",
+                                title="Fortnite 5000 V-Bucks",
+                                list_price=31.99,
+                                msrp=36.99,
+                            ),
+                            make_dc_product(
+                                product_id="9NGAME000002",
+                                title="Elden Ring",
+                                list_price=59.99,
+                                msrp=59.99,
+                                end_date="9998-12-30T00:00:00.0000000Z",
+                            ),
+                        ]
+                    },
+                )
+            raise AssertionError(f"Unexpected URL: {url_str}")
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            catalog = XboxCatalogClient(
+                client, min_delay_s=0.0, base_backoff_s=0.0, max_retries=2
+            )
+            games = await catalog.fetch_deals_and_top_games()
+
+        assert attempts["dc"] == 2
+        assert len(games) == 2
+        by_id = {g.product_id: g for g in games}
+        assert "9NVBUCKS0002" not in by_id
+        assert by_id["9NGAME000001"].edition == "Ultimate"
+        assert by_id["9NGAME000001"].is_on_sale is True
+        assert by_id["9NGAME000002"].edition == "Standard"
+        assert by_id["9NGAME000002"].is_on_sale is False
+        assert by_id["9NGAME000002"].sale_end_at is None
+
+
+# ============================================================
+#  Section 2: PlatiAnalyzer (Key-Only & Edition Matching)
+# ============================================================
+
+
+class TestPlatiAnalyzer:
+    @pytest.mark.parametrize(
+        "listing_title,description,expected_ok",
+        [
+            # Valid keys
+            ("Elden Ring Xbox Series X|S Key (Global / US)", "25-digit official key", True),
+            (
+                "ELDEN RING Ключ 25 символов Xbox One / Series X|S",
+                "Официальный цифровой ключ. Не аккаунт, без входа и без VPN.",
+                True,
+            ),
+            # Strictly rejected: account activations, regions, sharing, P1/P2/P3, VPN
+            ("Elden Ring Xbox Series X|S Покупка на аккаунт", "Быстрая покупка на ваш аккаунт", False),
+            ("Elden Ring Xbox Key Argentina", "Requires Argentina VPN activation", False),
+            ("Elden Ring Shared Account Xbox Series X|S", "Общий аккаунт, оффлайн", False),
+            ("Elden Ring (Аренда / P1 / Offline)", "Play offline from shared home account", False),
+            ("Elden Ring Home Console Activation Xbox", "Сделать домашней консолью", False),
+            ("Elden Ring Xbox Турция Покупка с заходом", "Login and password required", False),
+            ("Elden Ring Xbox Key (Nigeria)", "25-digit Nigeria key", False),
+            ("Elden Ring Xbox Key", "Активация на ваш аккаунт Турция", False),
+            ("Elden Ring Xbox Key", "We purchase on your Microsoft account with login", False),
+            ("Elden Ring Xbox Key (VPN)", "Нужен VPN для активации", False),
+            # Competing platforms / DLCs
+            ("Elden Ring Steam Key Global", "PC Steam key", False),
+            ("Elden Ring Shadow of the Erdtree DLC Xbox Key", "Expansion key", False),
+        ],
+    )
+    def test_digital_key_filter_rules(
+        self, listing_title: str, description: str, expected_ok: bool
+    ):
+        ok, _ = is_valid_xbox_key_listing(
+            xbox_title="Elden Ring",
+            xbox_edition="Standard",
+            listing_title=listing_title,
+            listing_description=description,
+            seller_id=99999,
+        )
+        assert ok is expected_ok
+
+    def test_vpn_description_allowed_only_for_us_25_digit_key(self):
+        # Allowed: VPN in description paired with US / USA / США and a 25-digit key
+        allowed_cases = [
+            (
+                "Elden Ring Xbox Series X|S Key (US)",
+                "25-digit official key. Requires US VPN activation to redeem.",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Key",
+                "Цифровой 25-значный ключ. Для активации требуется VPN США (USA).",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Ключ 25 символов",
+                "Активация через ВПН региона США.",
+            ),
+        ]
+        for title, desc in allowed_cases:
+            ok, reason = is_valid_xbox_key_listing(
+                xbox_title="Elden Ring",
+                xbox_edition="Standard",
+                listing_title=title,
+                listing_description=desc,
+                seller_id=99999,
+            )
+            assert ok is True, f"Expected allowed for ({title!r}, {desc!r}), got {reason}"
+
+        # Strictly rejected: VPN without US/USA/США, missing 25-digit marker, account login,
+        # shared/offline/P1/P2/P3, or Argentina/Turkey/Nigeria/Egypt/Brazil/India regions
+        rejected_cases = [
+            ("Elden Ring Xbox Series X|S Key", "25-digit key. Requires VPN activation."),
+            ("Elden Ring Xbox Series X|S Key (US)", "Requires US VPN activation."),
+            ("Elden Ring Xbox Series X|S Key (US)", "25-digit key. Account login with US VPN."),
+            ("Elden Ring Xbox Series X|S Key (US)", "25-digit key. Shared offline P1 P2 P3, US VPN."),
+            ("Elden Ring Xbox Series X|S Key", "25-digit key. Requires Argentina VPN activation."),
+            ("Elden Ring Xbox Series X|S Key", "25-digit key. Нужен VPN Турция."),
+            ("Elden Ring Xbox Series X|S Key", "25-digit key. Requires Nigeria / Egypt / Brazil / India VPN."),
+        ]
+        for title, desc in rejected_cases:
+            ok, _ = is_valid_xbox_key_listing(
+                xbox_title="Elden Ring",
+                xbox_edition="Standard",
+                listing_title=title,
+                listing_description=desc,
+                seller_id=99999,
+            )
+            assert ok is False, f"Expected rejected for ({title!r}, {desc!r})"
+
+    def test_edition_mismatch_strictly_rejected(self):
+        # Standard game vs Ultimate listing -> REJECT
+        ok_std_vs_ult, reason1 = is_valid_xbox_key_listing(
+            xbox_title="Elden Ring",
+            xbox_edition="Standard",
+            listing_title="Elden Ring Ultimate Edition Xbox Series X|S Key",
+            listing_description="25 digit key",
+        )
+        assert ok_std_vs_ult is False
+        assert reason1 == "edition_mismatch"
+
+        # Ultimate game vs Standard listing -> REJECT
+        ok_ult_vs_std, reason2 = is_valid_xbox_key_listing(
+            xbox_title="Cyberpunk 2077: Ultimate Edition",
+            xbox_edition="Ultimate",
+            listing_title="Cyberpunk 2077 Xbox Series X|S Key",
+            listing_description="25 digit key",
+        )
+        assert ok_ult_vs_std is False
+        assert reason2 == "edition_mismatch"
+
+        # Deluxe game vs Ultimate listing -> REJECT
+        ok_dlx_vs_ult, _ = is_valid_xbox_key_listing(
+            xbox_title="Hogwarts Legacy: Digital Deluxe Edition",
+            xbox_edition="Deluxe",
+            listing_title="Hogwarts Legacy Ultimate Edition Xbox Key",
+            listing_description="25 digit key",
+        )
+        assert ok_dlx_vs_ult is False
+
+        # Deluxe game vs Deluxe listing -> KEEP
+        ok_dlx_match, _ = is_valid_xbox_key_listing(
+            xbox_title="Hogwarts Legacy: Digital Deluxe Edition",
+            xbox_edition="Deluxe",
+            listing_title="Hogwarts Legacy Deluxe Edition Xbox Series X|S Key (US)",
+            listing_description="25-digit key",
+        )
+        assert ok_dlx_match is True
+
+        # Multi-edition ambiguous listing -> REJECT
+        ok_multi, _ = is_valid_xbox_key_listing(
+            xbox_title="Forza Horizon 5",
+            xbox_edition="Standard",
+            listing_title="Forza Horizon 5 Standard / Deluxe / Ultimate Xbox Key",
+            listing_description="25 digit key",
+        )
+        assert ok_multi is False
+
+    @pytest.mark.asyncio
+    async def test_search_and_rank_top_5_competitors(self):
+        search_payload = {
+            "retval": 0,
+            "products": [
+                {"id": 1001, "name": "Elden Ring Покупка на аккаунт Турция", "id_seller": 11},
+                {"id": 1002, "name": "Elden Ring Xbox Key Argentina", "id_seller": 12},
+                {"id": 1003, "name": "Elden Ring Shared Account", "id_seller": 13},
+                {"id": 1004, "name": "Elden Ring Deluxe Edition Xbox Series X|S Key", "id_seller": 14},
+                {"id": 1005, "name": "Elden Ring Xbox Series X|S Key (US)", "id_seller": 15},
+                {"id": 1006, "name": "Elden Ring Xbox One / Series X|S Ключ 25 US", "id_seller": 16},
+                {"id": 1007, "name": "Elden Ring Xbox Series X|S Key", "id_seller": 17},  # sneaky desc
+                {"id": 1008, "name": "Elden Ring Xbox Series X|S Digital Key Global", "id_seller": 18},
+                {"id": 1009, "name": "Elden Ring Xbox Series X|S Key US", "id_seller": 19},
+                {"id": 1010, "name": "Elden Ring Xbox Series X|S Key USA", "id_seller": 20},
+                {"id": 1011, "name": "Elden Ring Xbox Series X|S Key (25)", "id_seller": 21},
+            ],
+        }
+
+        detail_map = {
+            1005: make_digiseller_detail(
+                product_id=1005,
+                name="Elden Ring Xbox Series X|S Key (US)",
+                price_usd="42.50",
+                sells=14,
+                good_reviews=12,
+                seller_name="SellerA",
+            ),
+            1006: make_digiseller_detail(
+                product_id=1006,
+                name="Elden Ring Xbox One / Series X|S Ключ 25 US",
+                price_usd="38.90",
+                sells=40,
+                good_reviews=39,
+                seller_name="SellerB",
+            ),
+            # Title looked fine, but /data description reveals account activation!
+            1007: make_digiseller_detail(
+                product_id=1007,
+                name="Elden Ring Xbox Series X|S Key",
+                price_usd="15.00",
+                sells=100,
+                info="Покупка на ваш аккаунт через Аргентину!",
+                seller_name="SneakySeller",
+            ),
+            1008: make_digiseller_detail(
+                product_id=1008,
+                name="Elden Ring Xbox Series X|S Digital Key Global",
+                price_usd="41.00",
+                sells=9,
+                good_reviews=8,
+                seller_name="SellerC",
+            ),
+            1009: make_digiseller_detail(
+                product_id=1009,
+                name="Elden Ring Xbox Series X|S Key US",
+                price_usd="39.50",
+                sells=25,
+                good_reviews=25,
+                seller_name="SellerD",
+            ),
+            1010: make_digiseller_detail(
+                product_id=1010,
+                name="Elden Ring Xbox Series X|S Key USA",
+                price_usd="44.00",
+                sells=5,
+                good_reviews=5,
+                seller_name="SellerE",
+            ),
+            1011: make_digiseller_detail(
+                product_id=1011,
+                name="Elden Ring Xbox Series X|S Key (25)",
+                price_usd="46.00",
+                sells=3,
+                good_reviews=3,
+                seller_name="SellerF",
+            ),
+        }
+
+        fetched_ids: list[int] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path.endswith("/api/search.ashx"):
+                return httpx.Response(200, json=search_payload)
+            if "/api/products/" in path and path.endswith("/data"):
+                pid = int(path.split("/")[-2])
+                fetched_ids.append(pid)
+                return httpx.Response(200, json=detail_map[pid])
+            raise AssertionError(f"Unexpected path: {path}")
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            analyzer = PlatiAnalyzer(client, min_delay_s=0.0, base_backoff_s=0.0)
+            results = await analyzer.find_key_competitors("Elden Ring", edition="Standard")
+
+        # Account/Argentina/Shared/Wrong-Edition were skipped BEFORE fetching /data!
+        assert set(fetched_ids) == {1005, 1006, 1007, 1008, 1009, 1010, 1011}
+        # Sneaky 1007 ($15) was rejected after inspecting /data.info!
+        assert len(results) == 5
+        assert [r.product_id for r in results] == [1006, 1009, 1008, 1005, 1010]
+        assert [r.price_usd for r in results] == [
+            Decimal("38.90"),
+            Decimal("39.50"),
+            Decimal("41.00"),
+            Decimal("42.50"),
+            Decimal("44.00"),
+        ]
+        assert results[0].seller_name == "SellerB"
+        assert results[0].sales_count == 40
+        assert results[0].positive_reviews == 39
+
+    def test_parse_wrapped_digiseller_response_with_statistics_sales_and_nested_prices(self):
+        """Verify parsing and filtering against real Digiseller 5957900.json & 5997931.json schemas."""
+        real_info_5957900 = (
+            "<attention><delivery>Instant delivery of the license key after payment</delivery>"
+            "<delivery>After payment, you will immediately receive the OFFICIAL key: "
+            "Grand Theft Auto VI Ultimate Edition for XBOX SERIES XS. "
+            "The game is forever associated with your Microsoft account. "
+            "If necessary, you can use the key activation service to your account "
+            "https://www.plati.market/itm/3398627</delivery></attention>"
+        )
+        payload_5957900 = make_digiseller_detail(
+            product_id=5957900,
+            name="Grand Theft Auto VI Ultimate Edition XBOX SERIES XS KEY NOW",
+            price_usd="87.7",
+            sells=1290,
+            good_reviews=156,
+            seller_id=278387,
+            seller_name="LMAO_94",
+            info=real_info_5957900,
+            category_id=0,
+            section_id=20884,
+        )
+        parsed = parse_product_data_payload(payload_5957900)
+        assert parsed is not None
+        assert parsed["product_id"] == 5957900
+        assert parsed["price_usd"] == Decimal("87.70")
+        assert parsed["sales_count"] == 1290
+        assert parsed["positive_reviews"] == 156
+        assert parsed["seller_name"] == "LMAO_94"
+        assert parsed["seller_id"] == 278387
+        assert parsed["category_id"] == 0
+        assert parsed["section_id"] == 20884
+
+        ok_5957900, reason = is_valid_xbox_key_listing(
+            xbox_title="Grand Theft Auto VI Ultimate Edition",
+            xbox_edition="Ultimate",
+            listing_title=parsed["title"],
+            listing_description=parsed["description"],
+            seller_id=parsed["seller_id"],
+        )
+        assert ok_5957900 is True, reason
+
+        payload_5997931 = make_digiseller_detail(
+            product_id=5997931,
+            name="EA SPORTS FC™ 27 Standard Edition XBOX ONE|SERIES XS KEY NOW",
+            price_usd="32.0",
+            sells=706,
+            good_reviews=83,
+            seller_id=278387,
+            seller_name="LMAO_94",
+            info=real_info_5957900.replace("Grand Theft Auto VI Ultimate Edition", "EA SPORTS FC™ 27"),
+            category_id=0,
+            section_id=21794,
+        )
+        parsed2 = parse_product_data_payload(payload_5997931)
+        assert parsed2 is not None
+        assert parsed2["price_usd"] == Decimal("32.00")
+        assert parsed2["sales_count"] == 706
+        assert parsed2["section_id"] == 21794
+        ok_5997931, reason2 = is_valid_xbox_key_listing(
+            xbox_title="EA SPORTS FC™ 27",
+            xbox_edition="Standard",
+            listing_title=parsed2["title"],
+            listing_description=parsed2["description"],
+            seller_id=parsed2["seller_id"],
+        )
+        assert ok_5997931 is True, reason2
+
+
+# ============================================================
+#  Section 3: ScannerService (Expiry Guard & Opportunity Logic)
+# ============================================================
+
+
+class TestScannerService:
+    @pytest.mark.asyncio
+    async def test_expiry_guard_flags_listing_2h_before_sale_end(self, db):
+        """
+        Sale expiry guard MUST flag an active listing 2 hours before sale_end_at
+        (inside SALE_EXPIRY_SHUTOFF_HOURS=3), while leaving a 6-hour listing alone.
+        """
+        now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+        ends_in_2h = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ends_in_6h = (now + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        async with db() as session:
+            # Existing active games & listings
+            session.add_all(
+                [
+                    XboxGame(
+                        product_id="9NEXPIRING2H",
+                        title="Expiring Game",
+                        edition="Standard",
+                        us_list_price_usd=59.99,
+                        us_sale_price_usd=19.99,
+                        is_on_sale=True,
+                        sale_end_at=now + timedelta(hours=2),
+                    ),
+                    XboxGame(
+                        product_id="9NSAFE6HOURS",
+                        title="Safe Sale Game",
+                        edition="Standard",
+                        us_list_price_usd=59.99,
+                        us_sale_price_usd=19.99,
+                        is_on_sale=True,
+                        sale_end_at=now + timedelta(hours=6),
+                    ),
+                    XboxGame(
+                        product_id="9NPRICERISE1",
+                        title="Price Increased Game",
+                        edition="Standard",
+                        us_list_price_usd=59.99,
+                        us_sale_price_usd=29.99,
+                        is_on_sale=True,
+                        sale_end_at=now + timedelta(hours=24),
+                    ),
+                ]
+            )
+            await session.flush()
+
+            session.add_all(
+                [
+                    DigisellerListing(
+                        digiseller_product_id=50001,
+                        xbox_product_id="9NEXPIRING2H",
+                        current_price_usd=25.00,  # Profitable, but expires in 2h!
+                        is_active=True,
+                    ),
+                    DigisellerListing(
+                        digiseller_product_id=50002,
+                        xbox_product_id="9NSAFE6HOURS",
+                        current_price_usd=25.00,  # Profitable and 6h left -> safe
+                        is_active=True,
+                    ),
+                    DigisellerListing(
+                        digiseller_product_id=50003,
+                        xbox_product_id="9NPRICERISE1",
+                        current_price_usd=25.00,  # Price rose to 29.99 -> negative profit!
+                        is_active=True,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {"Id": "9NEXPIRING2H"},
+                            {"Id": "9NSAFE6HOURS"},
+                            {"Id": "9NPRICERISE1"},
+                        ]
+                    },
+                )
+            if "xbox.com/en-US/games/browse" in url_str:
+                return httpx.Response(200, json={"Items": []})
+            if "displaycatalog.mp.microsoft.com" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Products": [
+                            make_dc_product(
+                                product_id="9NEXPIRING2H",
+                                title="Expiring Game",
+                                list_price=19.99,
+                                msrp=59.99,
+                                end_date=ends_in_2h,
+                            ),
+                            make_dc_product(
+                                product_id="9NSAFE6HOURS",
+                                title="Safe Sale Game",
+                                list_price=19.99,
+                                msrp=59.99,
+                                end_date=ends_in_6h,
+                            ),
+                            make_dc_product(
+                                product_id="9NPRICERISE1",
+                                title="Price Increased Game",
+                                list_price=29.99,
+                                msrp=59.99,
+                                end_date=(now + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            ),
+                        ]
+                    },
+                )
+            if "/api/search.ashx" in url_str:
+                return httpx.Response(200, json={"items": []})
+            raise AssertionError(f"Unexpected URL: {url_str}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            service = ScannerService(
+                xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+                plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+            )
+            async with db() as session:
+                result = await service.run_scan_cycle(session, now=now)
+
+        flagged_ids = {alert.digiseller_product_id: alert for alert in result.listings_to_pause}
+        assert 50001 in flagged_ids
+        assert flagged_ids[50001].reason == "sale_expiring_soon"
+        assert 50003 in flagged_ids
+        assert flagged_ids[50003].reason == "profit_below_minimum"
+        assert 50002 not in flagged_ids
+
+    @pytest.mark.asyncio
+    async def test_opportunity_creation_profit_threshold_and_demand(self, db):
+        """
+        Verify pending_approval opportunity is created ONLY when net profit >= $3.50
+        and total competitor sales >= 5, and respects ignored_until / published.
+        """
+        now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+
+        async with db() as session:
+            # Active MS account with funding_rate=0.85 and enough balance ($100)
+            session.add(
+                MSAccount(
+                    email="us_acc@live.com",
+                    encrypted_password="enc",
+                    encrypted_totp_secret="enc",
+                    proxy_url="socks5://proxy1:1080",
+                    balance_usd=100.0,
+                    funding_rate=0.85,
+                    gifts_sent_24h=0,
+                    gifts_sent_14d=0,
+                    status="active",
+                )
+            )
+            # Pre-existing ignored game and already published game
+            session.add_all(
+                [
+                    XboxGame(
+                        product_id="9NIGNORED001",
+                        title="Ignored Game",
+                        edition="Standard",
+                        us_list_price_usd=49.99,
+                        us_sale_price_usd=10.00,
+                        is_on_sale=True,
+                    ),
+                    XboxGame(
+                        product_id="9NPUBLISHED1",
+                        title="Published Game",
+                        edition="Standard",
+                        us_list_price_usd=49.99,
+                        us_sale_price_usd=10.00,
+                        is_on_sale=True,
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    MarketOpportunity(
+                        xbox_product_id="9NIGNORED001",
+                        lowest_plati_key_price_usd=20.00,
+                        suggested_sell_price_usd=19.90,
+                        expected_net_profit_usd=10.40,
+                        effective_funding_rate=0.85,
+                        status=OpportunityStatus.ignored_until.value,
+                        ignored_until=now + timedelta(hours=12),
+                    ),
+                    MarketOpportunity(
+                        xbox_product_id="9NPUBLISHED1",
+                        lowest_plati_key_price_usd=20.00,
+                        suggested_sell_price_usd=19.90,
+                        expected_net_profit_usd=10.40,
+                        effective_funding_rate=0.85,
+                        status=OpportunityStatus.published.value,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        # Math check with rate=0.85, fee=5%, MIN_NET_PROFIT=3.50:
+        # 1) Profitable Game: Xbox cost = $10.00 (cost_to_us = $8.50)
+        #    Lowest Plati key = $13.00 -> target = $12.90 -> fees = $0.645
+        #    Net profit = 12.90 - 8.50 - 0.645 = $3.755 -> $3.76 >= $3.50 (PASS!)
+        # 2) Thin Margin Game: Xbox cost = $10.00 (cost_to_us = $8.50)
+        #    Lowest Plati key = $12.60 -> target = $12.50 -> fees = $0.625
+        #    Net profit = 12.50 - 8.50 - 0.625 = $3.375 -> $3.38 < $3.50 (REJECT!)
+        # 3) Illiquid Game: Xbox cost = $10.00, lowest Plati key = $25.00, sales = 2 < 5 (REJECT!)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            parsed = urlparse(url_str)
+            qs = parse_qs(parsed.query)
+
+            if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {"Id": "9NPROFIT0001"},
+                            {"Id": "9NTHIN000001"},
+                            {"Id": "9NILLIQUID01"},
+                            {"Id": "9NIGNORED001"},
+                            {"Id": "9NPUBLISHED1"},
+                        ]
+                    },
+                )
+            if "xbox.com/en-US/games/browse" in url_str:
+                return httpx.Response(200, json={"Items": []})
+            if "displaycatalog.mp.microsoft.com" in url_str:
+                end_dt = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return httpx.Response(
+                    200,
+                    json={
+                        "Products": [
+                            make_dc_product(
+                                product_id="9NPROFIT0001",
+                                title="Profitable Game",
+                                list_price=10.00,
+                                msrp=39.99,
+                                end_date=end_dt,
+                            ),
+                            make_dc_product(
+                                product_id="9NTHIN000001",
+                                title="Thin Margin Game",
+                                list_price=10.00,
+                                msrp=39.99,
+                                end_date=end_dt,
+                            ),
+                            make_dc_product(
+                                product_id="9NILLIQUID01",
+                                title="Illiquid Game",
+                                list_price=10.00,
+                                msrp=39.99,
+                                end_date=end_dt,
+                            ),
+                            make_dc_product(
+                                product_id="9NIGNORED001",
+                                title="Ignored Game",
+                                list_price=10.00,
+                                msrp=49.99,
+                                end_date=end_dt,
+                            ),
+                            make_dc_product(
+                                product_id="9NPUBLISHED1",
+                                title="Published Game",
+                                list_price=10.00,
+                                msrp=49.99,
+                                end_date=end_dt,
+                            ),
+                        ]
+                    },
+                )
+            if parsed.path.endswith("/api/search.ashx"):
+                query = qs.get("query", [""])[0]
+                if "Profitable Game" in query:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "products": [
+                                {"id": 2001, "name": "Profitable Game Xbox Series X|S Key", "id_seller": 99}
+                            ]
+                        },
+                    )
+                if "Thin Margin Game" in query:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "products": [
+                                {"id": 2002, "name": "Thin Margin Game Xbox Series X|S Key", "id_seller": 99}
+                            ]
+                        },
+                    )
+                if "Illiquid Game" in query:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "products": [
+                                {"id": 2003, "name": "Illiquid Game Xbox Series X|S Key", "id_seller": 99}
+                            ]
+                        },
+                    )
+                raise AssertionError(f"Ignored/Published game should not have been searched: {query}")
+
+            if "/api/products/2001/data" in parsed.path:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=2001,
+                        name="Profitable Game Xbox Series X|S Key",
+                        price_usd="13.00",
+                        sells=12,
+                    ),
+                )
+            if "/api/products/2002/data" in parsed.path:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=2002,
+                        name="Thin Margin Game Xbox Series X|S Key",
+                        price_usd="12.60",
+                        sells=25,
+                    ),
+                )
+            if "/api/products/2003/data" in parsed.path:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=2003,
+                        name="Illiquid Game Xbox Series X|S Key",
+                        price_usd="25.00",
+                        sells=2,
+                    ),
+                )
+            raise AssertionError(f"Unexpected URL: {url_str}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            service = ScannerService(
+                xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+                plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+                min_competitor_sales=5,
+            )
+            async with db() as session:
+                result = await service.run_scan_cycle(session, now=now)
+                await session.commit()
+
+                all_opps = (
+                    await session.execute(
+                        select(MarketOpportunity).where(
+                            MarketOpportunity.status == OpportunityStatus.pending_approval.value
+                        )
+                    )
+                ).scalars().all()
+
+        assert result.games_upserted == 5
+        assert len(result.opportunities) == 1
+        assert len(all_opps) == 1
+
+        opp = all_opps[0]
+        assert opp.xbox_product_id == "9NPROFIT0001"
+        assert opp.lowest_plati_key_price_usd == pytest.approx(13.00)
+        assert opp.suggested_sell_price_usd == pytest.approx(12.90)
+        assert opp.expected_net_profit_usd == pytest.approx(3.76)
+        assert opp.effective_funding_rate == pytest.approx(0.85)
+        assert opp.competitor_sales_count == 12
+
+    @pytest.mark.asyncio
+    async def test_panic_stop_aborts_scan_cycle(self, db):
+        async with db() as session:
+            session.add(SystemSetting(key="PANIC_STOP", value="true"))
+            await session.commit()
+
+        def fail_if_called(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP should not be called during PANIC_STOP")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as http_client:
+            service = ScannerService(
+                xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+                plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+            )
+            async with db() as session:
+                result = await service.run_scan_cycle(session)
+
+        assert result.panic_stopped is True
+        assert result.games_scanned == 0
+        assert result.opportunities == []
+
+    def test_effective_funding_rate_conservative_max_and_fallback(self):
+        acc1 = MSAccount(
+            email="a@live.com",
+            encrypted_password="p",
+            encrypted_totp_secret="t",
+            proxy_url="p1",
+            balance_usd=50.0,
+            funding_rate=0.82,
+            gifts_sent_24h=0,
+            gifts_sent_14d=0,
+            status="active",
+        )
+        acc2 = MSAccount(
+            email="b@live.com",
+            encrypted_password="p",
+            encrypted_totp_secret="t",
+            proxy_url="p2",
+            balance_usd=100.0,
+            funding_rate=0.88,
+            gifts_sent_24h=0,
+            gifts_sent_14d=0,
+            status="active",
+        )
+        # For $40 order, both qualify -> conservative max picks 0.88
+        assert compute_effective_funding_rate([acc1, acc2], Decimal("40.00")) == Decimal("0.88")
+        # For $80 order, only acc2 qualifies -> 0.88
+        assert compute_effective_funding_rate([acc1, acc2], Decimal("80.00")) == Decimal("0.88")
+        # For $200 order, neither qualifies -> fallback to DEFAULT_FUNDING_RATE (0.85)
+        assert compute_effective_funding_rate([acc1, acc2], Decimal("200.00")) == Decimal("0.85")
+        # Weighted avg for $40 order: (50*0.82 + 100*0.88)/150 = 129/150 = 0.86
+        assert (
+            compute_effective_funding_rate(
+                [acc1, acc2], Decimal("40.00"), strategy="weighted_avg"
+            )
+            == Decimal("0.8600")
+        )
+
+    @pytest.mark.asyncio
+    async def test_updates_existing_pending_opportunity_without_duplicating(self, db):
+        """Re-scanning a game already in pending_approval updates its prices instead of inserting a duplicate."""
+        now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+
+        async with db() as session:
+            session.add(
+                XboxGame(
+                    product_id="9NUPDATE0001",
+                    title="Updatable Game",
+                    edition="Standard",
+                    us_list_price_usd=49.99,
+                    us_sale_price_usd=15.00,
+                    is_on_sale=True,
+                )
+            )
+            await session.flush()
+            session.add(
+                MarketOpportunity(
+                    xbox_product_id="9NUPDATE0001",
+                    lowest_plati_key_price_usd=25.00,
+                    competitor_product_id="3001",
+                    competitor_sales_count=10,
+                    suggested_sell_price_usd=24.90,
+                    expected_net_profit_usd=10.90,
+                    effective_funding_rate=0.85,
+                    status=OpportunityStatus.pending_approval.value,
+                )
+            )
+            await session.commit()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+                return httpx.Response(200, json={"Items": [{"Id": "9NUPDATE0001"}]})
+            if "xbox.com/en-US/games/browse" in url_str:
+                return httpx.Response(200, json={"Items": []})
+            if "displaycatalog.mp.microsoft.com" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Products": [
+                            make_dc_product(
+                                product_id="9NUPDATE0001",
+                                title="Updatable Game",
+                                list_price=12.00,
+                                msrp=49.99,
+                                end_date=(now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            )
+                        ]
+                    },
+                )
+            if "/api/search.ashx" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            {"id": 3002, "name": "Updatable Game Xbox Series X|S Key", "id_seller": 55}
+                        ]
+                    },
+                )
+            if "/api/products/3002/data" in url_str:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=3002,
+                        name="Updatable Game Xbox Series X|S Key",
+                        price_usd="22.00",
+                        sells=18,
+                    ),
+                )
+            raise AssertionError(f"Unexpected URL: {url_str}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            service = ScannerService(
+                xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+                plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+            )
+            async with db() as session:
+                await service.run_scan_cycle(session, now=now)
+                await session.commit()
+
+                opps = (
+                    await session.execute(
+                        select(MarketOpportunity).where(
+                            MarketOpportunity.xbox_product_id == "9NUPDATE0001"
+                        )
+                    )
+                ).scalars().all()
+
+        assert len(opps) == 1
+        assert opps[0].lowest_plati_key_price_usd == pytest.approx(22.00)
+        assert opps[0].suggested_sell_price_usd == pytest.approx(21.90)
+        assert opps[0].competitor_product_id == "3002"
+        assert opps[0].competitor_sales_count == 18
+        # 21.90 - 12.00*0.85 - 21.90*0.05 = 21.90 - 10.20 - 1.095 = 10.605 -> 10.61
+        assert opps[0].expected_net_profit_usd == pytest.approx(10.61)
+
+
+async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_filters_oos_own_seller(
+    monkeypatch,
+):
+    from decimal import Decimal
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 999999)
+    captured_params: list[dict] = []
+    fetched_detail_ids: list[int] = []
+
+    # 35 expensive high-sales listings first, then cheap out-of-stock (is_available=0),
+    # own seller listing (id_seller=999999), and finally the real cheapest valid key (#4001 @ $7.50)
+    search_products = [
+        {
+            "id": 3100 + i,
+            "name": f"Halo Infinite Xbox Key",
+            "id_seller": 100 + i,
+            "price_usd": f"{25.00 + i:.2f}",
+            "is_available": 1,
+        }
+        for i in range(35)
+    ]
+    search_products.append(
+        {
+            "id": 4099,
+            "name": "Halo Infinite Xbox Key",
+            "id_seller": 201,
+            "price_usd": "4.00",
+            "is_available": 0,  # out of stock in search payload
+        }
+    )
+    search_products.append(
+        {
+            "id": 4098,
+            "name": "Halo Infinite Xbox Key",
+            "id_seller": 999999,  # own listing
+            "price_usd": "5.00",
+            "is_available": 1,
+        }
+    )
+    search_products.append(
+        {
+            "id": 4001,
+            "name": "Halo Infinite Xbox Key",
+            "id_seller": 202,
+            "price_usd": "7.50",
+            "is_available": 1,
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/search.ashx" in url_str:
+            captured_params.append(dict(request.url.params))
+            return httpx.Response(200, json={"products": search_products})
+        if "/api/products/" in url_str and "/data" in url_str:
+            pid = int(url_str.split("/api/products/")[1].split("/data")[0])
+            fetched_detail_ids.append(pid)
+            if pid == 4001:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=4001,
+                        name="Halo Infinite Xbox Series X|S Key",
+                        price_usd="7.50",
+                        sells=12,
+                        seller_id=202,
+                    ),
+                )
+            idx = pid - 3100
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=pid,
+                    name="Halo Infinite Xbox Series X|S Key",
+                    price_usd=f"{25.00 + idx:.2f}",
+                    sells=500 - idx,
+                    seller_id=100 + idx,
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
+        assert analyzer._max_detail_fetches == 30
+        listings = await analyzer.find_key_competitors("Halo Infinite Standard Edition", edition="Standard Edition")
+
+    assert len(captured_params) == 1
+    assert int(captured_params[0]["pagesize"]) >= 100
+    assert "standard" not in captured_params[0]["query"].lower()
+    # Own seller & OOS must be excluded before detail hydration; cheapest valid #4001 MUST be fetched first
+    assert 4099 not in fetched_detail_ids
+    assert 4098 not in fetched_detail_ids
+    assert fetched_detail_ids[0] == 4001
+    assert len(fetched_detail_ids) <= 30
+    assert listings
+    assert listings[0].product_id == 4001
+    assert listings[0].price_usd == Decimal("7.50")
+
+
+# ============================================================
+#  Section 4: SQLite WAL Locking & Concurrent /scan Guard
+# ============================================================
+
+
+@pytest.mark.asyncio
+async def test_sqlite_wal_pragmas_and_no_write_lock_held_during_http_fetches(
+    tmp_path, monkeypatch
+):
+    """
+    Verify SQLite engine timeout/WAL pragmas AND confirm ScannerService completes
+    all external HTTP fetches (xbox_catalog + plati_analyzer) BEFORE acquiring
+    a SQLite write lock, so concurrent DB writers never hit 'database is locked'.
+    """
+    from sqlalchemy import event
+    from src.db.session import _connect_args, _sqlite_pragmas
+
+    assert _connect_args.get("timeout") == 30
+
+    db_file = tmp_path / "concurrent_scan.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+
+    engine = create_async_engine(
+        db_url,
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    event.listen(engine.sync_engine, "connect", _sqlite_pragmas)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        jm = (await conn.exec_driver_sql("PRAGMA journal_mode;")).scalar()
+        bt = (await conn.exec_driver_sql("PRAGMA busy_timeout;")).scalar()
+        sync_mode = (await conn.exec_driver_sql("PRAGMA synchronous;")).scalar()
+        assert str(jm).lower() == "wal"
+        assert int(bt) == 30000
+        assert int(sync_mode) == 1  # NORMAL
+
+    session_factory = async_sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    # Separate engine with ultra-short 0.05s timeout: if ScannerService held a write
+    # lock during HTTP fetches, this concurrent writer would immediately fail with
+    # sqlite3.OperationalError: database is locked!
+    concurrent_engine = create_async_engine(
+        db_url,
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 0.05},
+    )
+    event.listen(concurrent_engine.sync_engine, "connect", _sqlite_pragmas)
+    concurrent_factory = async_sessionmaker(
+        bind=concurrent_engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    concurrent_writes_during_http = 0
+
+    class ConcurrentWriterPlatiAnalyzer(PlatiAnalyzer):
+        async def find_key_competitors(self, title: str, **kwargs: Any):  # type: ignore[override]
+            nonlocal concurrent_writes_during_http
+            async with concurrent_factory() as other_session:
+                other_session.add(
+                    SystemSetting(key="CONCURRENT_DURING_PLATI_HTTP", value="ok")
+                )
+                await other_session.commit()
+            concurrent_writes_during_http += 1
+            return await super().find_key_competitors(title, **kwargs)
+
+    now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+            return httpx.Response(200, json={"Items": [{"Id": "9NLOCKTEST01"}]})
+        if "xbox.com/en-US/games/browse" in url_str:
+            return httpx.Response(200, json={"Items": []})
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "Products": [
+                        make_dc_product(
+                            product_id="9NLOCKTEST01",
+                            title="Lock Free Game",
+                            list_price=10.00,
+                            msrp=39.99,
+                            end_date=(now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        )
+                    ]
+                },
+            )
+        if "/api/search.ashx" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {"id": 7001, "name": "Lock Free Game Xbox Series X|S Key", "id_seller": 55}
+                    ]
+                },
+            )
+        if "/api/products/7001/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=7001,
+                    name="Lock Free Game Xbox Series X|S Key",
+                    price_usd="15.00",
+                    sells=15,
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        service = ScannerService(
+            xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+            plati_analyzer=ConcurrentWriterPlatiAnalyzer(http_client, min_delay_s=0.0),
+            min_competitor_sales=5,
+        )
+        async with session_factory() as session:
+            result = await service.run_scan_cycle(session, now=now)
+            await session.commit()
+
+    assert concurrent_writes_during_http == 1
+    assert result.games_upserted == 1
+    assert len(result.opportunities) == 1
+
+    async with session_factory() as session:
+        marker = await session.get(SystemSetting, "CONCURRENT_DURING_PLATI_HTTP")
+        assert marker is not None and marker.value == "ok"
+
+    await concurrent_engine.dispose()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp_path):
+    """
+    Verify module-level `_scan_lock`:
+      1. Concurrent `/scan` requests immediately receive the Arabic busy notice
+         instead of launching an overlapping scan.
+      2. Concurrent `ScannerService.run_scan_cycle` calls serialize cleanly via
+         `_scan_lock` without overlapping DB writes (`database is locked`).
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src.modules.market_scanner.scanner_service import ScanResult, _scan_lock
+    from src.modules.telegram_bot.handlers import cmd_scan
+
+    assert not _scan_lock.locked()
+
+    db_file = tmp_path / "scan_concurrent_cmd.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file}",
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory():
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    started_event = asyncio.Event()
+    release_event = asyncio.Event()
+    run_count = 0
+
+    class BlockingScanner:
+        async def run_scan_cycle(self, session):
+            nonlocal run_count
+            run_count += 1
+            started_event.set()
+            await release_event.wait()
+            return ScanResult(games_scanned=3, games_upserted=3)
+
+        async def aclose(self):
+            return None
+
+    msg1_replies: list[str] = []
+    msg2_replies: list[str] = []
+
+    async def _ans1(text: str, **_: Any):
+        msg1_replies.append(text)
+
+    async def _ans2(text: str, **_: Any):
+        msg2_replies.append(text)
+
+    msg1 = SimpleNamespace(chat=SimpleNamespace(id=123), bot=None, answer=AsyncMock(side_effect=_ans1))
+    msg2 = SimpleNamespace(chat=SimpleNamespace(id=123), bot=None, answer=AsyncMock(side_effect=_ans2))
+
+    task1 = asyncio.create_task(
+        cmd_scan(msg1, session_factory=session_factory, scanner_service=BlockingScanner())  # type: ignore[arg-type]
+    )
+    await started_event.wait()
+    assert _scan_lock.locked()
+
+    # Second /scan while first is running MUST immediately reply busy and skip running
+    await cmd_scan(msg2, session_factory=session_factory, scanner_service=BlockingScanner())  # type: ignore[arg-type]
+    assert msg2_replies == ["⏳ فحص السوق قيد التشغيل حالياً، انتظر انتهاء الدورة الحالية..."]
+    assert run_count == 1
+
+    release_event.set()
+    await task1
+    assert not _scan_lock.locked()
+    assert any("Market Scan Complete" in r for r in msg1_replies)
+
+    # Also test two direct ScannerService.run_scan_cycle calls racing concurrently
+    overlap_counter = 0
+    max_overlap = 0
+
+    class RacingCatalog(XboxCatalogClient):
+        async def fetch_deals_and_top_games(self):  # type: ignore[override]
+            nonlocal overlap_counter, max_overlap
+            overlap_counter += 1
+            max_overlap = max(max_overlap, overlap_counter)
+            await asyncio.sleep(0.02)
+            overlap_counter -= 1
+            return []
+
+    async with httpx.AsyncClient() as http_client:
+        svc = ScannerService(
+            xbox_catalog=RacingCatalog(http_client, min_delay_s=0.0),
+            plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+        )
+
+        async def _direct_run():
+            async with session_factory() as s:
+                return await svc.run_scan_cycle(s)
+
+        r1, r2 = await asyncio.gather(_direct_run(), _direct_run())
+
+    assert max_overlap == 1
+    assert r1.games_scanned == 0 and r2.games_scanned == 0
+    await engine.dispose()

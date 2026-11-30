@@ -1,0 +1,835 @@
+"""
+src/modules/digiseller_client/client.py
+=======================================
+Async Digiseller Seller API v1 client (CONTRACTS.md §4).
+
+Enforces ``settings.DRY_RUN`` on every mutating method and honors ``PANIC_STOP``
+while explicitly allowing ``set_product_active(..., is_active=False)`` so
+emergency listing pauses always execute.
+"""
+
+from __future__ import annotations
+
+import inspect
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import PurePosixPath
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
+
+import httpx
+from loguru import logger
+
+from src.core.config import settings
+from src.core.exceptions import (
+    DigisellerAPIError,
+    DigisellerPaymentUnverifiedError,
+    PanicStopError,
+)
+from src.core.schemas import DigisellerProduct
+from src.modules.digiseller_client.auth import DIGISELLER_API_BASE, DigisellerAuth
+
+_TWO_DP = Decimal("0.01")
+
+
+def _first_not_none(*values: Any) -> Any:
+    for val in values:
+        if val is not None:
+            return val
+    return None
+
+
+def _to_decimal_2dp(value: Any) -> Optional[Decimal]:
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value).replace(",", ".").strip()).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(float(str(value).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _extract_error_message(data: dict[str, Any]) -> str:
+    msg = data.get("retdesc") or data.get("desc") or data.get("message")
+    if msg:
+        return str(msg)
+    errors = data.get("errors")
+    if isinstance(errors, list) and errors:
+        return "; ".join(str(err) for err in errors)
+    if errors:
+        return str(errors)
+    return "Digiseller API error"
+
+
+def _extract_list_payload(data: Any, *keys: str) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if not isinstance(data, dict):
+        return []
+    for key in keys:
+        val = data.get(key)
+        if isinstance(val, list):
+            return [item for item in val if isinstance(item, dict)]
+        if isinstance(val, dict):
+            for nested_key in keys:
+                nested = val.get(nested_key)
+                if isinstance(nested, list):
+                    return [item for item in nested if isinstance(item, dict)]
+    return []
+
+
+class DigisellerClient:
+    """Async client for verified Digiseller v1 Seller API endpoints."""
+
+    def __init__(
+        self,
+        auth: DigisellerAuth,
+        http: httpx.AsyncClient,
+        *,
+        panic_checker: Optional[Callable[[], Any]] = None,
+        base_url: str = DIGISELLER_API_BASE,
+    ) -> None:
+        self._auth = auth
+        self._http = http
+        self._panic_checker = panic_checker
+        self._base_url = base_url.rstrip("/")
+
+    @property
+    def auth(self) -> DigisellerAuth:
+        return self._auth
+
+    async def _ensure_not_panic_stopped(self) -> None:
+        if self._panic_checker is None:
+            return
+        stopped = self._panic_checker()
+        if inspect.isawaitable(stopped):
+            stopped = await stopped
+        if stopped:
+            raise PanicStopError("PANIC_STOP is active; Digiseller write operation blocked.")
+
+    def _is_dry_run(self, action: str, payload: Any) -> bool:
+        if not settings.DRY_RUN:
+            return False
+        logger.info("[DRY_RUN] Blocked Digiseller write {}: {}", action, payload)
+        return True
+
+    def _parse_and_validate_json(self, response: httpx.Response, *, context: str) -> Any:
+        if response.status_code >= 400:
+            raise DigisellerAPIError(
+                response.status_code,
+                f"{context}: HTTP {response.status_code} - {response.text[:300]}",
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise DigisellerAPIError(-1, f"{context}: invalid JSON response") from exc
+
+        if isinstance(data, dict):
+            retval = data.get("retval")
+            if retval is not None and str(retval) != "0":
+                code = int(retval) if str(retval).lstrip("-").isdigit() else -1
+                raise DigisellerAPIError(code, f"{context}: {_extract_error_message(data)}")
+        return data
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        requires_auth: bool = True,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Any = None,
+        files: Any = None,
+        context: str = "",
+    ) -> Any:
+        url = f"{self._base_url}{path}"
+        query: dict[str, Any] = dict(params or {})
+        if requires_auth:
+            query["token"] = await self._auth.get_token(http=self._http)
+
+        headers = {"Accept": "application/json"}
+        if files is None and json_body is not None:
+            headers["Content-Type"] = "application/json"
+
+        try:
+            response = await self._http.request(
+                method,
+                url,
+                params=query,
+                json=json_body,
+                files=files,
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            raise DigisellerAPIError(-1, f"{context or path}: HTTP request failed: {exc}") from exc
+
+        return self._parse_and_validate_json(response, context=context or path)
+
+    # ------------------------------------------------------------------ #
+    #  Product Creation & Configuration (Mutating)                         #
+    # ------------------------------------------------------------------ #
+
+    async def create_uniquefixed_product(
+        self,
+        name: str,
+        price_usd: Decimal,
+        category_id: int,
+        description: str,
+        *,
+        subcategory_id: Optional[int] = None,
+        image_url: Optional[str] = None,
+        name_ru: Optional[str] = None,
+        description_ru: Optional[str] = None,
+        partner_commission_pct: float = 1.0,
+        enabled: bool = True,
+    ) -> int:
+        """
+        Create a 'uniquefixed' product in USD with DigisellerCode content.
+        POST /api/product/create/uniquefixed
+        """
+        await self._ensure_not_panic_stopped()
+
+        category_entry: dict[str, Any] = {"owner": 1, "category_id": category_id}
+        if subcategory_id is not None:
+            category_entry["cataloguer_category_id"] = subcategory_id
+
+        price_val = Decimal(str(price_usd)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        payload: dict[str, Any] = {
+            "content_type": "DigisellerCode",
+            "categories": [category_entry],
+            "name": [
+                {"locale": "en-US", "value": name},
+                {"locale": "ru-RU", "value": name_ru or name},
+            ],
+            "description": [
+                {"locale": "en-US", "value": description},
+                {"locale": "ru-RU", "value": description_ru or description},
+            ],
+            "price": {
+                "price": float(price_val),
+                "currency": "USD",
+            },
+            "comission_partner": partner_commission_pct,
+            "enabled": enabled,
+        }
+
+        if self._is_dry_run("create_uniquefixed_product", {**payload, "image_url": image_url}):
+            return 0
+
+        data = await self._request(
+            "POST",
+            "/api/product/create/uniquefixed",
+            json_body=payload,
+            context="create_uniquefixed_product",
+        )
+        content = data.get("content") if isinstance(data, dict) else None
+        raw_id = (
+            content.get("product_id")
+            if isinstance(content, dict) and content.get("product_id") is not None
+            else (data.get("product_id") if isinstance(data, dict) else None)
+        )
+        product_id = _to_int(raw_id, default=0)
+        if product_id <= 0:
+            raise DigisellerAPIError(-1, "create_uniquefixed_product: missing product_id in response")
+        return product_id
+
+    async def configure_delivery_form(
+        self,
+        product_id: int,
+        redirect_url: str,
+        *,
+        auto_redirect: bool = True,
+    ) -> None:
+        """
+        Configure buyer delivery redirect URL on purchase.
+        POST /api/product/content/update/form
+        """
+        await self._ensure_not_panic_stopped()
+
+        payload = {
+            "product_id": product_id,
+            "address": redirect_url,
+            "redirect_url": redirect_url,
+            "method": "GET",
+            "auto_redirect": auto_redirect,
+            "content": [
+                {
+                    "serial": "DigisellerCode",
+                    "value": redirect_url,
+                    "id_v": 0,
+                }
+            ],
+        }
+        if self._is_dry_run("configure_delivery_form", payload):
+            return None
+
+        await self._request(
+            "POST",
+            "/api/product/content/update/form",
+            json_body=payload,
+            context="configure_delivery_form",
+        )
+
+    async def update_delivery_form(
+        self,
+        product_id: int,
+        redirect_url: str,
+        *,
+        auto_redirect: bool = True,
+    ) -> None:
+        """CONTRACTS.md §4.3 alias for configure_delivery_form."""
+        await self.configure_delivery_form(
+            product_id,
+            redirect_url,
+            auto_redirect=auto_redirect,
+        )
+
+    async def get_code_count(
+        self,
+        product_id: int,
+        *,
+        variant_id: Optional[int] = None,
+    ) -> int:
+        """
+        Get auto-generated DigisellerCode inventory count.
+        GET /api/product/content/code/count
+        """
+        params: dict[str, Any] = {"product_id": product_id}
+        if variant_id is not None:
+            params["variant_id"] = variant_id
+
+        data = await self._request(
+            "GET",
+            "/api/product/content/code/count",
+            params=params,
+            context="get_code_count",
+        )
+        content = data.get("content") if isinstance(data, dict) else None
+        raw_count = (
+            content.get("count")
+            if isinstance(content, dict) and content.get("count") is not None
+            else (data.get("count") if isinstance(data, dict) else None)
+        )
+        if raw_count is None:
+            raise DigisellerAPIError(-1, "get_code_count: missing count in response")
+        return int(raw_count)
+
+    async def set_code_count(
+        self,
+        product_id: int,
+        count: int,
+        *,
+        variant_id: Optional[int] = None,
+    ) -> None:
+        """
+        Set auto-generated DigisellerCode inventory count (-1 for unlimited).
+        PUT /api/product/content/code/count
+        """
+        await self._ensure_not_panic_stopped()
+
+        params: dict[str, Any] = {"product_id": product_id}
+        if variant_id is not None:
+            params["variant_id"] = variant_id
+        payload = {"product_id": product_id, "count": count}
+
+        if self._is_dry_run("set_code_count", {"params": params, "body": payload}):
+            return None
+
+        await self._request(
+            "PUT",
+            "/api/product/content/code/count",
+            params=params,
+            json_body=payload,
+            context="set_code_count",
+        )
+
+    async def get_platform_categories(self, platform_id: int) -> list[dict[str, Any]]:
+        """GET /api/dictionary/platforms/categories/{id}"""
+        data = await self._request(
+            "GET",
+            f"/api/dictionary/platforms/categories/{platform_id}",
+            requires_auth=False,
+            context="get_platform_categories",
+        )
+        return _extract_list_payload(data, "content", "categories", "category", "items")
+
+    async def get_platform_subcategories(self, category_id: int) -> list[dict[str, Any]]:
+        """GET /api/dictionary/platforms/subcategories/{category_id}"""
+        data = await self._request(
+            "GET",
+            f"/api/dictionary/platforms/subcategories/{category_id}",
+            requires_auth=False,
+            context="get_platform_subcategories",
+        )
+        return _extract_list_payload(data, "content", "subcategories", "categories", "items")
+
+    async def attach_platform_category(self, product_id: int, category_id: int) -> None:
+        """
+        Assign a platform category to a product.
+        GET /api/product/platform/category/add/{product_id}/{category_id}
+        """
+        await self._ensure_not_panic_stopped()
+
+        if self._is_dry_run(
+            "attach_platform_category",
+            {"product_id": product_id, "category_id": category_id},
+        ):
+            return None
+
+        await self._request(
+            "GET",
+            f"/api/product/platform/category/add/{product_id}/{category_id}",
+            context="attach_platform_category",
+        )
+
+    async def assign_platform_category(self, product_id: int, category_id: int) -> None:
+        """CONTRACTS.md §4.3 alias for attach_platform_category."""
+        await self.attach_platform_category(product_id, category_id)
+
+    async def upload_preview_image(
+        self,
+        product_id: int,
+        image_url: Optional[str] = None,
+        *,
+        image_bytes: Optional[bytes] = None,
+        filename: str = "cover.jpg",
+        content_type: str = "image/jpeg",
+    ) -> None:
+        """
+        Upload cover art preview image via multipart/form-data.
+        POST /api/product/preview/add/images/{product_id}
+        """
+        await self._ensure_not_panic_stopped()
+
+        if self._is_dry_run(
+            "upload_preview_image",
+            {"product_id": product_id, "image_url": image_url, "has_bytes": image_bytes is not None},
+        ):
+            return None
+
+        file_bytes = image_bytes
+        upload_name = filename
+        upload_mime = content_type
+        if file_bytes is None:
+            if not image_url:
+                raise ValueError("Either image_url or image_bytes must be provided")
+            try:
+                img_resp = await self._http.get(image_url)
+            except httpx.HTTPError as exc:
+                raise DigisellerAPIError(-1, f"Failed to download preview image: {exc}") from exc
+            if img_resp.status_code >= 400:
+                raise DigisellerAPIError(
+                    img_resp.status_code,
+                    f"Preview image download HTTP {img_resp.status_code}",
+                )
+            file_bytes = img_resp.content
+            upload_mime = img_resp.headers.get("content-type", content_type).split(";")[0].strip()
+            path_name = PurePosixPath(urlparse(image_url).path).name
+            if path_name:
+                upload_name = path_name
+
+        await self._request(
+            "POST",
+            f"/api/product/preview/add/images/{product_id}",
+            files={"file": (upload_name, file_bytes, upload_mime)},
+            context="upload_preview_image",
+        )
+
+    async def add_preview_image(self, product_id: int, image_url: str) -> None:
+        """CONTRACTS.md §4.3 alias for upload_preview_image."""
+        await self.upload_preview_image(product_id, image_url)
+
+    # ------------------------------------------------------------------ #
+    #  Status & Price Management (Mutating)                                #
+    # ------------------------------------------------------------------ #
+
+    async def set_product_active(self, product_id: int, is_active: bool) -> None:
+        """
+        Enable or pause a listing via POST /api/product/edit/V2/status.
+
+        Emergency pauses (``is_active=False``) intentionally bypass ``PANIC_STOP``
+        so operators and expiry guards can always take listings offline.
+        """
+        if is_active:
+            await self._ensure_not_panic_stopped()
+
+        payload = {
+            "new_status": "enabled" if is_active else "disabled",
+            "products": [product_id],
+        }
+        if self._is_dry_run("set_product_active", payload):
+            return None
+
+        await self._request(
+            "POST",
+            "/api/product/edit/V2/status",
+            json_body=payload,
+            context="set_product_active",
+        )
+
+    async def update_prices_bulk(self, prices_by_product: dict[int, Decimal]) -> None:
+        """
+        Bulk-update product prices via POST /api/product/edit/prices.
+        """
+        await self._ensure_not_panic_stopped()
+        if not prices_by_product:
+            return None
+
+        payload = [
+            {
+                "product_id": int(pid),
+                "price": float(Decimal(str(price)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)),
+            }
+            for pid, price in prices_by_product.items()
+        ]
+        if self._is_dry_run("update_prices_bulk", payload):
+            return None
+
+        await self._request(
+            "POST",
+            "/api/product/edit/prices",
+            json_body=payload,
+            context="update_prices_bulk",
+        )
+
+    # ------------------------------------------------------------------ #
+    #  Sales, Order Chat, Verification & Catalog Queries (Read + Reply)    #
+    # ------------------------------------------------------------------ #
+
+    async def get_recent_sales(
+        self,
+        *,
+        date_start: Optional[datetime] = None,
+        date_finish: Optional[datetime] = None,
+        product_ids: Optional[list[int]] = None,
+        returned: int = 0,
+        page: int = 1,
+        rows: int = 50,
+    ) -> dict[str, Any]:
+        """POST /api/seller-sells/v2"""
+        now_utc = datetime.now(timezone.utc)
+        start_dt = date_start or (now_utc - timedelta(days=7))
+        finish_dt = date_finish or now_utc
+        start_str = start_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        finish_str = finish_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+        payload: dict[str, Any] = {
+            "id_seller": self._auth.seller_id,
+            "date_start": start_str,
+            "date_finish": finish_str,
+            "returned": returned,
+            "page": page,
+            "rows": rows,
+        }
+        if product_ids is not None:
+            payload["product_ids"] = product_ids
+        if self._auth.is_configured:
+            payload["sign"] = self._auth.build_sales_signature(
+                product_ids=product_ids,
+                date_start=start_str,
+                date_finish=finish_str,
+                returned=returned,
+                page=page,
+                rows=rows,
+            )
+
+        data = await self._request(
+            "POST",
+            "/api/seller-sells/v2",
+            json_body=payload,
+            context="get_recent_sales",
+        )
+        return data if isinstance(data, dict) else {"rows": data}
+
+    async def list_seller_sales(
+        self,
+        *,
+        date_start: Optional[datetime] = None,
+        date_finish: Optional[datetime] = None,
+        page: int = 1,
+        rows: int = 50,
+    ) -> dict[str, Any]:
+        """CONTRACTS.md §4.3 alias for get_recent_sales."""
+        return await self.get_recent_sales(
+            date_start=date_start,
+            date_finish=date_finish,
+            page=page,
+            rows=rows,
+        )
+
+    async def get_order_chat_messages(self, invoice_id: str) -> list[dict[str, Any]]:
+        """GET /api/debates/v2"""
+        data = await self._request(
+            "GET",
+            "/api/debates/v2",
+            params={"id_i": invoice_id},
+            context="get_order_chat_messages",
+        )
+        return _extract_list_payload(data, "items", "messages", "content")
+
+    async def get_chat_messages(self, invoice_id: str) -> list[dict[str, Any]]:
+        """CONTRACTS.md §4.3 alias for get_order_chat_messages."""
+        return await self.get_order_chat_messages(invoice_id)
+
+    async def reply_to_order_chat(self, invoice_id: str, message: str) -> None:
+        """POST /api/debates/v2"""
+        await self._ensure_not_panic_stopped()
+
+        payload = {"id_i": invoice_id, "message": message}
+        if self._is_dry_run("reply_to_order_chat", payload):
+            return None
+
+        await self._request(
+            "POST",
+            "/api/debates/v2",
+            params={"id_i": invoice_id},
+            json_body=payload,
+            context="reply_to_order_chat",
+        )
+
+    async def reply_to_chat(self, invoice_id: str, message: str) -> None:
+        """CONTRACTS.md §4.3 alias for reply_to_order_chat."""
+        await self.reply_to_order_chat(invoice_id, message)
+
+    async def verify_unique_code(
+        self,
+        unique_code: str,
+        *,
+        expected_product_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """
+        Verify a Digiseller buyer ``unique_code`` via GET /api/purchases/unique-code/{unique_code}.
+        Raises ``DigisellerPaymentUnverifiedError`` if unpaid, invalid, or mismatched.
+        """
+        code = unique_code.strip()
+        if not code:
+            raise DigisellerPaymentUnverifiedError("unique_code must not be empty")
+
+        token = await self._auth.get_token(http=self._http)
+        url = f"{self._base_url}/api/purchases/unique-code/{code}"
+        try:
+            response = await self._http.get(
+                url,
+                params={"token": token},
+                headers={"Accept": "application/json"},
+            )
+        except httpx.HTTPError as exc:
+            raise DigisellerAPIError(-1, f"verify_unique_code: HTTP request failed: {exc}") from exc
+
+        if response.status_code in (400, 404):
+            raise DigisellerPaymentUnverifiedError(
+                f"Unique code verification failed (HTTP {response.status_code})"
+            )
+        if response.status_code >= 500:
+            raise DigisellerAPIError(
+                response.status_code,
+                f"verify_unique_code: HTTP {response.status_code} - {response.text[:300]}",
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise DigisellerAPIError(-1, "verify_unique_code: invalid JSON response") from exc
+
+        if not isinstance(data, dict):
+            raise DigisellerPaymentUnverifiedError("Invalid unique_code verification response")
+
+        retval = data.get("retval")
+        if retval not in (0, "0", None):
+            raise DigisellerPaymentUnverifiedError(
+                f"Unique code rejected (retval={retval}): {_extract_error_message(data)}"
+            )
+
+        content = data.get("content") if isinstance(data.get("content"), dict) else {}
+        paid = data.get("paid") if "paid" in data else content.get("paid")
+        if paid not in (1, "1", True):
+            raise DigisellerPaymentUnverifiedError(
+                f"Unique code {code[:6]}*** is not paid (paid={paid!r})"
+            )
+
+        if expected_product_id is not None:
+            raw_pid = _first_not_none(
+                data.get("id_goods"),
+                data.get("product_id"),
+                content.get("id_goods"),
+                content.get("product_id"),
+            )
+            if _to_int(raw_pid, default=0) != expected_product_id:
+                raise DigisellerPaymentUnverifiedError(
+                    f"Unique code product_id={raw_pid!r} does not match expected {expected_product_id}"
+                )
+
+        return data
+
+    async def get_product_data(self, product_id: int) -> dict[str, Any]:
+        """
+        Fetch live product metadata and USD price via
+        GET /api/products/{product_id}/data?currency=USD&lang=en-US.
+        """
+        data = await self._request(
+            "GET",
+            f"/api/products/{int(product_id)}/data",
+            requires_auth=False,
+            params={"currency": "USD", "lang": "en-US"},
+            context="get_product_data",
+        )
+        return data if isinstance(data, dict) else {}
+
+    async def get_seller_goods(
+        self,
+        page: int = 1,
+        rows: int = 100,
+    ) -> list[dict[str, Any]]:
+        """
+        Fetch the seller's live products on Digiseller/Plati sorted by sales count.
+        POST /api/seller-goods
+        """
+        payload = {
+            "id_seller": self.auth.seller_id,
+            "order_col": "cntsell",
+            "order_dir": "desc",
+            "rows": rows,
+            "page": page,
+            "currency": "USD",
+        }
+        data = await self._request(
+            "POST",
+            "/api/seller-goods",
+            requires_auth=self._auth.is_configured,
+            json_body=payload,
+            context="get_seller_goods",
+        )
+        return _extract_list_payload(
+            data, "rows", "products", "product", "goods", "content", "items"
+        )
+
+    async def get_bulk_products_info(
+        self,
+        product_ids: list[int],
+    ) -> dict[int, DigisellerProduct]:
+        """
+        Fetch USD product prices and metadata via POST /api/products/list2 (base_currency="USD").
+        """
+        if not product_ids:
+            return {}
+
+        payload: dict[str, Any] = {
+            "ids": [int(pid) for pid in product_ids],
+            "base_currency": "USD",
+            "currency": "USD",
+            "lang": "en-US",
+        }
+        if self._auth.is_configured:
+            payload["token"] = await self._auth.get_token(http=self._http)
+
+        data = await self._request(
+            "POST",
+            "/api/products/list2",
+            requires_auth=False,
+            json_body=payload,
+            context="get_bulk_products_info",
+        )
+        items = _extract_list_payload(data, "products", "content", "items")
+
+        result: dict[int, DigisellerProduct] = {}
+        for item in items:
+            pid = _to_int(_first_not_none(item.get("id"), item.get("product_id")), default=0)
+            if pid <= 0:
+                continue
+
+            prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
+            default_prices = prices.get("default") if isinstance(prices.get("default"), dict) else {}
+            base_currency = str(item.get("base_currency") or "").upper()
+            raw_price = _first_not_none(
+                item.get("price_usd"),
+                item.get("base_price") if base_currency == "USD" else None,
+                default_prices.get("USD"),
+                prices.get("USD"),
+                item.get("price"),
+            )
+            price_usd = _to_decimal_2dp(raw_price) or Decimal("0.00")
+
+            status_val = _first_not_none(
+                item.get("is_active"),
+                item.get("enabled"),
+                item.get("is_available"),
+            )
+            is_active = status_val not in (0, "0", False, "disabled")
+
+            sub_raw = item.get("subcategory_id")
+            result[pid] = DigisellerProduct(
+                product_id=pid,
+                name=str(item.get("name") or item.get("title") or ""),
+                price_usd=price_usd,
+                category_id=_to_int(item.get("category_id"), default=0),
+                subcategory_id=_to_int(sub_raw, default=0) if sub_raw is not None else None,
+                is_active=is_active,
+                code_count=_to_int(
+                    _first_not_none(item.get("num_in_stock"), item.get("code_count")),
+                    default=0,
+                ),
+                sales_count=_to_int(
+                    _first_not_none(
+                        item.get("cnt_sell"),
+                        item.get("sales_count"),
+                        item.get("sells"),
+                    ),
+                    default=0,
+                ),
+            )
+        return result
+
+    async def check_positive_review(
+        self,
+        invoice_id: Optional[str] = None,
+        product_id: Optional[int] = None,
+        *,
+        seller_id: Optional[int] = None,
+        page: int = 1,
+        rows: int = 50,
+    ) -> bool:
+        """
+        Check whether a positive review exists for an order (invoice_id) or product via GET /api/reviews.
+        """
+        if invoice_id is None and product_id is None:
+            raise ValueError("Either invoice_id or product_id must be provided")
+
+        sid = seller_id if seller_id is not None else self._auth.seller_id
+        params: dict[str, Any] = {
+            "seller_id": sid,
+            "type": "good",
+            "page": page,
+            "rows": rows,
+        }
+        if product_id is not None:
+            params["product_id"] = product_id
+
+        data = await self._request(
+            "GET",
+            "/api/reviews",
+            requires_auth=False,
+            params=params,
+            context="check_positive_review",
+        )
+        reviews = _extract_list_payload(data, "review", "reviews", "items", "content")
+        positive_reviews = [
+            rev
+            for rev in reviews
+            if str(rev.get("type") or "good").lower() == "good"
+        ]
+
+        if invoice_id is not None:
+            target = str(invoice_id)
+            return any(
+                str(rev.get("invoice_id") or rev.get("id_i") or "") == target
+                for rev in positive_reviews
+            )
+        return len(positive_reviews) > 0

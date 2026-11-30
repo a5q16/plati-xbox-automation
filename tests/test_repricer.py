@@ -1,0 +1,1369 @@
+"""
+tests/test_repricer.py
+======================
+Unit tests for:
+  1. Pure ``compute_reprice_decision`` (undercut -$0.02, hard stop-loss floor,
+     bounce-back upward recovery, noise hold threshold, no-competitor hold/floor)
+  2. ``RepricerService.run_reprice_cycle`` (own DIGISELLER_SELLER_ID exclusion,
+     out-of-stock is_available==0 exclusion via PlatiAnalyzer & service guard,
+     DRY_RUN blocking live writes, live bulk update + DB mutation + stop-loss
+     Telegram alert with [⏸️ إيقاف الإعلان مؤقتاً], PANIC_STOP abort)
+  3. Telegram commands ``/listings``, ``/reprice``, ``pause_listing:`` callback,
+     and ``BotScheduler.run_auto_repricer``
+  4. ``scripts/verify_system.py`` read-only diagnostic helpers
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, AsyncGenerator
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
+from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from scripts.verify_system import (
+    check_crypto_roundtrip,
+    check_database_counts,
+    check_digiseller_auth_and_perms,
+    check_env_keys,
+    check_portal_health,
+)
+from src.core.config import settings
+from src.core.crypto import encrypt
+from src.core.pricing import calculate_min_sell_price, calculate_net_profit
+from src.core.schemas import CompetitorListing
+from src.db.models import (
+    Base,
+    DigisellerListing,
+    MSAccount,
+    MSAccountStatus,
+    SystemSetting,
+    XboxGame,
+)
+from src.modules.digiseller_client.auth import DigisellerAuth
+from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+from src.modules.market_scanner.repricer import RepricerService, compute_reprice_decision
+from src.modules.telegram_bot.bot import create_bot_and_dispatcher
+from src.modules.telegram_bot.scheduler import BotScheduler
+
+ADMIN_ID = 987654321
+TEST_BOT_TOKEN = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+
+
+class RecordingBot:
+    """Minimal Bot double capturing send_message & SendMessage payloads."""
+
+    def __init__(self, bot_id: int = 123456) -> None:
+        self.id = bot_id
+        self.sent_messages: list[str] = []
+        self.sent_payloads: list[tuple[int, str, InlineKeyboardMarkup | None]] = []
+        self.session = MagicMock()
+        self.session.close = AsyncMock()
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        **_: Any,
+    ) -> MagicMock:
+        self.sent_messages.append(text)
+        self.sent_payloads.append((chat_id, text, reply_markup))
+        return MagicMock()
+
+    async def __call__(self, method: object, request_timeout: object = None) -> MagicMock:
+        if isinstance(method, SendMessage):
+            self.sent_messages.append(method.text)
+            markup = (
+                method.reply_markup
+                if isinstance(method.reply_markup, InlineKeyboardMarkup)
+                else None
+            )
+            self.sent_payloads.append((int(method.chat_id), method.text, markup))
+        elif isinstance(method, AnswerCallbackQuery):
+            pass
+        return MagicMock()
+
+
+def make_message_update(text: str, *, update_id: int = 1) -> Update:
+    return Update(
+        update_id=update_id,
+        message=Message(
+            message_id=10 + update_id,
+            date=1700000000,
+            chat=Chat(id=ADMIN_ID, type="private"),
+            from_user=User(id=ADMIN_ID, is_bot=False, first_name="Admin"),
+            text=text,
+        ),
+    )
+
+
+def make_callback_update(data: str, *, update_id: int = 2) -> Update:
+    return Update(
+        update_id=update_id,
+        callback_query=CallbackQuery(
+            id=f"cb_{update_id}",
+            from_user=User(id=ADMIN_ID, is_bot=False, first_name="Admin"),
+            chat_instance="ci_1",
+            data=data,
+            message=Message(
+                message_id=20 + update_id,
+                date=1700000000,
+                chat=Chat(id=ADMIN_ID, type="private"),
+                from_user=User(id=123456, is_bot=True, first_name="Bot"),
+                text="Alert",
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+async def db_setup(tmp_path):
+    db_path = tmp_path / "repricer_test.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory() -> AsyncGenerator[AsyncSession, None]:
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    yield session_factory
+    await engine.dispose()
+
+
+@pytest.fixture
+def configured_settings(monkeypatch) -> bytes:
+    key_bytes = Fernet.generate_key()
+    monkeypatch.setattr(settings, "ENCRYPTION_KEY", key_bytes.decode("ascii"))
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
+    monkeypatch.setattr(settings, "DIGISELLER_API_KEY", "TEST_API_KEY")
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    monkeypatch.setattr(settings, "MIN_NET_PROFIT_USD", 3.50)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "REPRICER_UNDERCUT_USD", 0.02)
+    monkeypatch.setattr(settings, "REPRICER_MIN_CHANGE_USD", 0.02)
+    monkeypatch.setattr(settings, "REPRICER_INTERVAL_MINUTES", 5)
+    return key_bytes
+
+
+# ------------------------------------------------------------------ #
+#  1. Pure compute_reprice_decision Tests                              #
+# ------------------------------------------------------------------ #
+
+
+def test_compute_reprice_decision_undercut_and_bounce_back_recovery():
+    # Xbox cost = $20.00, rate = 0.85 -> real cost = $17.00
+    # Floor for $3.50 net profit after 5% fee: (17.00 + 3.50) / 0.95 = 21.5789 -> $21.58
+    expected_floor = calculate_min_sell_price(
+        Decimal("20.00"), Decimal("0.85"), Decimal("3.50"), Decimal("0.05")
+    )
+    assert expected_floor == Decimal("21.58")
+
+    # 1. Competitor drops to $27.50 -> undercut by $0.02 => $27.48
+    d_down = compute_reprice_decision(
+        current_price_usd=Decimal("28.00"),
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("27.50"),
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_down.floor_price_usd == Decimal("21.58")
+    assert d_down.target_price_usd == Decimal("27.48")
+    assert d_down.action == "undercut"
+    assert d_down.stop_loss_hit is False
+    assert d_down.should_update is True
+    assert d_down.expected_net_profit_usd >= Decimal("3.50")
+
+    # 2. Bounce-back recovery: cheapest competitor raises price (or sells out leaving $31.00)
+    d_up = compute_reprice_decision(
+        current_price_usd=Decimal("24.00"),
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("31.00"),
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_up.target_price_usd == Decimal("30.98")
+    assert d_up.action == "recover_up"
+    assert d_up.stop_loss_hit is False
+    assert d_up.should_update is True
+
+    # 3. Trivial delta (< $0.02) holds price
+    d_hold = compute_reprice_decision(
+        current_price_usd=Decimal("27.49"),
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("27.50"),
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_hold.action == "hold"
+    assert d_hold.target_price_usd == Decimal("27.49")
+    assert d_hold.should_update is False
+
+
+def test_compute_reprice_decision_hard_stop_loss_floor_and_no_competitor():
+    floor_price = calculate_min_sell_price(
+        Decimal("20.00"), Decimal("0.85"), Decimal("3.50"), Decimal("0.05")
+    )
+    assert floor_price == Decimal("21.58")
+
+    # Competitor dumping at $1.00 -> NEVER drop below $21.58!
+    d_dump = compute_reprice_decision(
+        current_price_usd=Decimal("25.00"),
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("1.00"),
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_dump.target_price_usd == floor_price
+    assert d_dump.stop_loss_hit is True
+    assert d_dump.action == "stop_loss"
+    assert d_dump.should_update is True
+    assert d_dump.expected_net_profit_usd >= Decimal("3.50")
+
+    # Already pinned at floor when competitor dumps -> stop_loss_hit=True, no redundant API call
+    d_pinned = compute_reprice_decision(
+        current_price_usd=floor_price,
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("15.00"),
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_pinned.target_price_usd == floor_price
+    assert d_pinned.stop_loss_hit is True
+    assert d_pinned.action == "hold"
+    assert d_pinned.should_update is False
+
+    # All competitors sold out (None): hold if >= floor, raise cautiously if below floor
+    d_none_ok = compute_reprice_decision(
+        current_price_usd=Decimal("26.00"),
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=None,
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_none_ok.target_price_usd == Decimal("26.00")
+    assert d_none_ok.action == "hold"
+    assert d_none_ok.should_update is False
+
+    d_none_low = compute_reprice_decision(
+        current_price_usd=Decimal("18.00"),
+        xbox_us_price_usd=Decimal("20.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=None,
+        min_profit_usd=Decimal("3.50"),
+        total_fee_pct=Decimal("0.05"),
+    )
+    assert d_none_low.target_price_usd == floor_price
+    assert d_none_low.action == "recover_up"
+    assert d_none_low.should_update is True
+
+
+# ------------------------------------------------------------------ #
+#  2. RepricerService Filtering, DRY_RUN & Live Stop-Loss Flows        #
+# ------------------------------------------------------------------ #
+
+
+async def _seed_listing(
+    session_factory,
+    fernet_key: bytes,
+    *,
+    xbox_pid: str = "9NREPR000001",
+    title: str = "Elden Ring",
+    xbox_sale_price: float = 20.00,
+    digi_pid: int = 500001,
+    current_price: float = 28.00,
+) -> int:
+    async with session_factory() as session:
+        if (await session.get(XboxGame, xbox_pid)) is None:
+            session.add(
+                XboxGame(
+                    product_id=xbox_pid,
+                    title=title,
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=xbox_sale_price,
+                    is_on_sale=True,
+                )
+            )
+            await session.flush()
+
+        listing = DigisellerListing(
+            digiseller_product_id=digi_pid,
+            xbox_product_id=xbox_pid,
+            current_price_usd=current_price,
+            is_active=True,
+        )
+        session.add(listing)
+
+        existing_acc = await session.get(MSAccount, 1)
+        if existing_acc is None:
+            session.add(
+                MSAccount(
+                    email="repricer.acc@outlook.com",
+                    encrypted_password=encrypt("Pw!123", fernet_key),
+                    encrypted_totp_secret=encrypt('{"type":"manual"}', fernet_key),
+                    proxy_url="direct://repricer.acc@outlook.com",
+                    balance_usd=300.0,
+                    funding_rate=0.85,
+                    status=MSAccountStatus.active.value,
+                )
+            )
+        await session.flush()
+        return listing.id
+
+
+async def test_repricer_excludes_own_seller_and_oos_competitors_via_real_plati_analyzer(
+    db_setup, configured_settings
+):
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        digi_pid=500001,
+        current_price=24.00,  # previously low, should bounce back when cheap OOS sells out!
+    )
+
+    # Mock Plati search + product /data returning:
+    # 1. Own seller (id_seller=1460977) at $19.00 -> MUST be excluded
+    # 2. Out-of-stock competitor (is_available=0) at $21.00 -> MUST be excluded
+    # 3. Active valid competitor at $32.50 -> target should bounce up to $32.48!
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        if "search.ashx" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "id": 99001,
+                            "name": "Elden Ring Xbox US 25-Digit Key",
+                            "price_usd": "19.00",
+                            "id_seller": 1460977,
+                        },
+                        {
+                            "id": 99002,
+                            "name": "Elden Ring Xbox US 25-Digit Key",
+                            "price_usd": "21.00",
+                            "id_seller": 222222,
+                            "is_available": 0,
+                        },
+                        {
+                            "id": 99003,
+                            "name": "Elden Ring Xbox US 25-Digit Key",
+                            "price_usd": "32.50",
+                            "id_seller": 333333,
+                        },
+                    ]
+                },
+            )
+        if "/api/products/99003/data" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "product": {
+                        "id": 99003,
+                        "name": "Elden Ring Xbox US 25-Digit Key",
+                        "is_available": 1,
+                        "prices": {"default": {"USD": "32.50"}},
+                        "statistics": {"sales": 15, "good_reviews": 14},
+                        "seller": {"id": 333333, "name": "Rival"},
+                        "info": "25-digit Xbox US digital key code",
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected HTTP call: {request.url}")
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+    bot = RecordingBot()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(http_handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0)
+        async with db_setup() as session:
+            result = await RepricerService().run_reprice_cycle(
+                session, analyzer, mock_digi, bot
+            )
+
+    assert result.checked_count == 1
+    assert result.updated_count == 1
+    assert result.stop_loss_count == 0
+    decision = result.outcomes[0].decision
+    assert decision.lowest_competitor_usd == Decimal("32.50")
+    assert decision.target_price_usd == Decimal("32.48")
+    assert decision.action == "recover_up"
+    mock_digi.update_prices_bulk.assert_awaited_once_with({500001: Decimal("32.48")})
+
+
+async def test_repricer_service_also_filters_own_and_oos_from_mocked_analyzer_and_respects_dry_run(
+    db_setup, configured_settings
+):
+    listing_id = await _seed_listing(
+        db_setup,
+        configured_settings,
+        digi_pid=500002,
+        current_price=30.00,
+    )
+
+    class OOSCompetitor(CompetitorListing):
+        is_available: int = 0
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            # Own seller ID -> excluded
+            CompetitorListing(
+                product_id=88001,
+                title="Elden Ring Xbox Key",
+                price_usd=Decimal("10.00"),
+                sales_count=5,
+                seller_id=1460977,
+            ),
+            # Own digiseller_product_id -> excluded
+            CompetitorListing(
+                product_id=500002,
+                title="Elden Ring Xbox Key",
+                price_usd=Decimal("12.00"),
+                sales_count=5,
+                seller_id=999999,
+            ),
+            # Out of stock -> excluded
+            OOSCompetitor(
+                product_id=88002,
+                title="Elden Ring Xbox Key",
+                price_usd=Decimal("14.00"),
+                sales_count=5,
+                seller_id=999998,
+                is_available=0,
+            ),
+            # Valid competitor -> $27.50 -> target $27.48
+            CompetitorListing(
+                product_id=88003,
+                title="Elden Ring Xbox Key",
+                price_usd=Decimal("27.50"),
+                sales_count=20,
+                seller_id=777777,
+            ),
+        ]
+    )
+
+    # Real DigisellerClient with transport that FAILS if any write HTTP call happens in DRY_RUN!
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"DRY_RUN must block Digiseller HTTP writes, got {request.url}")
+
+    auth = DigisellerAuth(1460977, "TEST_API_KEY")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)) as http:
+        real_client = DigisellerClient(auth, http)
+        bot = RecordingBot()
+        async with db_setup() as session:
+            res = await RepricerService().run_reprice_cycle(
+                session, mock_analyzer, real_client, bot
+            )
+
+    assert res.dry_run is True
+    assert res.updated_count == 1
+    assert res.outcomes[0].decision.target_price_usd == Decimal("27.48")
+
+    # DB current_price_usd remains 30.00 in DRY_RUN mode
+    async with db_setup() as session:
+        row = await session.get(DigisellerListing, listing_id)
+        assert row is not None
+        assert row.current_price_usd == pytest.approx(30.00)
+
+
+async def test_repricer_live_stop_loss_alert_inline_pause_button_and_panic_stop(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    listing1_id = await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NREPR000010",
+        title="Undercut Game",
+        xbox_sale_price=20.00,
+        digi_pid=600001,
+        current_price=29.00,
+    )
+    listing2_id = await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NREPR000011",
+        title="Dump Target Game",
+        xbox_sale_price=20.00,
+        digi_pid=600002,
+        current_price=26.00,
+    )
+
+    async def fake_find(title: str, **_: Any) -> list[CompetitorListing]:
+        if "Undercut" in title:
+            return [
+                CompetitorListing(
+                    product_id=91001,
+                    title=title,
+                    price_usd=Decimal("27.50"),
+                    sales_count=10,
+                    seller_id=555111,
+                )
+            ]
+        return [
+            CompetitorListing(
+                product_id=91002,
+                title=title,
+                price_usd=Decimal("1.00"),  # severe dump below floor $21.58!
+                sales_count=10,
+                seller_id=555222,
+            )
+        ]
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(side_effect=fake_find)
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+    mock_digi.set_product_active = AsyncMock(return_value=None)
+
+    bot = RecordingBot()
+    async with db_setup() as session:
+        res = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+
+    assert res.updated_count == 2
+    assert res.stop_loss_count == 1
+    mock_digi.update_prices_bulk.assert_awaited_once_with(
+        {
+            600001: Decimal("27.48"),
+            600002: Decimal("21.58"),  # pinned at hard stop-loss floor!
+        }
+    )
+
+    # DB prices updated in live mode
+    async with db_setup() as session:
+        l1 = await session.get(DigisellerListing, listing1_id)
+        l2 = await session.get(DigisellerListing, listing2_id)
+        assert l1 is not None and l1.current_price_usd == pytest.approx(27.48)
+        assert l2 is not None and l2.current_price_usd == pytest.approx(21.58)
+
+    # Telegram alert sent with inline [⏸️ إيقاف الإعلان مؤقتاً] button
+    assert len(bot.sent_payloads) == 1
+    _, summary_text, markup = bot.sent_payloads[0]
+    assert "STOP-LOSS ALERTS" in summary_text
+    assert "Dump Target Game" in summary_text
+    assert markup is not None
+    pause_btn = markup.inline_keyboard[0][0]
+    assert pause_btn.text == "⏸️ إيقاف الإعلان مؤقتاً"
+    assert pause_btn.callback_data == f"pause_listing:{listing2_id}"
+
+    # Clicking [⏸️ إيقاف الإعلان مؤقتاً] pauses listing #600002 in Digiseller & DB
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        plati_analyzer=mock_analyzer,
+        enable_scheduler=False,
+    )
+    await dp.feed_update(bot, make_callback_update(pause_btn.callback_data, update_id=5))  # type: ignore[arg-type]
+    mock_digi.set_product_active.assert_awaited_once_with(600002, False)
+
+    async with db_setup() as session:
+        l2_after = await session.get(DigisellerListing, listing2_id)
+        assert l2_after is not None and l2_after.is_active is False
+
+    # Enable PANIC_STOP -> repricer aborts immediately
+    async with db_setup() as session:
+        session.add(SystemSetting(key="PANIC_STOP", value="true"))
+    mock_analyzer.find_key_competitors.reset_mock()
+    mock_digi.update_prices_bulk.reset_mock()
+
+    async with db_setup() as session:
+        panic_res = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+    assert panic_res.panic_stopped is True
+    mock_analyzer.find_key_competitors.assert_not_awaited()
+    mock_digi.update_prices_bulk.assert_not_awaited()
+
+
+# ------------------------------------------------------------------ #
+#  3. Scheduler Job + /listings & /reprice Commands                    #
+# ------------------------------------------------------------------ #
+
+
+async def test_scheduler_repricer_job_and_telegram_listings_reprice_commands(
+    db_setup, configured_settings
+):
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NCMD0000001",
+        title="Alan Wake 2",
+        xbox_sale_price=20.00,
+        digi_pid=700001,
+        current_price=28.00,
+    )
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=92001,
+                title="Alan Wake 2 Xbox Key",
+                price_usd=Decimal("26.50"),
+                sales_count=12,
+                seller_id=444444,
+            )
+        ]
+    )
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        plati_analyzer=mock_analyzer,
+        enable_scheduler=True,
+    )
+
+    sched: BotScheduler = dp["scheduler"]
+    assert BotScheduler.JOB_REPRICER_ID in {j.id for j in sched.scheduler.get_jobs()}
+
+    # /listings shows active price, floor, net profit & link
+    await dp.feed_update(bot, make_message_update("/listings", update_id=1))  # type: ignore[arg-type]
+    listings_msg = bot.sent_messages[-1]
+    assert "#700001" in listings_msg
+    assert "Alan Wake 2" in listings_msg
+    assert "Price: $28.00" in listings_msg
+    assert "Floor: $21.58" in listings_msg
+    assert "Net Profit: $9.60" in listings_msg
+    assert "https://plati.market/itm/700001" in listings_msg
+
+    # /reprice runs immediate cycle and replies with summary
+    await dp.feed_update(bot, make_message_update("/reprice", update_id=2))  # type: ignore[arg-type]
+    reprice_msg = bot.sent_messages[-1]
+    assert "Auto-Repricer Summary" in reprice_msg
+    assert "$28.00 → $26.48" in reprice_msg
+
+    # Scheduler job invokes RepricerService cleanly
+    sched_res = await sched.run_auto_repricer()
+    assert sched_res.checked_count == 1
+    assert sched_res.updated_count == 1
+
+
+# ------------------------------------------------------------------ #
+#  4. scripts/verify_system.py Diagnostic Checks                       #
+# ------------------------------------------------------------------ #
+
+
+async def test_verify_system_diagnostic_checks(tmp_path, db_setup, configured_settings, monkeypatch):
+    # 1. .env check: valid temporary .env passes, missing key fails
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"ENCRYPTION_KEY={settings.ENCRYPTION_KEY}",
+                "TELEGRAM_BOT_TOKEN=123:ABC",
+                "TELEGRAM_ADMIN_ID=1935101763",
+                "DIGISELLER_SELLER_ID=1460977",
+                "DIGISELLER_API_KEY=SECRETKEY",
+                "PORTAL_BASE_URL=https://redeem.myplati.store",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert check_env_keys(env_file).passed is True
+    assert check_env_keys(tmp_path / "missing.env").passed is False
+
+    # Placeholder example.com URL must be rejected
+    bad_env = tmp_path / ".bad.env"
+    bad_env.write_text(
+        env_file.read_text(encoding="utf-8").replace(
+            "https://redeem.myplati.store", "https://portal.example.com"
+        ),
+        encoding="utf-8",
+    )
+    bad_res = check_env_keys(bad_env)
+    assert bad_res.passed is False
+    assert "example.com" in bad_res.detail
+
+    # 2. Crypto roundtrip
+    assert check_crypto_roundtrip().passed is True
+
+    # 3. DB counts on temporary SQLite file
+    db_file = tmp_path / "diag.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    await engine.dispose()
+    db_res = await check_database_counts(f"sqlite+aiosqlite:///{db_file}")
+    assert db_res.passed is True
+    assert "MSAccount=0" in db_res.detail
+
+    # 4 & 5. Live Digiseller login + /api/token/perms & Portal /health via MockTransport
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "DIAG_TOK"})
+        if request.url.path == "/api/token/perms":
+            assert request.url.params.get("token") == "DIAG_TOK"
+            return httpx.Response(200, json={"retval": 0, "perms": ["product", "sales"]})
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "dry_run": True})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        digi_res = await check_digiseller_auth_and_perms(
+            http_client=http,
+            seller_id=1460977,
+            api_key="SECRETKEY",
+            base_url="https://api.digiseller.ru",
+        )
+        assert digi_res.passed is True
+        assert "1460977" in digi_res.detail
+
+        health_res = await check_portal_health(
+            http_client=http,
+            portal_base_url="https://portal.example.com",
+        )
+        assert health_res.passed is True
+        assert "200 OK" in health_res.detail
+
+
+# ------------------------------------------------------------------ #
+#  5. Live Listing Enrollment (/auto_sync, /sync_listings) & Alerts
+# ------------------------------------------------------------------ #
+
+
+def test_repricer_interval_default_is_5_minutes():
+    from src.core.config import Settings
+
+    assert Settings(_env_file=None).REPRICER_INTERVAL_MINUTES == 5
+
+
+async def test_repricer_sends_admin_alert_on_undercut_and_stop_loss(
+    db_setup, configured_settings, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    # 1. Undercut alert (with competitor seller name)
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NALERT00001",
+        title="Forza Horizon 5",
+        xbox_sale_price=20.00,
+        digi_pid=800001,
+        current_price=30.00,
+    )
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=95001,
+                title="Forza Horizon 5 Xbox Key",
+                price_usd=Decimal("28.50"),
+                sales_count=25,
+                seller_id=444555,
+                seller_name="FastKeysUS",
+            )
+        ]
+    )
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+
+    bot = RecordingBot()
+    async with db_setup() as session:
+        res = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+
+    assert res.updated_count == 1
+    assert res.stop_loss_count == 0
+    assert len(bot.sent_payloads) == 1
+    chat_id, text, markup = bot.sent_payloads[0]
+    assert chat_id == ADMIN_ID
+    assert "#800001" in text
+    assert "Forza Horizon 5" in text
+    assert "FastKeysUS" in text
+    assert "$28.50" in text
+    assert "$30.00 → $28.48" in text
+    assert "$21.58" in text  # Hard Stop-Loss Floor
+    assert "$10.06" in text  # Expected Net Profit: 28.48 - 17.00 - 1.424 = 10.056 -> $10.06
+    assert markup is None
+
+    # 2. Stop-loss alert when already pinned at floor (should_update=False, stop_loss_hit=True)
+    bot.sent_payloads.clear()
+    async with db_setup() as session:
+        from sqlalchemy import select
+
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 800001)
+        )
+        assert listing is not None
+        listing.current_price_usd = 21.58
+
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=95002,
+                title="Forza Horizon 5 Xbox Key",
+                price_usd=Decimal("16.00"),
+                sales_count=40,
+                seller_id=444666,
+                seller_name="DumpSeller",
+            )
+        ]
+    )
+    async with db_setup() as session:
+        res2 = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+
+    assert res2.stop_loss_count == 1
+    assert res2.updated_count == 0
+    assert len(bot.sent_payloads) == 1
+    chat_id2, text2, markup2 = bot.sent_payloads[0]
+    assert chat_id2 == ADMIN_ID
+    assert "STOP-LOSS ALERTS" in text2
+    assert "#800001" in text2
+    assert "Forza Horizon 5" in text2
+    assert "DumpSeller" in text2
+    assert "$16.00" in text2
+    assert "$21.58 → $21.58" in text2
+    assert "$3.50" in text2
+    assert markup2 is not None
+
+
+async def test_search_xbox_product_by_title_autosuggest_and_edition_matching():
+    from src.modules.market_scanner.xbox_catalog import search_xbox_product_by_title
+    from tests.test_market_scanner import make_dc_product
+
+    seen_queries: list[str] = []
+
+    def ms_handler(request: httpx.Request) -> httpx.Response:
+        if "productFamilies/autosuggest" in str(request.url):
+            assert request.url.params.get("market") == "US"
+            assert request.url.params.get("languages") == "en-US"
+            q = request.url.params.get("query") or ""
+            seen_queries.append(q)
+            if "Cyberpunk" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Results": [
+                            {
+                                "ProductFamilyName": "Games",
+                                "Products": [
+                                    {"ProductId": "9P9G5WX8C0VH", "Title": "Cyberpunk 2077: Ultimate Edition"},
+                                    {"ProductId": "BX3M8L83BBRW", "Title": "Cyberpunk 2077"},
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if "Among Us" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Results": [
+                            {
+                                "ProductFamilyName": "Games",
+                                "Products": [{"ProductId": "9NG07QJNKRH6", "Title": "Among Us"}],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"Results": []})
+
+        if "displaycatalog.mp.microsoft.com/v7.0/products" in str(request.url):
+            big_ids = set((request.url.params.get("bigIds") or "").split(","))
+            products = []
+            if "9P9G5WX8C0VH" in big_ids:
+                products.append(
+                    make_dc_product(
+                        product_id="9P9G5WX8C0VH",
+                        title="Cyberpunk 2077: Ultimate Edition",
+                        list_price=39.99,
+                        msrp=79.99,
+                        end_date="2026-12-10T10:00:00.0000000Z",
+                    )
+                )
+            if "BX3M8L83BBRW" in big_ids:
+                products.append(
+                    make_dc_product(
+                        product_id="BX3M8L83BBRW",
+                        title="Cyberpunk 2077",
+                        list_price=29.99,
+                        msrp=59.99,
+                        end_date="2026-12-10T10:00:00.0000000Z",
+                    )
+                )
+            if "9NG07QJNKRH6" in big_ids:
+                products.append(
+                    make_dc_product(
+                        product_id="9NG07QJNKRH6",
+                        title="Among Us",
+                        list_price=4.99,
+                        msrp=4.99,
+                        end_date="9998-12-30T00:00:00.0000000Z",
+                    )
+                )
+            return httpx.Response(200, json={"Products": products})
+        raise AssertionError(f"Unexpected Microsoft URL: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ms_handler)) as http:
+        ult = await search_xbox_product_by_title(
+            "Cyberpunk 2077: Ultimate Edition Xbox Series X|S Key (US)",
+            httpx_client=http,
+        )
+        assert ult is not None
+        assert ult.product_id == "9P9G5WX8C0VH"
+        assert ult.edition == "Ultimate"
+        assert ult.us_list_price_usd == Decimal("79.99")
+        assert ult.us_sale_price_usd == Decimal("39.99")
+        assert ult.sale_end_at == datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
+
+        # Ensure "Among Us" preserves "Us" while stripping "(US)" seller tag
+        among = await search_xbox_product_by_title(
+            "Among Us Xbox Series X|S Key (US)",
+            httpx_client=http,
+        )
+        assert among is not None
+        assert among.product_id == "9NG07QJNKRH6"
+        assert any("Among Us" in q for q in seen_queries)
+
+        # Unmatched non-Xbox product returns None cleanly
+        missing = await search_xbox_product_by_title(
+            "Random Steam Account Offline",
+            httpx_client=http,
+        )
+        assert missing is None
+
+
+async def test_auto_sync_matches_xbox_store_upserts_db_reprices_and_flags_unmatched(
+    db_setup, configured_settings, monkeypatch
+):
+    import json
+    from sqlalchemy import select
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+    from tests.test_market_scanner import make_dc_product
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    # Seed one MS account (rate 0.85) so floor = $21.58 on $20.00 cost
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="autosync.acc@outlook.com",
+                encrypted_password=encrypt("Pw!123", configured_settings),
+                encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                proxy_url="direct://autosync.acc@outlook.com",
+                balance_usd=200.0,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        # Pre-seed an already-tracked listing (#500001) so /auto_sync skips it
+        session.add(
+            XboxGame(
+                product_id="9NALREADY001",
+                title="Already Synced Game",
+                edition="Standard",
+                us_list_price_usd=39.99,
+                us_sale_price_usd=19.99,
+                is_on_sale=True,
+            )
+        )
+        await session.flush()
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=500001,
+                xbox_product_id="9NALREADY001",
+                current_price_usd=29.99,
+                is_active=True,
+            )
+        )
+
+    updated_price_payloads: list[Any] = []
+
+    def combined_http_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if request.url.path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "TOK_AUTO"})
+        if request.url.path == "/api/seller-goods":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["order_col"] == "cntsell"
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "rows": [
+                        {
+                            "id_goods": 500001,
+                            "name_goods": "Already Synced Game Xbox Key",
+                            "cnt_sell": 50,
+                            "price_usd": "29.99",
+                        },
+                        {
+                            "id_goods": 5957900,
+                            "name_goods": "Cyberpunk 2077 Xbox Series X|S Key (US)",
+                            "cnt_sell": 145,
+                            "price_usd": "32.00",
+                        },
+                        {
+                            "id_goods": 5997931,
+                            "name_goods": "EA Sports FC 27 Xbox Key",
+                            "cnt_sell": 80,
+                            "price_usd": "28.00",
+                        },
+                        {
+                            "id_goods": 6111222,
+                            "name_goods": "Mysterious Unknown Bundle Key",
+                            "cnt_sell": 5,
+                            "price_usd": "15.00",
+                        },
+                        {
+                            "id_goods": 6999999,
+                            "name_goods": "Paused Inactive Game",
+                            "cnt_sell": 1,
+                            "price_usd": "10.00",
+                            "is_available": 0,
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/api/product/edit/prices":
+            updated_price_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"retval": 0})
+        if "productFamilies/autosuggest" in url_str:
+            q = request.url.params.get("query") or ""
+            if "Cyberpunk" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Results": [
+                            {
+                                "ProductFamilyName": "Games",
+                                "Products": [{"ProductId": "BX3M8L83BBRW", "Title": "Cyberpunk 2077"}],
+                            }
+                        ]
+                    },
+                )
+            if "FC 27" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Results": [
+                            {
+                                "ProductFamilyName": "Games",
+                                "Products": [{"ProductId": "9NFC27TEST01", "Title": "EA Sports FC 27"}],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"Results": []})
+        if "displaycatalog.mp.microsoft.com/v7.0/products" in url_str:
+            big_ids = set((request.url.params.get("bigIds") or "").split(","))
+            products = []
+            if "BX3M8L83BBRW" in big_ids:
+                products.append(
+                    make_dc_product(
+                        product_id="BX3M8L83BBRW",
+                        title="Cyberpunk 2077",
+                        list_price=20.00,
+                        msrp=59.99,
+                    )
+                )
+            if "9NFC27TEST01" in big_ids:
+                products.append(
+                    make_dc_product(
+                        product_id="9NFC27TEST01",
+                        title="EA Sports FC 27",
+                        list_price=20.00,
+                        msrp=69.99,
+                    )
+                )
+            return httpx.Response(200, json={"Products": products})
+        raise AssertionError(f"Unexpected HTTP call: {url_str}")
+
+    async def fake_find(title: str, **_: Any) -> list[CompetitorListing]:
+        if "Cyberpunk" in title:
+            return [
+                CompetitorListing(
+                    product_id=991001,
+                    title="Cyberpunk 2077 Xbox Series X|S Key",
+                    price_usd=Decimal("27.50"),
+                    sales_count=50,
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                )
+            ]
+        return [
+            CompetitorListing(
+                product_id=991002,
+                title="EA Sports FC 27 Xbox Key",
+                price_usd=Decimal("15.00"),  # below floor $21.58!
+                sales_count=30,
+                seller_id=333222,
+                seller_name="CheapDumper",
+            )
+        ]
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(side_effect=fake_find)
+
+    auth = DigisellerAuth(1460977, "TEST_API_KEY")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(combined_http_handler)) as http:
+        real_digi = DigisellerClient(auth, http)
+        xbox_cat = XboxCatalogClient(http, min_delay_s=0.0)
+        bot = RecordingBot()
+        _, dp = create_bot_and_dispatcher(
+            bot=bot,  # type: ignore[arg-type]
+            session_factory=db_setup,
+            digiseller_client=real_digi,
+            plati_analyzer=mock_analyzer,
+            xbox_catalog=xbox_cat,
+            enable_scheduler=False,
+        )
+
+        await dp.feed_update(bot, make_message_update("/auto_sync", update_id=10))  # type: ignore[arg-type]
+        _, report, markup = bot.sent_payloads[-1]
+        assert "Auto-Sync Report" in report
+        assert "Newly synced & tracked: 2" in report
+        assert "Already tracked: 1" in report
+        assert "#5957900" in report
+        assert "BX3M8L83BBRW" in report
+        assert "Xbox US Price: $20.00" in report
+        assert "Stop-Loss Floor: $21.58" in report
+        assert "LMAO_94 @ $27.50" in report
+        assert "$27.48" in report
+
+        assert "#5997931" in report
+        assert "9NFC27TEST01" in report
+        assert "CheapDumper @ $15.00" in report
+        assert "STOP-LOSS" in report
+
+        assert "#6111222" in report
+        assert "Mysterious Unknown Bundle Key" in report
+        assert "Paused Inactive Game" not in report
+
+        assert markup is not None
+        all_buttons = [btn for row in markup.inline_keyboard for btn in row]
+        cb_map = {btn.text: btn.callback_data for btn in all_buttons}
+        assert "⏸️ إيقاف الإعلان مؤقتاً" in cb_map
+        assert cb_map["🙈 Ignore #6111222"] == "autosync_ignore:6111222"
+        assert cb_map["🔍 Review #6111222"] == "autosync_review:6111222"
+
+        # Click Review button -> replies with Plati + Xbox search links
+        await dp.feed_update(
+            bot, make_callback_update("autosync_review:6111222", update_id=11)  # type: ignore[arg-type]
+        )
+        review_msg = bot.sent_messages[-1]
+        assert "Review Unmatched Listing #6111222" in review_msg
+        assert "https://plati.market/itm/6111222" in review_msg
+        assert "https://www.xbox.com/en-US/games/search?q=" in review_msg
+
+        # Click Ignore button -> persists AUTO_SYNC_IGNORED:6111222 and next /auto_sync skips it
+        await dp.feed_update(
+            bot, make_callback_update("autosync_ignore:6111222", update_id=12)  # type: ignore[arg-type]
+        )
+        assert "Listing #6111222 ignored" in bot.sent_messages[-1]
+
+        await dp.feed_update(bot, make_message_update("/auto_sync", update_id=13))  # type: ignore[arg-type]
+        second_report = bot.sent_messages[-1]
+        assert "Ignored: 1" in second_report
+        assert "New listings to sync: 0" in second_report
+
+    async with db_setup() as session:
+        g1 = await session.get(XboxGame, "BX3M8L83BBRW")
+        g2 = await session.get(XboxGame, "9NFC27TEST01")
+        assert g1 is not None and g1.us_sale_price_usd == pytest.approx(20.00)
+        assert g2 is not None and g2.us_sale_price_usd == pytest.approx(20.00)
+
+        l1 = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 5957900)
+        )
+        l2 = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 5997931)
+        )
+        assert l1 is not None and l1.is_active is True and l1.current_price_usd == pytest.approx(27.48)
+        assert l2 is not None and l2.is_active is True and l2.current_price_usd == pytest.approx(21.58)
+
+        ignored_setting = await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6111222")
+        assert ignored_setting is not None and ignored_setting.value == "true"
+
+    assert updated_price_payloads == [
+        [
+            {"product_id": 5957900, "price": 27.48},
+            {"product_id": 5997931, "price": 21.58},
+        ]
+    ]
+
+
+async def test_sync_listings_calls_get_seller_goods_and_marks_tracked_vs_untracked(
+    db_setup, configured_settings
+):
+    import json
+
+    # Seed one already-tracked listing (#5957900)
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NSYNC000001",
+        title="Tracked Game",
+        xbox_sale_price=20.00,
+        digi_pid=5957900,
+        current_price=34.99,
+    )
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    def digi_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "TOK_SYNC"})
+        if request.url.path == "/api/seller-goods":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "rows": [
+                        {
+                            "id_goods": 5957900,
+                            "name_goods": "Tracked Game Xbox Key",
+                            "cnt_sell": 145,
+                            "price_usd": "34.99",
+                        },
+                        {
+                            "id_goods": 6123456,
+                            "name_goods": "Untracked Hit Game Xbox Key",
+                            "cnt_sell": 88,
+                            "price_usd": "42.50",
+                        },
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    auth = DigisellerAuth(1460977, "TEST_API_KEY")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(digi_handler)) as http:
+        real_digi = DigisellerClient(auth, http)
+        bot = RecordingBot()
+        _, dp = create_bot_and_dispatcher(
+            bot=bot,  # type: ignore[arg-type]
+            session_factory=db_setup,
+            digiseller_client=real_digi,
+            enable_scheduler=False,
+        )
+        await dp.feed_update(bot, make_message_update("/sync_listings", update_id=20))  # type: ignore[arg-type]
+
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0] == {
+        "id_seller": 1460977,
+        "order_col": "cntsell",
+        "order_dir": "desc",
+        "rows": 100,
+        "page": 1,
+        "currency": "USD",
+    }
+
+    sync_msg = bot.sent_messages[-1]
+    assert "#5957900" in sync_msg
+    assert "Tracked Game Xbox Key" in sync_msg
+    assert "Sales: 145" in sync_msg
+    assert "$34.99" in sync_msg
+    assert "✅ Tracked (Active, 9NSYNC000001)" in sync_msg
+
+    assert "#6123456" in sync_msg
+    assert "Untracked Hit Game Xbox Key" in sync_msg
+    assert "Sales: 88" in sync_msg
+    assert "$42.50" in sync_msg
+    assert "🆕 Untracked" in sync_msg
+    assert "/auto_sync" in sync_msg
+
+
+async def test_session_engine_supports_sqlite_and_postgresql_asyncpg(tmp_path):
+    from sqlalchemy import event
+    from src.db.session import (
+        _build_engine_kwargs,
+        _sqlite_pragmas,
+        create_configured_async_engine,
+        normalize_database_url,
+    )
+
+    sqlite_url = f"sqlite+aiosqlite:///{tmp_path / 'dialect.db'}"
+    sqlite_kwargs, is_sqlite = _build_engine_kwargs(sqlite_url)
+    assert is_sqlite is True
+    assert sqlite_kwargs["connect_args"] == {"check_same_thread": False, "timeout": 30}
+    assert "pool_pre_ping" not in sqlite_kwargs
+
+    sqlite_engine = create_configured_async_engine(sqlite_url)
+    try:
+        assert event.contains(sqlite_engine.sync_engine, "connect", _sqlite_pragmas) is True
+    finally:
+        await sqlite_engine.dispose()
+
+    # postgres:// and postgresql:// normalize to postgresql+asyncpg:// and strip incompatible params
+    assert (
+        normalize_database_url(
+            "postgres://postgres:secret@db.example.supabase.co:5432/postgres?sslmode=require&channel_binding=require"
+        )
+        == "postgresql+asyncpg://postgres:secret@db.example.supabase.co:5432/postgres"
+    )
+    assert (
+        normalize_database_url(
+            "postgresql://postgres:secret@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require&application_name=plati"
+        )
+        == "postgresql+asyncpg://postgres:secret@aws-0-us-east-1.pooler.supabase.com:6543/postgres?application_name=plati"
+    )
+
+    pg_url = "postgresql://postgres:secret@db.example.supabase.co:5432/postgres?sslmode=require"
+    pg_kwargs, is_pg_sqlite = _build_engine_kwargs(pg_url)
+    assert is_pg_sqlite is False
+    assert pg_kwargs["connect_args"] == {"ssl": "require"}
+    assert pg_kwargs["pool_pre_ping"] is True
+
+    pooler_url = "postgresql://postgres:secret@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true"
+    pooler_kwargs, _ = _build_engine_kwargs(pooler_url)
+    assert pooler_kwargs["connect_args"] == {"ssl": "require", "statement_cache_size": 0}
+    assert pooler_kwargs["pool_pre_ping"] is True
+
+    pg_engine = create_configured_async_engine(pg_url)
+    try:
+        assert pg_engine.pool._pre_ping is True
+        assert pg_engine.url.drivername == "postgresql+asyncpg"
+        assert event.contains(pg_engine.sync_engine, "connect", _sqlite_pragmas) is False
+    finally:
+        await pg_engine.dispose()
