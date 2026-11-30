@@ -158,6 +158,9 @@ class ScanResult:
     elapsed_seconds: float = 0.0
     current_step: str = ""
     step_timings: dict[str, float] = field(default_factory=dict)
+    # Maps xbox_product_id -> top-3 CompetitorListing list (cheapest first)
+    # so callers can pass live competitor data to format_deal_card / send_deal_card.
+    top_competitors_by_pid: dict[str, list[CompetitorListing]] = field(default_factory=dict)
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -1162,6 +1165,7 @@ class ScannerService:
         created_or_updated: list[MarketOpportunity] = []
         deal_scores: list[DealScore] = []
         games_evaluated = 0
+        top_competitors_by_pid: dict[str, list[CompetitorListing]] = {}
         plati_deadline = (
             active_progress.started_at + plati_budget_seconds
             if plati_budget_seconds is not None and plati_budget_seconds > 0
@@ -1284,6 +1288,10 @@ class ScannerService:
                             pending_opp.expected_net_profit_usd = float(deal.expected_net_profit_usd)
                             pending_opp.effective_funding_rate = float(effective_rate)
                             staged_opp = pending_opp
+                        # Store top-3 competitors for deal card display (both on ScanResult & transient opp attr)
+                        top3 = competitors[:3]
+                        top_competitors_by_pid[game.product_id] = top3
+                        setattr(staged_opp, "_top_competitors", top3)
 
             active_progress.start_step(f"committing_game:{game.title}")
             db_game = await session.get(XboxGame, game.product_id)
@@ -1303,6 +1311,7 @@ class ScannerService:
                     "game": game,
                     "status": game_status,
                     "competitors_count": len(competitors),
+                    "top_competitors": competitors[:3],
                     "lowest_competitor_price_usd": competitors[0].price_usd if competitors else None,
                     "total_sales": total_competitor_sales,
                     "deal": deal,
@@ -1333,6 +1342,7 @@ class ScannerService:
             elapsed_seconds=total_elapsed,
             current_step="completed",
             step_timings=dict(active_progress.step_timings),
+            top_competitors_by_pid=top_competitors_by_pid,
         )
 
 

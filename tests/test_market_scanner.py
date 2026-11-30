@@ -482,24 +482,28 @@ class TestPlatiAnalyzer:
     @pytest.mark.parametrize(
         "listing_title,description,expected_ok",
         [
-            # Valid keys
+            # ---- Valid 25-digit Xbox keys (must be ACCEPTED) ----
             ("Elden Ring Xbox Series X|S Key (Global / US)", "25-digit official key", True),
             (
                 "ELDEN RING Ключ 25 символов Xbox One / Series X|S",
                 "Официальный цифровой ключ. Не аккаунт, без входа и без VPN.",
                 True,
             ),
-            # Strictly rejected: account activations, regions, sharing, P1/P2/P3, VPN
+            # VPN/Argentina/Turkey/Nigeria/Egypt/Brazil keys are REAL competitors on Plati.market:
+            # buyers sort by "Cheap ones first" so a $16.90 Argentina VPN key IS the true #1.
+            ("Elden Ring Xbox Key Argentina", "Requires Argentina VPN activation", True),
+            ("Elden Ring Xbox Key (VPN)", "Нужен VPN для активации", True),
+            ("Elden Ring Xbox Key (Nigeria)", "25-digit Nigeria key", True),
+            ("Elden Ring Xbox Key Turkey VPN", "Activation via VPN Turkey region", True),
+            ("Elden Ring Xbox Key Brazil Global", "25-digit key, VPN Brazil activation", True),
+            # ---- Strictly rejected: account sharing, rent, offline, platform, DLC ----
             ("Elden Ring Xbox Series X|S Покупка на аккаунт", "Быстрая покупка на ваш аккаунт", False),
-            ("Elden Ring Xbox Key Argentina", "Requires Argentina VPN activation", False),
             ("Elden Ring Shared Account Xbox Series X|S", "Общий аккаунт, оффлайн", False),
             ("Elden Ring (Аренда / P1 / Offline)", "Play offline from shared home account", False),
             ("Elden Ring Home Console Activation Xbox", "Сделать домашней консолью", False),
             ("Elden Ring Xbox Турция Покупка с заходом", "Login and password required", False),
-            ("Elden Ring Xbox Key (Nigeria)", "25-digit Nigeria key", False),
             ("Elden Ring Xbox Key", "Активация на ваш аккаунт Турция", False),
             ("Elden Ring Xbox Key", "We purchase on your Microsoft account with login", False),
-            ("Elden Ring Xbox Key (VPN)", "Нужен VPN для активации", False),
             # Competing platforms / DLCs
             ("Elden Ring Steam Key Global", "PC Steam key", False),
             ("Elden Ring Shadow of the Erdtree DLC Xbox Key", "Expansion key", False),
@@ -517,9 +521,144 @@ class TestPlatiAnalyzer:
         )
         assert ok is expected_ok
 
-    def test_vpn_description_allowed_only_for_us_25_digit_key(self):
-        # Allowed: VPN in description paired with US / USA / США and a 25-digit key
-        allowed_cases = [
+    def test_vpn_region_keys_accepted_and_ranked_by_price(self):
+        """
+        Argentina/Turkey/VPN/Global Xbox keys compete directly with US keys on Plati.market.
+        A $16.90 Argentina VPN key IS the true #1 cheapest competitor — it must be ACCEPTED
+        and ranked above a $19.30 plain US key. Only account-sharing, offline/rent, DLC,
+        cosmetic packs, currency, wrong platforms, and edition mismatches are rejected.
+
+        Covers: Warhammer 40,000: Space Marine 2 ($16.90 by Gamesfor_Xbox) & RDR2 Ultimate ($15.98 by NeMeNi).
+        """
+        # Accept: Argentina VPN Xbox key even when Xbox title uses "40,000:" and Plati omits/keeps comma
+        for x_title, l_title in [
+            (
+                "Warhammer 40,000: Space Marine 2",
+                "Warhammer 40,000: Space Marine 2 Xbox Key Argentina VPN",
+            ),
+            (
+                "Warhammer 40,000: Space Marine 2",
+                "Warhammer 40000 Space Marine 2 Xbox Series X|S Key (Argentina VPN)",
+            ),
+            (
+                "Warhammer 40000 Space Marine 2",
+                "Warhammer 40,000: Space Marine 2 Xbox Key Argentina VPN",
+            ),
+        ]:
+            ok_arg, reason = is_valid_xbox_key_listing(
+                xbox_title=x_title,
+                xbox_edition="Standard",
+                listing_title=l_title,
+                listing_description=(
+                    "Official 25-digit Xbox key. Activation via Argentina VPN. "
+                    "Sign in to your Microsoft account on redeem.microsoft.com."
+                ),
+                seller_id=99991,
+            )
+            assert ok_arg is True, f"Argentina VPN key ({x_title!r} vs {l_title!r}) failed: {reason}"
+
+        # Accept: RDR2 Ultimate with VPN/Turkey/Argentina activation text ($15.98 NeMeNi case)
+        ok_rdr2, reason_rdr2 = is_valid_xbox_key_listing(
+            xbox_title="Red Dead Redemption 2: Ultimate Edition",
+            xbox_edition="Ultimate",
+            listing_title="Red Dead Redemption 2: Ultimate Edition XBOX ONE X|S KEY (Argentina / VPN)",
+            listing_description="Official 25-digit key. Requires Argentina VPN to redeem. Not an account.",
+            seller_id=99992,
+        )
+        assert ok_rdr2 is True, f"RDR2 Ultimate VPN key must be accepted, got: {reason_rdr2}"
+
+        # Accept: Turkey & Global VPN Xbox keys
+        ok_turkey, reason2 = is_valid_xbox_key_listing(
+            xbox_title="Warhammer 40,000: Space Marine 2",
+            xbox_edition="Standard",
+            listing_title="Warhammer 40,000 Space Marine 2 Xbox Series X|S Key Turkey",
+            listing_description="25-digit key. VPN Turkey required for activation.",
+            seller_id=99993,
+        )
+        assert ok_turkey is True, f"Turkey VPN key must be accepted, got: {reason2}"
+
+        ok_vpn, reason3 = is_valid_xbox_key_listing(
+            xbox_title="Warhammer 40,000: Space Marine 2",
+            xbox_edition="Standard",
+            listing_title="Warhammer 40000 Space Marine 2 Xbox Key Global VPN",
+            listing_description="Digital key. VPN activation required.",
+            seller_id=99994,
+        )
+        assert ok_vpn is True, f"Global VPN key must be accepted, got: {reason3}"
+
+        # Reject: Accounts / shared / offline / rent / home / общий / пароль / покупка на ваш
+        for bad_title, bad_desc in [
+            ("Warhammer 40,000: Space Marine 2 Xbox Account", "Покупка на ваш профиль."),
+            ("Warhammer 40,000: Space Marine 2 Покупка на ваш Xbox", "25-digit info"),
+            ("Warhammer 40,000: Space Marine 2 Xbox Общий", "25-digit key"),
+            ("Warhammer 40,000: Space Marine 2 Xbox Key", "Shared offline P2 rent key"),
+            ("Warhammer 40,000: Space Marine 2 Xbox Home", "25-digit key"),
+        ]:
+            ok_bad, _ = is_valid_xbox_key_listing(
+                xbox_title="Warhammer 40,000: Space Marine 2",
+                xbox_edition="Standard",
+                listing_title=bad_title,
+                listing_description=bad_desc,
+                seller_id=99995,
+            )
+            assert ok_bad is False, f"Account/rent listing must be rejected: {bad_title!r}"
+
+        # Reject: DLC / Cosmetic Packs / Currency (even without literal word 'DLC')
+        for bad_dlc in [
+            "Warhammer 40,000: Space Marine 2 Cosmetic Pack Xbox Key",
+            "Warhammer 40,000: Space Marine 2 Season Pass Xbox Key",
+            "Warhammer 40,000: Space Marine 2 Upgrade Xbox Key",
+            "Warhammer 40,000: Space Marine 2 Expansion Xbox Key",
+            "Warhammer 40,000: Space Marine 2 1000 Points Xbox Key",
+            "Warhammer 40,000: Space Marine 2 500 Coins Xbox Key",
+            "Warhammer 40,000: Space Marine 2 Currency Pack Xbox Key",
+            "Warhammer 40,000: Space Marine 2 Add-On Xbox Key",
+        ]:
+            ok_dlc, _ = is_valid_xbox_key_listing(
+                xbox_title="Warhammer 40,000: Space Marine 2",
+                xbox_edition="Standard",
+                listing_title=bad_dlc,
+                listing_description="25-digit Xbox key",
+                seller_id=99996,
+            )
+            assert ok_dlc is False, f"DLC/Cosmetic/Currency must be rejected: {bad_dlc!r}"
+
+        # Reject: Wrong platforms (steam, psn, ps4, ps5, playstation, epic, rockstar, uplay, pc only)
+        for bad_plat in [
+            "Warhammer 40,000: Space Marine 2 Steam Xbox Key",
+            "Warhammer 40,000: Space Marine 2 PSN PS5 Xbox Key",
+            "Warhammer 40,000: Space Marine 2 PS4 PlayStation Key",
+            "Warhammer 40,000: Space Marine 2 Epic Key Xbox",
+            "Warhammer 40,000: Space Marine 2 Rockstar Key Xbox",
+            "Warhammer 40,000: Space Marine 2 Uplay Key Xbox",
+            "Warhammer 40,000: Space Marine 2 PC Only Xbox Key",
+        ]:
+            ok_plat, _ = is_valid_xbox_key_listing(
+                xbox_title="Warhammer 40,000: Space Marine 2",
+                xbox_edition="Standard",
+                listing_title=bad_plat,
+                listing_description="25-digit key",
+                seller_id=99997,
+            )
+            assert ok_plat is False, f"Wrong platform must be rejected: {bad_plat!r}"
+
+        # Sanity: game whose own title contains "Epic" is NOT falsely rejected as Epic platform
+        ok_epic_mickey, reason_em = is_valid_xbox_key_listing(
+            xbox_title="Disney Epic Mickey: Rebrushed",
+            xbox_edition="Standard",
+            listing_title="Disney Epic Mickey: Rebrushed Xbox Series X|S Key",
+            listing_description="25-digit Xbox key",
+            seller_id=99998,
+        )
+        assert ok_epic_mickey is True, reason_em
+
+    def test_vpn_description_allowed_regardless_of_region(self):
+        """
+        VPN mentions in description are now ALWAYS allowed for Xbox key listings.
+        Only account-sharing/login/offline/home-console patterns are hard-rejected.
+        This reflects that Argentina/Turkey/Global VPN keys are genuine 25-digit Xbox keys.
+        """
+        allowed_vpn_cases = [
             (
                 "Elden Ring Xbox Series X|S Key (US)",
                 "25-digit official key. Requires US VPN activation to redeem.",
@@ -532,8 +671,24 @@ class TestPlatiAnalyzer:
                 "Elden Ring Xbox Series X|S Ключ 25 символов",
                 "Активация через ВПН региона США.",
             ),
+            (
+                "Elden Ring Xbox Series X|S Key",
+                "25-digit key. Requires VPN activation.",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Key",
+                "25-digit key. Requires Argentina VPN activation.",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Key",
+                "25-digit key. Нужен VPN Турция.",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Key",
+                "25-digit key. Requires Nigeria / Egypt / Brazil / India VPN.",
+            ),
         ]
-        for title, desc in allowed_cases:
+        for title, desc in allowed_vpn_cases:
             ok, reason = is_valid_xbox_key_listing(
                 xbox_title="Elden Ring",
                 xbox_edition="Standard",
@@ -543,18 +698,21 @@ class TestPlatiAnalyzer:
             )
             assert ok is True, f"Expected allowed for ({title!r}, {desc!r}), got {reason}"
 
-        # Strictly rejected: VPN without US/USA/США, missing 25-digit marker, account login,
-        # shared/offline/P1/P2/P3, or Argentina/Turkey/Nigeria/Egypt/Brazil/India regions
-        rejected_cases = [
-            ("Elden Ring Xbox Series X|S Key", "25-digit key. Requires VPN activation."),
-            ("Elden Ring Xbox Series X|S Key (US)", "Requires US VPN activation."),
-            ("Elden Ring Xbox Series X|S Key (US)", "25-digit key. Account login with US VPN."),
-            ("Elden Ring Xbox Series X|S Key (US)", "25-digit key. Shared offline P1 P2 P3, US VPN."),
-            ("Elden Ring Xbox Series X|S Key", "25-digit key. Requires Argentina VPN activation."),
-            ("Elden Ring Xbox Series X|S Key", "25-digit key. Нужен VPN Турция."),
-            ("Elden Ring Xbox Series X|S Key", "25-digit key. Requires Nigeria / Egypt / Brazil / India VPN."),
+        always_rejected_cases = [
+            (
+                "Elden Ring Xbox Series X|S Key (US)",
+                "25-digit key. Account login with US VPN.",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Key (US)",
+                "25-digit key. Shared offline P1 P2 P3, US VPN.",
+            ),
+            (
+                "Elden Ring Xbox Series X|S Key",
+                "Покупка на ваш профиль с заходом.",
+            ),
         ]
-        for title, desc in rejected_cases:
+        for title, desc in always_rejected_cases:
             ok, _ = is_valid_xbox_key_listing(
                 xbox_title="Elden Ring",
                 xbox_edition="Standard",
@@ -563,6 +721,119 @@ class TestPlatiAnalyzer:
                 seller_id=99999,
             )
             assert ok is False, f"Expected rejected for ({title!r}, {desc!r})"
+
+    @pytest.mark.asyncio
+    async def test_vpn_argentina_key_ranked_number_one_ahead_of_us_key(self):
+        """
+        A $16.90 Argentina VPN key (Gamesfor_Xbox, 44 sales) must be accepted as #1
+        and ranked ahead of $19.30 and $20.38 keys, while $8.99 Xbox Accounts and
+        $5.90 Cosmetic Packs remain strictly rejected and never fetched via /data.
+        """
+        search_payload = {
+            "retval": 0,
+            "products": [
+                # Rejected: Xbox Account ($8.99) — must be pre-filtered
+                {
+                    "id": 2004,
+                    "name": "Warhammer 40,000: Space Marine 2 Xbox Account",
+                    "id_seller": 10004,
+                    "price_usd": "8.99",
+                },
+                # Rejected: Cosmetic Pack ($5.90, without literal 'DLC') — must be pre-filtered
+                {
+                    "id": 2005,
+                    "name": "Warhammer 40,000: Space Marine 2 Ultramarines Cosmetic Pack Xbox",
+                    "id_seller": 10005,
+                    "price_usd": "5.90",
+                },
+                # #1 cheapest valid: Argentina VPN key at $16.90 by Gamesfor_Xbox
+                {
+                    "id": 2001,
+                    "name": "Warhammer 40,000: Space Marine 2 Xbox Key Argentina VPN",
+                    "id_seller": 10001,
+                    "price_usd": "16.90",
+                },
+                # #2: plain US key at $19.30
+                {
+                    "id": 2002,
+                    "name": "Warhammer 40000 Space Marine 2 Xbox Series X|S Key US",
+                    "id_seller": 10002,
+                    "price_usd": "19.30",
+                },
+                # #3: Global key at $20.38
+                {
+                    "id": 2003,
+                    "name": "Warhammer 40,000: Space Marine 2 Xbox Key Global",
+                    "id_seller": 10003,
+                    "price_usd": "20.38",
+                },
+            ],
+        }
+
+        detail_map = {
+            2001: make_digiseller_detail(
+                product_id=2001,
+                name="Warhammer 40,000: Space Marine 2 Xbox Key Argentina VPN",
+                price_usd="16.90",
+                sells=44,
+                good_reviews=40,
+                seller_id=10001,
+                seller_name="Gamesfor_Xbox",
+                info="Official 25-digit Xbox key. Activate via Argentina VPN.",
+            ),
+            2002: make_digiseller_detail(
+                product_id=2002,
+                name="Warhammer 40000 Space Marine 2 Xbox Series X|S Key US",
+                price_usd="19.30",
+                sells=28,
+                good_reviews=25,
+                seller_id=10002,
+                seller_name="USKeyStore",
+                info="25-digit US Xbox key. No VPN required.",
+            ),
+            2003: make_digiseller_detail(
+                product_id=2003,
+                name="Warhammer 40,000: Space Marine 2 Xbox Key Global",
+                price_usd="20.38",
+                sells=15,
+                good_reviews=12,
+                seller_id=10003,
+                seller_name="GlobalKeys",
+                info="25-digit Xbox digital key. Global activation.",
+            ),
+        }
+
+        fetched_ids: list[int] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path.endswith("/api/search.ashx"):
+                return httpx.Response(200, json=search_payload)
+            if "/api/products/" in path and path.endswith("/data"):
+                pid = int(path.split("/")[-2])
+                fetched_ids.append(pid)
+                if pid not in detail_map:
+                    raise AssertionError(f"Should not fetch rejected listing {pid}")
+                return httpx.Response(200, json=detail_map[pid])
+            raise AssertionError(f"Unexpected URL: {request.url}")
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            analyzer = PlatiAnalyzer(client, min_delay_s=0.0, base_backoff_s=0.0)
+            results = await analyzer.find_key_competitors(
+                "Warhammer 40,000: Space Marine 2", edition="Standard"
+            )
+
+        assert set(fetched_ids) == {2001, 2002, 2003}
+        assert len(results) == 3
+        assert [r.product_id for r in results] == [2001, 2002, 2003]
+        assert [r.price_usd for r in results] == [
+            Decimal("16.90"),
+            Decimal("19.30"),
+            Decimal("20.38"),
+        ]
+        assert results[0].seller_name == "Gamesfor_Xbox"
+        assert results[0].sales_count == 44
 
     def test_edition_mismatch_strictly_rejected(self):
         # Standard game vs Ultimate listing -> REJECT
@@ -618,7 +889,9 @@ class TestPlatiAnalyzer:
             "retval": 0,
             "products": [
                 {"id": 1001, "name": "Elden Ring Покупка на аккаунт Турция", "id_seller": 11, "price_usd": "10.00"},
-                {"id": 1002, "name": "Elden Ring Xbox Key Argentina", "id_seller": 12, "price_usd": "11.00"},
+                # NOTE: Argentina VPN keys are now ACCEPTED (see test_vpn_argentina_key_ranked_number_one_ahead_of_us_key).
+                # Using a P2/rent listing here instead (still properly pre-filtered by _STRICT_TITLE_REJECT_RE).
+                {"id": 1002, "name": "Elden Ring Xbox P2 Rent Offline", "id_seller": 12, "price_usd": "11.00"},
                 {"id": 1003, "name": "Elden Ring Shared Account", "id_seller": 13, "price_usd": "12.00"},
                 {"id": 1004, "name": "Elden Ring Deluxe Edition Xbox Series X|S Key", "id_seller": 14, "price_usd": "13.00"},
                 {"id": 1005, "name": "Elden Ring Xbox Series X|S Key (US)", "id_seller": 15, "price_usd": "42.50"},
@@ -2825,6 +3098,7 @@ def test_punctuation_normalization_and_edition_keywords_without_edition_word():
         ("The Witcher 3 Complete Xbox Key", "Complete"),
         ("Mafia Definitive Xbox Key", "Definitive"),
         ("Fallout 4 GOTY Xbox Key", "GOTY"),
+        ("Skyrim Anniversary Xbox Key", "Anniversary"),
     ]:
         assert extract_edition(listing_title) == expected_edition
         assert editions_match(expected_edition, listing_title) is True
@@ -2835,6 +3109,8 @@ def test_punctuation_normalization_and_edition_keywords_without_edition_word():
         "Red Dead Redemption 2 Deluxe Xbox Key",
         "Red Dead Redemption 2 Gold Xbox Key",
         "Red Dead Redemption 2 Complete Xbox Key",
+        "Red Dead Redemption 2 Anniversary Xbox Key",
+        "Red Dead Redemption 2 GOTY Xbox Key",
         "Red Dead Redemption 2 Bundle Xbox Key",
         "Red Dead Redemption 2 DLC Xbox Key",
     ]:
@@ -3029,3 +3305,180 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail
     ]
     assert results[0].title == "Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY"
     assert results[1].title == "RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY"
+
+
+@pytest.mark.asyncio
+async def test_format_deal_card_displays_top_3_competitor_ladder_and_scanner_integration(db):
+    """
+    Verify:
+      1. format_deal_card displays the top-3 valid Plati Xbox key competitors as:
+         `#1: $16.90 (Gamesfor_Xbox, 44 sales) | #2: $19.30 | #3: $20.38`
+      2. ScannerService.run_scan_cycle captures the true #1 cheapest VPN/Argentina key
+         ($16.90) ahead of $19.30 and $20.38 while rejecting $8.99 Xbox Accounts and
+         $5.90 Cosmetic Packs, and wires the top-3 competitors into ScanResult & Deal Card.
+    """
+    from src.core.schemas import CompetitorListing
+    from src.modules.telegram_bot.deal_cards import format_deal_card
+
+    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    sale_end = (now + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+            return httpx.Response(200, json={"Items": [{"Id": "9NSPACEMAR2"}]})
+        if "xbox.com/en-US/games/browse" in url_str:
+            return httpx.Response(200, json={"Items": []})
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "Products": [
+                        make_dc_product(
+                            product_id="9NSPACEMAR2",
+                            title="Warhammer 40,000: Space Marine 2",
+                            list_price=10.00,
+                            msrp=69.99,
+                            end_date=sale_end,
+                        )
+                    ]
+                },
+            )
+        if "/api/search.ashx" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "id": 9804,
+                            "name": "Warhammer 40,000: Space Marine 2 Xbox Account",
+                            "price_usd": "8.99",
+                            "id_seller": 14,
+                            "is_available": 1,
+                        },
+                        {
+                            "id": 9805,
+                            "name": "Warhammer 40,000: Space Marine 2 Cosmetic Pack Xbox",
+                            "price_usd": "5.90",
+                            "id_seller": 15,
+                            "is_available": 1,
+                        },
+                        {
+                            "id": 9801,
+                            "name": "Warhammer 40,000: Space Marine 2 Xbox Series X|S Key Argentina VPN",
+                            "price_usd": "16.90",
+                            "id_seller": 11,
+                            "is_available": 1,
+                        },
+                        {
+                            "id": 9802,
+                            "name": "Warhammer 40000 Space Marine 2 Xbox Key US",
+                            "price_usd": "19.30",
+                            "id_seller": 12,
+                            "is_available": 1,
+                        },
+                        {
+                            "id": 9803,
+                            "name": "Warhammer 40,000: Space Marine 2 Xbox Key Global",
+                            "price_usd": "20.38",
+                            "id_seller": 13,
+                            "is_available": 1,
+                        },
+                    ]
+                },
+            )
+        if "/api/products/9801/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=9801,
+                    name="Warhammer 40,000: Space Marine 2 Xbox Series X|S Key Argentina VPN",
+                    price_usd="16.90",
+                    sells=44,
+                    seller_id=11,
+                    seller_name="Gamesfor_Xbox",
+                    info="Official 25-digit Xbox key. Activation via Argentina VPN.",
+                ),
+            )
+        if "/api/products/9802/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=9802,
+                    name="Warhammer 40000 Space Marine 2 Xbox Key US",
+                    price_usd="19.30",
+                    sells=20,
+                    seller_id=12,
+                    seller_name="USKeys",
+                    info="25-digit official Xbox key.",
+                ),
+            )
+        if "/api/products/9803/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=9803,
+                    name="Warhammer 40,000: Space Marine 2 Xbox Key Global",
+                    price_usd="20.38",
+                    sells=12,
+                    seller_id=13,
+                    seller_name="GlobalKeys",
+                    info="25-digit digital key.",
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        service = ScannerService(
+            xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+            plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+        )
+        async with db() as session:
+            result = await service.run_scan_cycle(session, now=now)
+            db_game = await session.get(XboxGame, "9NSPACEMAR2")
+
+    assert len(result.opportunities) == 1
+    opp = result.opportunities[0]
+    assert opp.lowest_plati_key_price_usd == 16.90
+    assert opp.competitor_product_id == "9801"
+    assert db_game is not None
+
+    top3 = result.top_competitors_by_pid.get("9NSPACEMAR2")
+    assert top3 is not None and len(top3) == 3
+    assert [c.price_usd for c in top3] == [
+        Decimal("16.90"),
+        Decimal("19.30"),
+        Decimal("20.38"),
+    ]
+
+    expected_ladder = "#1: $16.90 (Gamesfor_Xbox, 44 sales) | #2: $19.30 | #3: $20.38"
+    # Works both with explicit top_competitors argument AND via opportunity from ScanResult
+    card_explicit = format_deal_card(opp, db_game, now=now, top_competitors=top3)
+    card_implicit = format_deal_card(opp, db_game, now=now)
+    assert expected_ladder in card_explicit
+    assert expected_ladder in card_implicit
+
+    # Also verify explicit CompetitorListing list with only 2 competitors
+    card_two = format_deal_card(
+        opp,
+        db_game,
+        now=now,
+        top_competitors=[
+            CompetitorListing(
+                product_id=7101,
+                title="RDR2 Ultimate",
+                price_usd=Decimal("15.98"),
+                sales_count=42,
+                seller_name="NeMeNi",
+            ),
+            CompetitorListing(
+                product_id=7102,
+                title="RDR2 Ultimate",
+                price_usd=Decimal("16.15"),
+                sales_count=31,
+                seller_name="OtherSeller",
+            ),
+        ],
+    )
+    assert "#1: $15.98 (NeMeNi, 42 sales) | #2: $16.15" in card_two
+    assert "#3:" not in card_two

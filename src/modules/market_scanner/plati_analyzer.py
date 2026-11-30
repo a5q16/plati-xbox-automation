@@ -70,66 +70,55 @@ _DIGITAL_KEY_SIGNAL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_TWENTY_FIVE_DIGIT_RE = re.compile(
-    r"\b25[\s\-]*(?:digit\w*|знач\w*|знак\w*|символ\w*|char\w*)\b",
-    re.IGNORECASE,
-)
-_KEY_WORD_RE = re.compile(
-    r"(?:\bkey\b|\bkeys\b|ключ\w*|(?:\b|\s)код(?:\b|\s|а|ы)|\bcode\b|\bredeem\b)",
-    re.IGNORECASE,
-)
-_US_REGION_RE = re.compile(
-    r"(?:\b(?:us|usa|сша)\b|(?<!\w)u\.s\.(?:a\.)?(?!\w))",
-    re.IGNORECASE,
-)
-_NEGATED_US_REGION_RE = re.compile(
-    r"(?:\b(?:not|except|outside)\s+(?:for\s+)?(?:us|usa)\b|(?:не|кроме)\s+(?:для\s+)?(?:us|usa|сша)\b)",
-    re.IGNORECASE,
-)
 
-# Competing non-Xbox storefront tokens in listing title
+# Competing non-Xbox storefront tokens in listing title (checked outside game title)
 _OTHER_PLATFORM_TITLE_RE = re.compile(
-    r"(?:\bsteam\b|\bps[345]\b|\bplaystation\b|\bpsn\b|\bnintendo\b|\bswitch\b|\bepic\s*games?\b|\bgog\b|\bbattle\.?net\b)",
+    r"(?:\bsteam\b|\bps[345]\b|\bplaystation\b|\bpsn\b|\bnintendo\b|\bswitch\b|"
+    r"\bepic(?:\s*games?)?\b|\brockstar\b|\buplay\b|\bgog\b|\bbattle\.?net\b|\bpc\s*only\b)",
     re.IGNORECASE,
 )
 
-# DLC / Subscription markers that must not match a base full game
+# DLC / Cosmetic Packs / Currency / Subscription markers that must not match a base full game
 _DLC_OR_SUB_RE = re.compile(
-    r"(?:\bdlc\b|\badd-?on\b|\bexpansion\b|\bseason\s*pass\b|дополнени\w*|сезонн\w*\s+пропуск|"
-    r"\bupgrade\b|апгрейд|\bgame\s*pass\b|\bea\s*play\b|\bpoints\b|\bcoins\b|\bcredits\b)",
+    r"(?:\bdlc\b|\badd-?ons?\b|\bexpansion\b|\bseason\s*pass\b|дополнени\w*|сезонн\w*\s+пропуск|"
+    r"\bcosmetic\w*\b|\bpacks?\b|\bupgrade\b|апгрейд|\bgame\s*pass\b|\bea\s*play\b|"
+    r"\bpoints\b|\bcoins\b|\bcurrenc(?:y|ies)\b|\bcredits\b)",
     re.IGNORECASE,
 )
 
 # Strictly rejected in title (unconditional)
+# NOTE: Region/VPN words (Argentina, Turkey, Nigeria, Egypt, Brazil, India, VPN, etc.)
+# are intentionally NOT rejected here. On Plati.market, buyers sort by "Cheap ones first"
+# and all Xbox digital keys — US, Global, or VPN-activated Argentina/Turkey keys — compete
+# in the same ranking. A cheap $16.90 key labelled "Argentina VPN" is the TRUE #1 competitor.
+# We only hard-reject account-sharing, rent, offline, home, platform, and DLC-type listings.
 _STRICT_TITLE_REJECT_RE = re.compile(
     r"(?:"
-    r"аккаунт\w*|покупка\s+на\s+аккаунт|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|"
-    r"с\s+заходом|\baccount\b|\blogin\b|логин|пароль|вход\s+в\s+аккаунт|"
-    r"аренда|\brent\b|\bshared\b|общий\b|\boffline\b|оффлайн|офлайн|"
-    r"\bp[123]\b|\bп[123]\b|"
-    r"\bargentina\b|аргентин\w*|\bturkey\b|турц\w*|турецк\w*|"
-    r"\bnigeria\b|нигери\w*|\begypt\b|егип\w*|\bbrazil\b|бразил\w*|"
-    r"\bindia\b|\bинди[яию]\b|\bcolombia\b|колумб\w*|\bhungary\b|венгр\w*|"
-    r"смена\s+региона"
+    r"аккаунт\w*|покупка\s+на\s+аккаунт|покупка\s+на\s+(?:ваш|свой)|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|"
+    r"с\s+заходом|\baccounts?\b|\blogin\b|логин|пароль|вход\s+в\s+аккаунт|"
+    r"аренда|\brent\b|\bshared\b|\bобщ(?:ий|ая|ее|ие|его|ему|им|ем|ей|ую|их|ими)\b|"
+    r"\boffline\b|офф?лайн|\bp[123]\b|\bп[123]\b|"
+    r"домашн\w*\s+(?:консол\w*|аккаунт\w*)|сделать\s+домашней"
     r")",
     re.IGNORECASE,
 )
+_REJECTED_TITLE_RE = _STRICT_TITLE_REJECT_RE
 
 # Strictly rejected in description (unconditional, even if negation appears elsewhere)
+# Region tokens (Argentina, Turkey, VPN activation, etc.) are intentionally NOT rejected here.
+# Only account-sharing, rent, offline, home-console-sharing patterns are hard-rejected.
 _STRICT_DESC_REJECT_RE = re.compile(
     r"(?:"
-    r"покупка\s+на\s+аккаунт|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|на\s+новый\s+аккаунт|"
+    r"покупка\s+на\s+аккаунт|покупка\s+на\s+(?:ваш|свой)|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|на\s+новый\s+аккаунт|"
     r"с\s+заходом|активация\s+на\s+аккаунт|общий\s+аккаунт|домашний\s+аккаунт|"
-    r"выдача\s+аккаунта|данные\s+от\s+аккаунта|логин\s+и\s+пароль|"
+    r"выдача\s+аккаунта|данные\s+от\s+аккаунта|"
+    r"(?<!без\s)(?<!no\s)(?<!without\s)логин\s+и\s+пароль|"
     r"\bshared\s+account\b|\baccount\s+activation\b|(?<!\bno )(?<!\bnot )(?<!\bwithout )\baccount\s+login\b|"
     r"\b(?:buy|purchase|acquire)\s+(?:on|to)\s+your\s+(?:microsoft\s+)?account\b|"
-    r"аренда|\brent\b|\bshared\b|\boffline\b|оффлайн|офлайн|"
+    r"аренда|\brent\b|\bshared\b|\bобщий\b|\boffline\b|офф?лайн|"
     r"\bp[123]\b|\bп[123]\b|"
-    r"\bhome\s+console\b|\bmake\s+home\b|домашн\w*\s+консол\w*|сделать\s+домашней|"
-    r"\bargentina\b|аргентин\w*|\bturkey\b|турц\w*|турецк\w*|"
-    r"\bnigeria\b|нигери\w*|\begypt\b|егип\w*|\bbrazil\b|бразил\w*|"
-    r"\bindia\b|\bинди[яию]\b|\bcolombia\b|колумб\w*|\bhungary\b|венгр\w*|"
-    r"смена\s+региона"
+    r"\bhome\s+(?:console|xbox|account|activation|share|sharing)\b|\bmake\s+home\b|\bset\s+(?:as\s+)?home\b|"
+    r"домашн\w*\s+консол\w*|сделать\s+домашней"
     r")",
     re.IGNORECASE,
 )
@@ -138,24 +127,25 @@ _STRICT_DESC_REJECT_RE = re.compile(
 # (e.g. 5957900.json, 5997931.json, 5996570, 6392836)
 _NEGATED_SAFE_PHRASES_RE = re.compile(
     r"(?:"
-    r"без\s+(?:входа\s+(?:в|на)\s+)?аккаунт\w*|не\s+аккаунт\w*|"
-    r"\bnot\s+(?:an?\s+)?account(?:\s+login)?\b|\bno\s+account(?:\s+login)?\b|\bwithout\s+account(?:\s+login)?\b|"
-    r"без\s+(?:входа|логин\w*)|\b(?:no|without)\s+login\b|"
+    r"без\s+(?:входа\s+(?:в|на)\s+(?:ваш\s+|свой\s+)?|передачи\s+|предоставления\s+)?аккаунт\w*|не\s+аккаунт\w*|"
+    r"\bnot\s+(?:an?\s+)?account(?:\s+login)?\b|\bno\s+account(?:\s+login|\s+sharing)?\b|\bwithout\s+account(?:\s+login|\s+sharing)?\b|"
+    r"без\s+(?:входа|логин\w*\s+и\s+парол\w*|логин\w*|парол\w*)|"
+    r"\b(?:no|without)\s+(?:login\s+(?:and|or)\s+password|login|password)\b|"
     r"без\s+(?:vpn|впн)|\b(?:no|without)\s+vpn\b|"
-    r"\b(?:forever\s+)?(?:associated|linked|bound|stays?)\s+(?:with|inside)\s+your\s+microsoft\s+account\b|"
+    r"\b(?:forever\s+)?(?:associated|linked|bound|added|tied|stays?)\s+(?:with|inside|to)\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
     r"\bkey\s+activation\s+service\s+to\s+your\s+account\b|"
-    r"\blog\s+in\s+to\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
+    r"\b(?:log|sign)\s+in\s+to\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
+    r"\b(?:redeem|activate)\s+(?:the\s+|this\s+)?(?:25[\s\-]*digit\s+)?(?:key|code)\s+(?:on|in|to)\s+your\s+(?:xbox\s+|microsoft\s+)?account\b|"
     r"\bchange\s+(?:the\s+)?region\s*:\s*https?://account\.microsoft\.com\b|"
-    r"(?:https?://)?account\.microsoft\.com(?:/profile)?\b|"
+    r"(?:https?://)?(?:account|redeem|login)\.microsoft\.com(?:/\S*)?\b|"
     r"\bactivation\s+(?:happens|occurs)\s+on\s+your\s+account\s*-\s*with\s+the\s+region\b"
     r")",
     re.IGNORECASE,
 )
 _BARE_ACCOUNT_RE = re.compile(
-    r"(?:\baccount\b|аккаунт\w*|\blogin\b|логин)",
+    r"(?:\baccount\b|аккаунт\w*|\blogin\b|логин|\bpassword\b|парол\w*)",
     re.IGNORECASE,
 )
-_VPN_TOKEN_RE = re.compile(r"\b(?:vpn|впн)\b", re.IGNORECASE)
 _BARE_HOME_RE = re.compile(r"\bhome\b", re.IGNORECASE)
 
 
@@ -237,9 +227,15 @@ def _extract_price_usd(product: dict[str, Any]) -> Optional[Decimal]:
     return None
 
 
+def _normalize_match_numbers(text: str) -> str:
+    """Collapse thousand separators (e.g. '40,000', '40.000', '40 000' -> '40000')."""
+    normalized = re.sub(r"(?<=\d)[,.](?=\d{3}(?!\d))", "", text)
+    return re.sub(r"\b(\d{1,3})\s+(000)\b", r"\1\2", normalized)
+
+
 def _core_title_tokens(title: str) -> list[str]:
     """Extract core alphanumeric words of the base game title (without edition/symbols)."""
-    base = strip_edition_markers(_clean_search_query(title)).lower()
+    base = strip_edition_markers(_clean_search_query(_normalize_match_numbers(title))).lower()
     tokens = _WORD_RE.findall(base)
     meaningful = [t for t in tokens if t not in _STOPWORDS]
     return meaningful if meaningful else tokens
@@ -253,7 +249,7 @@ def _titles_match_game(xbox_title: str, listing_title: str) -> bool:
     if not game_tokens:
         return False
 
-    listing_clean = _clean_search_query(listing_title).lower()
+    listing_clean = _clean_search_query(_normalize_match_numbers(listing_title)).lower()
     listing_tokens = set(_WORD_RE.findall(listing_clean))
 
     if not all(tok in listing_tokens for tok in game_tokens):
@@ -334,22 +330,22 @@ def _check_title_identity_and_blacklist(
     if not title_norm:
         return False, "empty_title"
 
-    if _OTHER_PLATFORM_TITLE_RE.search(title_norm):
+    title_minus_game = _normalize_match_numbers(title_norm)
+    for tok in _core_title_tokens(xbox_title):
+        title_minus_game = re.sub(rf"\b{re.escape(tok)}\b", " ", title_minus_game, flags=re.IGNORECASE)
+
+    if _OTHER_PLATFORM_TITLE_RE.search(title_minus_game):
         reason = "competing_platform_in_title" if _XBOX_PLATFORM_RE.search(title_norm) else "non_xbox_platform"
         return False, reason
 
     if _STRICT_TITLE_REJECT_RE.search(title_norm):
         return False, "rejected_title_keyword"
 
-    title_minus_game = title_norm
-    for tok in _core_title_tokens(xbox_title):
-        title_minus_game = re.sub(rf"\b{re.escape(tok)}\b", " ", title_minus_game, flags=re.IGNORECASE)
     if _BARE_HOME_RE.search(title_minus_game):
         return False, "rejected_home_keyword"
 
-    title_without_negated_vpn = _NEGATED_SAFE_PHRASES_RE.sub(" ", title_norm)
-    if re.search(r"\b(?:vpn|впн)\b", title_without_negated_vpn, flags=re.IGNORECASE):
-        return False, "rejected_vpn_in_title"
+    # VPN/region keywords (Argentina, Turkey, VPN, etc.) in title are allowed:
+    # all 25-digit Xbox keys compete directly in Plati.market's cheapest-first ranking.
 
     if not _XBOX_PLATFORM_RE.search(title_norm):
         return False, "missing_xbox_platform_signal"
@@ -376,7 +372,7 @@ def is_valid_xbox_key_listing(
 ) -> tuple[bool, Optional[str]]:
     """
     Apply strict filtering rules to decide if a Plati/Digiseller listing is a
-    genuine US/Global 25-digit Xbox digital key matching the target game & edition.
+    genuine 25-digit Xbox digital key (any region/VPN) matching the target game & edition.
 
     Returns:
         ``(True, None)`` if valid, else ``(False, rejection_reason)``.
@@ -400,17 +396,9 @@ def is_valid_xbox_key_listing(
             return False, "rejected_description_keyword"
         desc_without_negations = _NEGATED_SAFE_PHRASES_RE.sub(" ", desc_norm)
         if _BARE_ACCOUNT_RE.search(desc_without_negations):
-            return False, "rejected_account_or_vpn_in_description"
-        if _VPN_TOKEN_RE.search(desc_without_negations):
-            # Russian buyers legitimately need a US VPN to redeem US 25-digit Xbox keys
-            desc_us_checked = _NEGATED_US_REGION_RE.sub(" ", desc_norm)
-            has_us_region = bool(_US_REGION_RE.search(desc_us_checked))
-            has_25_digit_key = bool(
-                _TWENTY_FIVE_DIGIT_RE.search(combined_text)
-                and _KEY_WORD_RE.search(combined_text)
-            )
-            if not (has_us_region and has_25_digit_key):
-                return False, "rejected_account_or_vpn_in_description"
+            return False, "rejected_account_in_description"
+        # VPN/region mentions in description are allowed: Argentina/Turkey/Global VPN keys
+        # are genuine 25-digit Xbox keys competing directly on Plati.market.
 
     if not _DIGITAL_KEY_SIGNAL_RE.search(combined_text):
         return False, "missing_digital_key_signal"

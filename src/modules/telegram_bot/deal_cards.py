@@ -30,7 +30,7 @@ from sqlalchemy import select
 from src.core.config import settings
 from src.core.exceptions import DigisellerAPIError, PanicStopError
 from src.core.pricing import calculate_min_sell_price, calculate_net_profit
-from src.core.schemas import ListingPauseAlert, XboxGameData, XboxGameInfo
+from src.core.schemas import CompetitorListing, ListingPauseAlert, XboxGameData, XboxGameInfo
 from src.db.models import DigisellerListing, MarketOpportunity, OpportunityStatus, XboxGame
 from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.digiseller_client.listing_generator import (
@@ -250,11 +250,16 @@ def format_deal_card(
     game: XboxGame | XboxGameInfo,
     *,
     now: Optional[datetime] = None,
+    top_competitors: Optional[list[CompetitorListing]] = None,
 ) -> str:
     """
     Format an arbitrage Deal Card showing Xbox cost, UTC sale countdown,
     effective funding rate, net cost, Plati competitor stats, suggested sell
     price, and expected net profit after 5% WMT/Digiseller fees.
+
+    ``top_competitors`` is an optional ordered list (cheapest first) of the top
+    3 valid Plati Xbox key competitors so the admin can verify the full price
+    ladder before publishing.
     """
     now_utc = ensure_utc(now) or datetime.now(tz=timezone.utc)
     title = getattr(game, "title", "Unknown Xbox Game")
@@ -291,6 +296,26 @@ def format_deal_card(
             total_fee_pct=settings.total_fee_decimal,
         )
 
+    # Build top-3 competitor price ladder for admin verification
+    resolved_competitors = (
+        top_competitors
+        if top_competitors is not None
+        else getattr(opportunity, "_top_competitors", None)
+    )
+    if resolved_competitors:
+        ladder_parts = []
+        for rank, comp in enumerate(resolved_competitors[:3], start=1):
+            comp_price = _d2(comp.price_usd)
+            if rank == 1:
+                seller = (comp.seller_name or "").strip() or "?"
+                sales = int(comp.sales_count or 0)
+                ladder_parts.append(f"#{rank}: ${comp_price:.2f} ({seller}, {sales} sales)")
+            else:
+                ladder_parts.append(f"#{rank}: ${comp_price:.2f}")
+        competitors_line = " | ".join(ladder_parts)
+    else:
+        competitors_line = f"${competitor_price:.2f} | Sales Count: {sales_count}"
+
     fee_label = _format_fee_pct_label(settings.total_fee_decimal)
     mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
     opp_label = f"#{opportunity.id}" if opportunity.id is not None else ""
@@ -313,7 +338,7 @@ def format_deal_card(
         f"💵 Xbox US Price: {price_line}\n"
         f"⏰ Sale End UTC: {sale_countdown}\n"
         f"💳 Effective Funding Rate: {_format_rate_str(funding_rate)} | Your Net Cost: ${net_cost_usd:.2f}\n"
-        f"🏷 Lowest Plati Key: ${competitor_price:.2f} | Sales Count: {sales_count}\n"
+        f"🏷 Top Plati Competitors: {competitors_line}\n"
         f"💰 Suggested Sell Price: ${suggested_sell:.2f}\n"
         f"📈 Expected Net Profit: ${expected_profit:.2f} (after {fee_label}% WMT/Digiseller fees)\n\n"
         f"🔗 Inspection Links | روابط الفحص اليدوي:\n"
@@ -328,6 +353,7 @@ async def send_deal_card(
     *,
     chat_id: Optional[int] = None,
     now: Optional[datetime] = None,
+    top_competitors: Optional[list[CompetitorListing]] = None,
 ) -> Any:
     """Send an inline-keyboard Deal Approval Card to the admin on Telegram."""
     target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
@@ -335,7 +361,7 @@ async def send_deal_card(
         logger.warning("Skipping send_deal_card: TELEGRAM_ADMIN_ID is not configured.")
         return None
 
-    text = format_deal_card(opportunity, game, now=now)
+    text = format_deal_card(opportunity, game, now=now, top_competitors=top_competitors)
     keyboard = build_deal_card_keyboard(int(opportunity.id))
     if settings.DRY_RUN:
         logger.info(

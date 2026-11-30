@@ -279,7 +279,13 @@ async def run_local_scan(
                     )
                     if opp is not None and opp.status == OpportunityStatus.pending_approval.value:
                         try:
-                            await send_deal_card(bot_inst, opp, game, chat_id=target_admin)
+                            await send_deal_card(
+                                bot_inst,
+                                opp,
+                                game,
+                                chat_id=target_admin,
+                                top_competitors=event_data.get("top_competitors"),
+                            )
                             if opp.id is not None:
                                 sent_opp_ids.add(int(opp.id))
                             sent_cards += 1
@@ -355,11 +361,18 @@ async def run_local_scan(
                     await session.scalars(select(XboxGame).where(XboxGame.product_id.in_(pids)))
                 ).all()
                 games_map = {row.product_id: row for row in rows}
+            top_comps_map = getattr(scan_result, "top_competitors_by_pid", None) or {}
             for opp in unsent_opps:
                 game_row = games_map.get(opp.xbox_product_id)
                 if game_row is None:
                     continue
-                await send_deal_card(bot_inst, opp, game_row, chat_id=target_admin)
+                await send_deal_card(
+                    bot_inst,
+                    opp,
+                    game_row,
+                    chat_id=target_admin,
+                    top_competitors=top_comps_map.get(opp.xbox_product_id),
+                )
                 if opp.id is not None:
                     sent_opp_ids.add(int(opp.id))
                 sent_cards += 1

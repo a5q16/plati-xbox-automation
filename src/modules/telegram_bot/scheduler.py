@@ -306,12 +306,14 @@ class BotScheduler:
                     self._notified_opp_signatures[cache_key] = sig
                     continue
 
+            top_comps_map = getattr(scan_result, "top_competitors_by_pid", None) or {}
             await send_deal_card(
                 self._bot,
                 opp,
                 game,
                 chat_id=target_admin,
                 now=now,
+                top_competitors=top_comps_map.get(opp.xbox_product_id),
             )
             async with self._session_factory() as session:
                 notified_row = await session.get(SystemSetting, setting_key)

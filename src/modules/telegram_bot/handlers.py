@@ -1977,11 +1977,18 @@ async def cmd_scan(
 
         sent_cards = 0
         if bot_obj is not None:
+            top_comps_map = getattr(scan_result, "top_competitors_by_pid", None) or {}
             for opp in pending_opps:
                 game = games_by_pid.get(opp.xbox_product_id)
                 if game is None:
                     continue
-                await send_deal_card(bot_obj, opp, game, chat_id=target_chat_id)
+                await send_deal_card(
+                    bot_obj,
+                    opp,
+                    game,
+                    chat_id=target_chat_id,
+                    top_competitors=top_comps_map.get(opp.xbox_product_id),
+                )
                 sent_cards += 1
 
         raw_elapsed = getattr(scan_result, "elapsed_seconds", None)

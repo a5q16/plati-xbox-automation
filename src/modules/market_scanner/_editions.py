@@ -88,7 +88,7 @@ _EDITION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Anniversary",
         re.compile(
-            r"(?:\banniversary\s+edition\b|\bюбилейн\w*\s+издани\w*)",
+            r"(?:\banniversary(?:\s+edition)?\b|\bюбилейн\w*(?:\s+издани\w*)?)",
             re.IGNORECASE,
         ),
     ),
