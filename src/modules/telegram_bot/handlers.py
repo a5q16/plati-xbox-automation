@@ -547,7 +547,7 @@ async def cmd_start_or_help(
         f"• /update_balance <account_id> <balance_usd> — Update balance after top-up | تحديث الرصيد\n"
         f"• /refill_plan — Calculate smallest gift card top-up to drain dust accounts | خطة تصفير الرصيد المتبقي\n"
         f"• /retire_acc <account_id> — Retire/disable an MS account manually | إيقاف وتقاعد الحساب\n"
-        f"• /scan — Run immediate market scan & send deal cards | فحص السوق الآن\n"
+        f"• /scan [refresh] — Run immediate market scan (add 'refresh' to re-fetch Xbox Store) | فحص السوق الآن\n"
         f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
         f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
@@ -1836,12 +1836,15 @@ async def cmd_resume(
 
 async def cmd_scan(
     message: Message,
+    command: Optional[CommandObject] = None,
     bot: Any = None,
     session_factory: Optional[SessionFactory] = None,
     scanner_service: Optional[ScannerService] = None,
     digiseller_client: Optional[DigisellerClient] = None,
 ) -> None:
-    """/scan: trigger one bounded ScannerService cycle guarded by SCAN_LOCK_UNTIL and send Deal Cards."""
+    """/scan [refresh]: trigger one bounded ScannerService cycle guarded by SCAN_LOCK_UNTIL and send Deal Cards."""
+    args_text = _extract_command_args(message, command)
+    force_refresh = "refresh" in args_text.lower().split()
     sf = _resolve_session_factory(session_factory)
     bot_obj = bot or message.bot
     target_chat_id = (
@@ -1864,14 +1867,19 @@ async def cmd_scan(
 
     token = _scan_lease_held.set(True)
     try:
-        await message.answer("🔍 جاري فحص أسرع 12 عرضاً جديداً في السوق (15–20 ثانية)...")
+        await message.answer("🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)...")
 
         async def _execute_scan() -> tuple[Any, list[Any], dict[str, XboxGame]]:
             async with sf() as session:
                 if await is_panic_stopped(session):
                     return None, [], {}
                 async with resolve_scanner_service(scanner_service) as scanner:
-                    res = await scanner.run_scan_cycle(session)
+                    if force_refresh:
+                        res = await scanner.run_scan_cycle(
+                            session, force_refresh_catalog=True
+                        )
+                    else:
+                        res = await scanner.run_scan_cycle(session)
                 if res.panic_stopped or res.busy:
                     return res, [], {}
                 pending = [

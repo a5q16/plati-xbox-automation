@@ -11,6 +11,7 @@ base games.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -534,8 +535,8 @@ class XboxCatalogClient:
         *,
         max_items_per_list: int = 200,
         batch_size: int = 20,
-        max_concurrency: int = 4,
-        min_delay_s: float = 0.2,
+        max_concurrency: int = 8,
+        min_delay_s: float = 0.05,
         max_retries: int = 3,
         base_backoff_s: float = 0.5,
     ) -> None:
@@ -656,16 +657,27 @@ class XboxCatalogClient:
         if not unique_ids:
             return []
 
+        chunks = [
+            unique_ids[idx : idx + self._batch_size]
+            for idx in range(0, len(unique_ids), self._batch_size)
+        ]
+        responses = await asyncio.gather(
+            *(
+                self._http.get(
+                    DISPLAYCATALOG_URL,
+                    params={
+                        "bigIds": ",".join(chunk),
+                        "market": "US",
+                        "languages": "en-US",
+                        "MS-CV": DEFAULT_MS_CV,
+                    },
+                )
+                for chunk in chunks
+            )
+        )
+
         games: list[XboxGameData] = []
-        for idx in range(0, len(unique_ids), self._batch_size):
-            chunk = unique_ids[idx : idx + self._batch_size]
-            params = {
-                "bigIds": ",".join(chunk),
-                "market": "US",
-                "languages": "en-US",
-                "MS-CV": DEFAULT_MS_CV,
-            }
-            response = await self._http.get(DISPLAYCATALOG_URL, params=params)
+        for response in responses:
             payload = response.json()
             products = payload.get("Products") or []
 
@@ -681,8 +693,10 @@ class XboxCatalogClient:
         Fetch Xbox US Deals and Top Paid lists, hydrate via DisplayCatalog,
         and return deduplicated console-giftable paid games.
         """
-        deal_ids = await self.fetch_reco_product_ids("Deal")
-        top_ids = await self.fetch_reco_product_ids("TopPaid")
+        deal_ids, top_ids = await asyncio.gather(
+            self.fetch_reco_product_ids("Deal"),
+            self.fetch_reco_product_ids("TopPaid"),
+        )
         combined_ids = list(dict.fromkeys([*deal_ids, *top_ids]))
 
         games = await self.fetch_products_by_ids(combined_ids)
@@ -782,7 +796,7 @@ async def fetch_deals_and_top_games(
     httpx_client: Optional[httpx.AsyncClient] = None,
     *,
     max_items_per_list: int = 200,
-    min_delay_s: float = 0.2,
+    min_delay_s: float = 0.05,
 ) -> list[XboxGameData]:
     """
     Fetch Xbox US Deals & Top Paid giftable games.

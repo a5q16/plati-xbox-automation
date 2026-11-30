@@ -771,7 +771,7 @@ async def cron_fast(
             analyzer = injected_analyzer
         else:
             assert managed_http is not None
-            analyzer = PlatiAnalyzer(managed_http, max_detail_fetches=15, max_concurrency=8, min_delay_s=0.05)
+            analyzer = PlatiAnalyzer(managed_http)
 
         sched = BotScheduler(
             bot,
@@ -891,12 +891,7 @@ async def cron_scan(
             analyzer = injected_analyzer
         else:
             assert managed_http is not None
-            analyzer = PlatiAnalyzer(
-                managed_http,
-                max_detail_fetches=15,
-                max_concurrency=8,
-                min_delay_s=0.05,
-            )
+            analyzer = PlatiAnalyzer(managed_http)
 
         if injected_scanner is not None:
             scanner = injected_scanner
@@ -906,8 +901,6 @@ async def cron_scan(
                 xbox_catalog=XboxCatalogClient(
                     managed_http,
                     max_items_per_list=scan_limit,
-                    max_concurrency=6,
-                    min_delay_s=0.05,
                 ),
                 plati_analyzer=analyzer,
             )

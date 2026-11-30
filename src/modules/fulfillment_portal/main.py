@@ -82,22 +82,12 @@ def create_app(
 
         if getattr(application.state, "plati_analyzer", None) is None:
             assert managed_http is not None
-            if serverless_scan_limit is not None:
-                application.state.plati_analyzer = PlatiAnalyzer(
-                    managed_http,
-                    max_detail_fetches=15,
-                    max_concurrency=8,
-                    min_delay_s=0.05,
-                )
-            else:
-                application.state.plati_analyzer = PlatiAnalyzer(managed_http)
+            application.state.plati_analyzer = PlatiAnalyzer(managed_http)
 
         if getattr(application.state, "xbox_catalog", None) is None and managed_http is not None:
             application.state.xbox_catalog = XboxCatalogClient(
                 managed_http,
                 max_items_per_list=serverless_scan_limit or 200,
-                max_concurrency=6 if serverless_scan_limit else 4,
-                min_delay_s=0.05 if serverless_scan_limit else 0.2,
             )
 
         if getattr(application.state, "scanner_service", None) is None:
@@ -106,8 +96,6 @@ def create_app(
             xbox_cat = getattr(application.state, "xbox_catalog", None) or XboxCatalogClient(
                 managed_http,
                 max_items_per_list=scan_limit,
-                max_concurrency=6 if serverless_scan_limit else 4,
-                min_delay_s=0.05 if serverless_scan_limit else 0.2,
             )
             application.state.scanner_service = ScannerService(
                 xbox_catalog=xbox_cat,

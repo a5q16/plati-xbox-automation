@@ -30,7 +30,7 @@ from typing import Callable, Literal, Optional, Sequence
 
 import httpx
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,8 +60,12 @@ _UNDERCUT_STEP_USD = Decimal("0.10")
 
 SCAN_LOCK_KEY = "SCAN_LOCK_UNTIL"
 SCAN_LOCK_BUSY_MESSAGE = "⏳ فحص السوق قيد التشغيل حالياً، حاول بعد دقيقة..."
+CATALOG_REFRESHED_AT_KEY = "XBOX_CATALOG_REFRESHED_AT"
 DEFAULT_SCAN_LEASE_SECONDS = 90
 DEFAULT_SCAN_TIMEOUT_SECONDS = 40.0
+DEFAULT_CATALOG_CACHE_HOURS = 6
+DEFAULT_MAX_GAMES_PER_CYCLE = 6
+DEFAULT_RECHECK_COOLDOWN_HOURS = 2
 
 # Guards only the sub-millisecond local DB read+write of SCAN_LOCK_UNTIL (never external HTTP)
 _lease_db_mutex = asyncio.Lock()
@@ -547,6 +551,73 @@ class ScannerService:
                 pending_opp = opp
         return False, pending_opp
 
+    async def _load_cached_sale_games(
+        self,
+        session: AsyncSession,
+        *,
+        now_utc: datetime,
+        catalog_cache_hours: int,
+    ) -> Optional[list[XboxGameData]]:
+        """
+        Return active sale games from ``XboxGame`` when the DB catalog cache is
+        fresh (within ``catalog_cache_hours``), or ``None`` when empty/stale.
+        """
+        cache_hours = max(0, int(catalog_cache_hours))
+        if cache_hours <= 0:
+            return None
+
+        cache_cutoff = now_utc - timedelta(hours=cache_hours)
+
+        refreshed_row = await session.get(SystemSetting, CATALOG_REFRESHED_AT_KEY)
+        if refreshed_row is not None and refreshed_row.value.strip():
+            refreshed_at = _parse_scan_lock_until(refreshed_row.value)
+            if refreshed_at is None or refreshed_at < cache_cutoff:
+                return None
+
+        fresh_sale_pid = await session.scalar(
+            select(XboxGame.product_id)
+            .where(
+                XboxGame.is_on_sale.is_(True),
+                or_(XboxGame.sale_end_at.is_(None), XboxGame.sale_end_at > now_utc),
+                XboxGame.last_checked_at.is_not(None),
+                XboxGame.last_checked_at >= cache_cutoff,
+                XboxGame.last_checked_at <= now_utc + timedelta(minutes=5),
+            )
+            .limit(1)
+        )
+        if fresh_sale_pid is None:
+            return None
+
+        cached_rows = (
+            await session.scalars(
+                select(XboxGame).where(
+                    XboxGame.is_on_sale.is_(True),
+                    or_(XboxGame.sale_end_at.is_(None), XboxGame.sale_end_at > now_utc),
+                )
+            )
+        ).all()
+        if not cached_rows:
+            return None
+
+        return [
+            XboxGameData(
+                product_id=row.product_id,
+                title=row.title,
+                edition=row.edition,
+                us_list_price_usd=_round2(Decimal(str(row.us_list_price_usd))),
+                us_sale_price_usd=(
+                    _round2(Decimal(str(row.us_sale_price_usd)))
+                    if row.us_sale_price_usd is not None
+                    else None
+                ),
+                is_on_sale=bool(row.is_on_sale),
+                sale_end_at=_ensure_utc(row.sale_end_at),
+                cover_image_url=row.cover_image_url,
+                is_giftable=True,
+            )
+            for row in cached_rows
+        ]
+
     async def _run_scan_with_timeout(
         self,
         session: AsyncSession,
@@ -555,6 +626,8 @@ class ScannerService:
         now_utc: datetime,
         max_games_per_cycle: int,
         recheck_cooldown_hours: int,
+        catalog_cache_hours: int,
+        force_refresh_catalog: bool,
         timeout_seconds: Optional[float],
     ) -> ScanResult:
         soft_budget = (
@@ -568,6 +641,8 @@ class ScannerService:
             now=now_utc,
             max_games_per_cycle=max_games_per_cycle,
             recheck_cooldown_hours=recheck_cooldown_hours,
+            catalog_cache_hours=catalog_cache_hours,
+            force_refresh_catalog=force_refresh_catalog,
             plati_budget_seconds=soft_budget,
         )
         if timeout_seconds is not None and timeout_seconds > 0:
@@ -580,8 +655,10 @@ class ScannerService:
         *,
         xbox_category_id: Optional[int] = None,
         now: Optional[datetime] = None,
-        max_games_per_cycle: int = 12,
-        recheck_cooldown_hours: int = 2,
+        max_games_per_cycle: int = DEFAULT_MAX_GAMES_PER_CYCLE,
+        recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
+        catalog_cache_hours: int = DEFAULT_CATALOG_CACHE_HOURS,
+        force_refresh_catalog: bool = False,
         timeout_seconds: Optional[float] = DEFAULT_SCAN_TIMEOUT_SECONDS,
     ) -> ScanResult:
         """
@@ -597,6 +674,8 @@ class ScannerService:
                 now_utc=now_utc,
                 max_games_per_cycle=max_games_per_cycle,
                 recheck_cooldown_hours=recheck_cooldown_hours,
+                catalog_cache_hours=catalog_cache_hours,
+                force_refresh_catalog=force_refresh_catalog,
                 timeout_seconds=timeout_seconds,
             )
 
@@ -618,6 +697,8 @@ class ScannerService:
                 now_utc=now_utc,
                 max_games_per_cycle=max_games_per_cycle,
                 recheck_cooldown_hours=recheck_cooldown_hours,
+                catalog_cache_hours=catalog_cache_hours,
+                force_refresh_catalog=force_refresh_catalog,
                 timeout_seconds=timeout_seconds,
             )
         except BaseException:
@@ -638,19 +719,22 @@ class ScannerService:
         *,
         xbox_category_id: Optional[int] = None,
         now: Optional[datetime] = None,
-        max_games_per_cycle: int = 12,
-        recheck_cooldown_hours: int = 2,
+        max_games_per_cycle: int = DEFAULT_MAX_GAMES_PER_CYCLE,
+        recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
+        catalog_cache_hours: int = DEFAULT_CATALOG_CACHE_HOURS,
+        force_refresh_catalog: bool = False,
         plati_budget_seconds: Optional[float] = None,
     ) -> ScanResult:
         """
         Internal scan cycle implementation:
           1. Abort immediately if PANIC_STOP is active.
-          2. Fetch giftable Xbox US games and load read-only account/state snapshots.
+          2. Reuse fresh 6-hour ``XboxGame`` DB sale cache when available (unless
+             ``force_refresh_catalog=True``), otherwise fetch giftable Xbox US games.
           3. Filter out active listings, skipped opportunities, and games recently checked
              within ``recheck_cooldown_hours``, sort remaining candidates by discount %
              descending, and slice to ``max_games_per_cycle``.
           4. Fetch Plati key competitors via HTTP for the bounded slice (zero DB writes).
-          5. Persist ``XboxGame`` upserts, run Expiry & Margin Guard, and stage
+          5. Persist ``XboxGame`` upserts/timestamps, run Expiry & Margin Guard, and stage
              ``MarketOpportunity`` rows in a single short DB write phase.
         """
         now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
@@ -664,8 +748,26 @@ class ScannerService:
                 "DRY_RUN=True: staging pending_approval opportunities in DB only; no live listings altered"
             )
 
-        # Phase 1: External HTTP fetch #1 (Xbox US catalog) — no write lock held
-        games = await self._xbox_catalog.fetch_deals_and_top_games()
+        # Phase 1: Reuse 6h XboxGame DB cache or fetch live Xbox US catalog (zero write lock held)
+        games: list[XboxGameData] = []
+        used_catalog_cache = False
+        if not force_refresh_catalog:
+            cached_games = await self._load_cached_sale_games(
+                session,
+                now_utc=now_utc,
+                catalog_cache_hours=catalog_cache_hours,
+            )
+            if cached_games is not None:
+                games = cached_games
+                used_catalog_cache = True
+                logger.info(
+                    "Reusing {count} cached active sale games from XboxGame DB cache (<={hours}h)",
+                    count=len(games),
+                    hours=catalog_cache_hours,
+                )
+
+        if not used_catalog_cache:
+            games = await self._xbox_catalog.fetch_deals_and_top_games()
 
         # Phase 2: Read-only DB queries (SELECT only — zero writes)
         accounts = (
@@ -731,7 +833,7 @@ class ScannerService:
         fetched_candidates: list[
             tuple[XboxGameInfo, Optional[MarketOpportunity], list[CompetitorListing]]
         ] = []
-        checked_pids: set[str] = set(active_listing_pids)
+        plati_checked_pids: set[str] = set()
         plati_deadline = (
             time.monotonic() + plati_budget_seconds
             if plati_budget_seconds is not None and plati_budget_seconds > 0
@@ -752,15 +854,33 @@ class ScannerService:
                 edition=game.edition,
                 category_id=xbox_category_id,
             )
-            checked_pids.add(game.product_id)
+            plati_checked_pids.add(game.product_id)
             if not competitors:
                 continue
             fetched_candidates.append((game, pending_opp, competitors))
 
         # Phase 4: Short DB write transaction (milliseconds, zero external HTTP calls)
-        upserted_count = await upsert_xbox_games(
-            session, games, now=now_utc, checked_product_ids=checked_pids
-        )
+        if used_catalog_cache:
+            upserted_count = 0
+            for pid in plati_checked_pids:
+                cached_game = existing_games_by_pid.get(pid)
+                if cached_game is not None:
+                    cached_game.last_checked_at = now_utc
+        else:
+            checked_pids = set(active_listing_pids) | plati_checked_pids
+            upserted_count = await upsert_xbox_games(
+                session, games, now=now_utc, checked_product_ids=checked_pids
+            )
+            if games:
+                refreshed_row = await session.get(SystemSetting, CATALOG_REFRESHED_AT_KEY)
+                if refreshed_row is None:
+                    session.add(
+                        SystemSetting(
+                            key=CATALOG_REFRESHED_AT_KEY, value=now_utc.isoformat()
+                        )
+                    )
+                else:
+                    refreshed_row.value = now_utc.isoformat()
         listings_to_pause = await check_expiry_and_profit_guard(
             session,
             accounts,
@@ -862,8 +982,10 @@ async def run_scan_cycle(
     xbox_category_id: Optional[int] = None,
     *,
     min_competitor_sales: int = 5,
-    max_games_per_cycle: int = 12,
-    recheck_cooldown_hours: int = 2,
+    max_games_per_cycle: int = DEFAULT_MAX_GAMES_PER_CYCLE,
+    recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
+    catalog_cache_hours: int = DEFAULT_CATALOG_CACHE_HOURS,
+    force_refresh_catalog: bool = False,
 ) -> ScanResult:
     """Convenience entrypoint wiring XboxCatalogClient + PlatiAnalyzer + ScannerService."""
     service = ScannerService(
@@ -876,4 +998,6 @@ async def run_scan_cycle(
         xbox_category_id=xbox_category_id,
         max_games_per_cycle=max_games_per_cycle,
         recheck_cooldown_hours=recheck_cooldown_hours,
+        catalog_cache_hours=catalog_cache_hours,
+        force_refresh_catalog=force_refresh_catalog,
     )

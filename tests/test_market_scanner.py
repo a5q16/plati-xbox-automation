@@ -617,17 +617,17 @@ class TestPlatiAnalyzer:
         search_payload = {
             "retval": 0,
             "products": [
-                {"id": 1001, "name": "Elden Ring Покупка на аккаунт Турция", "id_seller": 11},
-                {"id": 1002, "name": "Elden Ring Xbox Key Argentina", "id_seller": 12},
-                {"id": 1003, "name": "Elden Ring Shared Account", "id_seller": 13},
-                {"id": 1004, "name": "Elden Ring Deluxe Edition Xbox Series X|S Key", "id_seller": 14},
-                {"id": 1005, "name": "Elden Ring Xbox Series X|S Key (US)", "id_seller": 15},
-                {"id": 1006, "name": "Elden Ring Xbox One / Series X|S Ключ 25 US", "id_seller": 16},
-                {"id": 1007, "name": "Elden Ring Xbox Series X|S Key", "id_seller": 17},  # sneaky desc
-                {"id": 1008, "name": "Elden Ring Xbox Series X|S Digital Key Global", "id_seller": 18},
-                {"id": 1009, "name": "Elden Ring Xbox Series X|S Key US", "id_seller": 19},
-                {"id": 1010, "name": "Elden Ring Xbox Series X|S Key USA", "id_seller": 20},
-                {"id": 1011, "name": "Elden Ring Xbox Series X|S Key (25)", "id_seller": 21},
+                {"id": 1001, "name": "Elden Ring Покупка на аккаунт Турция", "id_seller": 11, "price_usd": "10.00"},
+                {"id": 1002, "name": "Elden Ring Xbox Key Argentina", "id_seller": 12, "price_usd": "11.00"},
+                {"id": 1003, "name": "Elden Ring Shared Account", "id_seller": 13, "price_usd": "12.00"},
+                {"id": 1004, "name": "Elden Ring Deluxe Edition Xbox Series X|S Key", "id_seller": 14, "price_usd": "13.00"},
+                {"id": 1005, "name": "Elden Ring Xbox Series X|S Key (US)", "id_seller": 15, "price_usd": "42.50"},
+                {"id": 1006, "name": "Elden Ring Xbox One / Series X|S Ключ 25 US", "id_seller": 16, "price_usd": "38.90"},
+                {"id": 1007, "name": "Elden Ring Xbox Series X|S Key", "id_seller": 17, "price_usd": "15.00"},  # sneaky desc
+                {"id": 1008, "name": "Elden Ring Xbox Series X|S Digital Key Global", "id_seller": 18, "price_usd": "41.00"},
+                {"id": 1009, "name": "Elden Ring Xbox Series X|S Key US", "id_seller": 19, "price_usd": "39.50"},
+                {"id": 1010, "name": "Elden Ring Xbox Series X|S Key USA", "id_seller": 20, "price_usd": "44.00"},
+                {"id": 1011, "name": "Elden Ring Xbox Series X|S Key (25)", "id_seller": 21, "price_usd": "46.00"},
             ],
         }
 
@@ -709,16 +709,16 @@ class TestPlatiAnalyzer:
             results = await analyzer.find_key_competitors("Elden Ring", edition="Standard")
 
         # Account/Argentina/Shared/Wrong-Edition were skipped BEFORE fetching /data!
-        assert set(fetched_ids) == {1005, 1006, 1007, 1008, 1009, 1010, 1011}
+        # Early-exit stops immediately after 3 valid keys (1006, 1009, 1008) after rejecting sneaky 1007,
+        # never fetching expensive 1005, 1010, or 1011.
+        assert set(fetched_ids) == {1007, 1006, 1009, 1008}
         # Sneaky 1007 ($15) was rejected after inspecting /data.info!
-        assert len(results) == 5
-        assert [r.product_id for r in results] == [1006, 1009, 1008, 1005, 1010]
+        assert len(results) == 3
+        assert [r.product_id for r in results] == [1006, 1009, 1008]
         assert [r.price_usd for r in results] == [
             Decimal("38.90"),
             Decimal("39.50"),
             Decimal("41.00"),
-            Decimal("42.50"),
-            Decimal("44.00"),
         ]
         assert results[0].seller_name == "SellerB"
         assert results[0].sales_count == 40
@@ -1406,7 +1406,7 @@ async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_fil
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
-        assert analyzer._max_detail_fetches == 30
+        assert analyzer._max_detail_fetches == 8
         listings = await analyzer.find_key_competitors("Halo Infinite Standard Edition", edition="Standard Edition")
 
     assert len(captured_params) == 1
@@ -1416,7 +1416,7 @@ async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_fil
     assert 4099 not in fetched_detail_ids
     assert 4098 not in fetched_detail_ids
     assert fetched_detail_ids[0] == 4001
-    assert len(fetched_detail_ids) <= 30
+    assert len(fetched_detail_ids) == 3
     assert listings
     assert listings[0].product_id == 4001
     assert listings[0].price_usd == Decimal("7.50")
@@ -1663,7 +1663,7 @@ async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp
         lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
         assert lock_row is not None and lock_row.value == ""
 
-    assert msg1_replies[0] == "🔍 جاري فحص أسرع 12 عرضاً جديداً في السوق (15–20 ثانية)..."
+    assert msg1_replies[0] == "🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)..."
     assert any("Market Scan Complete" in r for r in msg1_replies)
 
     # Also test two direct ScannerService.run_scan_cycle calls racing concurrently
@@ -1773,7 +1773,7 @@ async def test_scan_lease_self_heals_after_expiry_and_clears_on_timeout(
 
     await handlers_mod.cmd_scan(msg, session_factory=session_factory, scanner_service=mock_scanner)  # type: ignore[arg-type]
     mock_scanner.run_scan_cycle.assert_awaited_once()
-    assert replies[0] == "🔍 جاري فحص أسرع 12 عرضاً جديداً في السوق (15–20 ثانية)..."
+    assert replies[0] == "🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)..."
     assert any("Market Scan Complete" in r for r in replies)
 
     async with session_factory() as session:
@@ -1889,9 +1889,13 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
         make_dc_product(product_id="9NDISC70PCT0", title="Great Deal 70", list_price=15.00, msrp=50.00),
     ]
 
+    xbox_calls = 0
+
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal xbox_calls
         url_str = str(request.url)
         if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+            xbox_calls += 1
             return httpx.Response(
                 200,
                 json={"Items": [{"Id": p["ProductId"]} for p in dc_products]},
@@ -1915,17 +1919,22 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
             return []
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        # Cycle 1: max_games_per_cycle=3 -> skips 90% (cooldown), picks top 3 by discount: 80%, 70%, 60%
+        # Cycle 1: force_refresh_catalog=True, max_games_per_cycle=3 -> skips 90% (cooldown), picks 80%, 70%, 60%
         svc1 = ScannerService(
             xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
             plati_analyzer=RecordingAnalyzer(http_client, checked_titles_run1),
         )
         async with db() as session:
             res1 = await svc1.run_scan_cycle(
-                session, now=now, max_games_per_cycle=3, recheck_cooldown_hours=2
+                session,
+                now=now,
+                max_games_per_cycle=3,
+                recheck_cooldown_hours=2,
+                force_refresh_catalog=True,
             )
             await session.commit()
 
+        assert xbox_calls == 1
         assert res1.games_scanned == 6
         assert checked_titles_run1 == ["Mega Deal 80", "Great Deal 70", "Stale Checked Game"]
 
@@ -1936,7 +1945,7 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
             assert g_50 is not None and g_50.last_checked_at is None
             assert g_80 is not None and g_80.last_checked_at is not None
 
-        # Cycle 2 (30 mins later): 80%, 70%, 60%, 90% are all on 2h cooldown -> picks remaining 50%, 20%
+        # Cycle 2 (30 mins later): reuses 6h DB catalog cache (zero Xbox HTTP calls!) and picks 50%, 20%
         svc2 = ScannerService(
             xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
             plati_analyzer=RecordingAnalyzer(http_client, checked_titles_run2),
@@ -1950,4 +1959,281 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
             )
             await session.commit()
 
+        assert xbox_calls == 1
         assert checked_titles_run2 == ["Half Off 50", "Small Discount 20"]
+
+
+@pytest.mark.asyncio
+async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_defaults():
+    """
+    Verify fast client defaults (`max_detail_fetches=8`, `max_concurrency=8`, `min_delay_s=0.05`)
+    and immediate early-exit in `find_key_competitors` as soon as 3 valid digital key
+    competitors are confirmed in ascending `price_usd` order.
+    """
+    async with httpx.AsyncClient() as plain_client:
+        default_plati = PlatiAnalyzer(plain_client)
+        assert default_plati._search_rows == 100
+        assert default_plati._max_detail_fetches == 8
+        assert default_plati._http._semaphore._value == 8
+        assert default_plati._http._min_delay_s == 0.05
+
+        default_xbox = XboxCatalogClient(plain_client)
+        assert default_xbox._http._semaphore._value == 8
+        assert default_xbox._http._min_delay_s == 0.05
+
+    # Case 1: Top 3 cheapest candidates are all valid -> exactly 3 /data fetches, breaks immediately
+    seller_suffixes = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"]
+    search_items = [
+        {
+            "id": 9100 + i,
+            "name": f"Starfield Xbox Series X|S Key ({seller_suffixes[i]})",
+            "id_seller": 500 + i,
+            "price_usd": f"{20.0 + i:.2f}",
+            "is_available": 1,
+        }
+        for i in range(8)
+    ]
+    fetched_case1: list[int] = []
+
+    def handler_case1(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path.endswith("/api/search.ashx"):
+            return httpx.Response(200, json={"products": list(reversed(search_items))})
+        if "/api/products/" in path and path.endswith("/data"):
+            pid = int(path.split("/")[-2])
+            fetched_case1.append(pid)
+            idx = pid - 9100
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=pid,
+                    name=f"Starfield Xbox Series X|S Key ({seller_suffixes[idx]})",
+                    price_usd=f"{20.0 + idx:.2f}",
+                    sells=20 - idx,
+                    seller_id=500 + idx,
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_case1)) as http_client:
+        analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
+        results, stats = await analyzer.find_key_competitors_with_stats(
+            "Starfield", edition="Standard"
+        )
+
+    assert len(results) == 3
+    assert [r.product_id for r in results] == [9100, 9101, 9102]
+    assert fetched_case1 == [9100, 9101, 9102]
+    assert stats.detail_fetched == 3
+    assert stats.valid_total == 3
+
+    # Case 2: Cheapest candidate has sneaky account-activation description -> rejected,
+    # continues to 4th candidate and breaks immediately once 3 valid keys are confirmed.
+    fetched_case2: list[int] = []
+
+    def handler_case2(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path.endswith("/api/search.ashx"):
+            return httpx.Response(200, json={"products": list(reversed(search_items))})
+        if "/api/products/" in path and path.endswith("/data"):
+            pid = int(path.split("/")[-2])
+            fetched_case2.append(pid)
+            idx = pid - 9100
+            info = (
+                "Покупка на ваш аккаунт Xbox с заходом!"
+                if pid == 9100
+                else "<attention>Official 25-digit Xbox digital key.</attention>"
+            )
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=pid,
+                    name=f"Starfield Xbox Series X|S Key ({seller_suffixes[idx]})",
+                    price_usd=f"{20.0 + idx:.2f}",
+                    sells=20 - idx,
+                    seller_id=500 + idx,
+                    info=info,
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_case2)) as http_client:
+        analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
+        results2, stats2 = await analyzer.find_key_competitors_with_stats(
+            "Starfield", edition="Standard"
+        )
+
+    assert len(results2) == 3
+    assert [r.product_id for r in results2] == [9101, 9102, 9103]
+    assert fetched_case2 == [9100, 9101, 9102, 9103]
+    assert stats2.detail_fetched == 4
+    assert stats2.detail_rejected == 1
+    assert stats2.valid_total == 3
+
+
+@pytest.mark.asyncio
+async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
+    db, monkeypatch
+):
+    """
+    Verify:
+      1. Default `max_games_per_cycle=6` slices cached sale games to 6 per cycle.
+      2. When `XboxGame` has fresh active sale rows (`last_checked_at >= now - 6h`),
+         `run_scan_cycle` skips `xbox_catalog.fetch_deals_and_top_games()` and loads
+         sale candidates directly from DB.
+      3. Once 6 hours elapse (or `force_refresh_catalog=True` via `/scan refresh`),
+         `xbox_catalog.fetch_deals_and_top_games()` is invoked again.
+      4. Plain `/scan` emits the updated Arabic status message and uses cached mode,
+         while `/scan refresh` passes `force_refresh_catalog=True`.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from sqlalchemy import update
+    from src.modules.market_scanner.scanner_service import ScanResult
+    from src.modules.telegram_bot.bot import create_bot_and_dispatcher
+    from tests.test_telegram_deals_scheduler import (
+        ADMIN_ID,
+        RecordingBot,
+        make_message_update,
+    )
+
+    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Seed 8 active sale games in DB: 1 checked 1h ago (cache anchor, on 2h cooldown),
+    # 7 unchecked (`last_checked_at=None`) with discounts 80%..20%.
+    async with db() as session:
+        session.add(
+            XboxGame(
+                product_id="9NCACHEANCH1",
+                title="Anchor Checked Sale",
+                edition="Standard",
+                us_list_price_usd=100.00,
+                us_sale_price_usd=50.00,
+                is_on_sale=True,
+                last_checked_at=now - timedelta(hours=1),
+            )
+        )
+        unchecked_pids: list[str] = []
+        for i in range(7):
+            disc = 80 - i * 10
+            pid = f"9NCACHED000{i}"
+            unchecked_pids.append(pid)
+            session.add(
+                XboxGame(
+                    product_id=pid,
+                    title=f"Cached Sale Game {disc}",
+                    edition="Standard",
+                    us_list_price_usd=100.00,
+                    us_sale_price_usd=float(100 - disc),
+                    is_on_sale=True,
+                )
+            )
+        await session.flush()
+        await session.execute(
+            update(XboxGame)
+            .where(XboxGame.product_id.in_(unchecked_pids))
+            .values(last_checked_at=None)
+        )
+        await session.commit()
+
+    catalog_fetches = 0
+    plati_checked: list[str] = []
+
+    class CountingCatalog(XboxCatalogClient):
+        async def fetch_deals_and_top_games(self):  # type: ignore[override]
+            nonlocal catalog_fetches
+            catalog_fetches += 1
+            return [
+                parse_displaycatalog_product(
+                    make_dc_product(
+                        product_id="9NLIVEREFR01",
+                        title="Live Refreshed Deal",
+                        list_price=15.00,
+                        msrp=60.00,
+                        end_date=(now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    )
+                )
+            ]  # type: ignore[list-item]
+
+    class RecordingPlati(PlatiAnalyzer):
+        async def find_key_competitors(self, title: str, **_: Any):  # type: ignore[override]
+            plati_checked.append(title)
+            return []
+
+    async with httpx.AsyncClient() as http_client:
+        service = ScannerService(
+            xbox_catalog=CountingCatalog(http_client, min_delay_s=0.0),
+            plati_analyzer=RecordingPlati(http_client, min_delay_s=0.0),
+        )
+
+        # 1. Cache HIT: 0 Xbox Store HTTP calls; slices top 6 unchecked sale games by default
+        async with db() as session:
+            res_cached = await service.run_scan_cycle(session, now=now)
+            await session.commit()
+
+        assert catalog_fetches == 0
+        assert res_cached.games_scanned == 8
+        assert res_cached.games_upserted == 0
+        assert plati_checked == [
+            "Cached Sale Game 80",
+            "Cached Sale Game 70",
+            "Cached Sale Game 60",
+            "Cached Sale Game 50",
+            "Cached Sale Game 40",
+            "Cached Sale Game 30",
+        ]
+
+        # 2. Next run 30m later: still hits DB cache and picks the remaining 7th game (20% off)
+        plati_checked.clear()
+        async with db() as session:
+            await service.run_scan_cycle(session, now=now + timedelta(minutes=30))
+            await session.commit()
+
+        assert catalog_fetches == 0
+        assert plati_checked == ["Cached Sale Game 20"]
+
+        # 3. force_refresh_catalog=True forces live Xbox Store fetch even while cache is fresh
+        plati_checked.clear()
+        async with db() as session:
+            res_forced = await service.run_scan_cycle(
+                session,
+                now=now + timedelta(minutes=45),
+                force_refresh_catalog=True,
+            )
+            await session.commit()
+
+        assert catalog_fetches == 1
+        assert res_forced.games_upserted == 1
+        assert plati_checked == ["Live Refreshed Deal"]
+
+        # 4. After 6 hours expire (`now + 7h`), cache is stale and auto-refreshes from Xbox Store
+        plati_checked.clear()
+        async with db() as session:
+            await service.run_scan_cycle(session, now=now + timedelta(hours=7))
+            await session.commit()
+
+        assert catalog_fetches == 2
+        assert plati_checked == ["Live Refreshed Deal"]
+
+    # 5. Telegram /scan vs /scan refresh integration
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock(
+        return_value=ScanResult(games_scanned=6, games_upserted=0)
+    )
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db,
+        scanner_service=mock_scanner,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_message_update("/scan", update_id=101))  # type: ignore[arg-type]
+    assert bot.sent_payloads[0][1] == "🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)..."
+    assert mock_scanner.run_scan_cycle.await_count == 1
+    assert mock_scanner.run_scan_cycle.await_args.kwargs.get("force_refresh_catalog") in (None, False)
+
+    mock_scanner.run_scan_cycle.reset_mock()
+    await dp.feed_update(bot, make_message_update("/scan refresh", update_id=102))  # type: ignore[arg-type]
+    assert mock_scanner.run_scan_cycle.await_count == 1
+    assert mock_scanner.run_scan_cycle.await_args.kwargs.get("force_refresh_catalog") is True

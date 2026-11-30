@@ -525,10 +525,10 @@ class PlatiAnalyzer:
         httpx_client: httpx.AsyncClient,
         *,
         search_rows: int = 100,
-        max_detail_fetches: int = 30,
+        max_detail_fetches: int = 8,
         top_n: int = 5,
-        max_concurrency: int = 4,
-        min_delay_s: float = 0.2,
+        max_concurrency: int = 8,
+        min_delay_s: float = 0.05,
         max_retries: int = 3,
         base_backoff_s: float = 0.5,
     ) -> None:
@@ -680,64 +680,74 @@ class PlatiAnalyzer:
                     continue
 
             seen_ids.add(pid)
-            est_price = (
-                _extract_price_usd(item)
-                or _to_decimal_2dp(item.get("price"))
-                or Decimal("999999.00")
-            )
+            est_price = _extract_price_usd(item)
+            if est_price is None:
+                est_price = _to_decimal_2dp(item.get("price"))
+            if est_price is None:
+                est_price = Decimal("999999.00")
             prefiltered.append((est_price, pid))
 
         if not prefiltered:
             return [], stats
 
-        # Hydrate the cheapest pre-filtered candidates first so we never miss the lowest price
+        # Hydrate the cheapest pre-filtered candidates first so we never miss the lowest price,
+        # stopping immediately once 3 valid digital key competitors are confirmed.
         prefiltered.sort(key=lambda pair: pair[0])
         candidate_ids = [pid for _, pid in prefiltered[: self._max_detail_fetches]]
 
-        stats.detail_fetched = len(candidate_ids)
-        details_list = await asyncio.gather(
-            *(self._fetch_product_data(pid) for pid in candidate_ids)
-        )
-
         valid_listings: list[CompetitorListing] = []
-        for details in details_list:
-            if details is None:
-                stats.detail_unavailable_or_unparsed += 1
-                continue
+        early_exit_target = 3
+        idx = 0
+        while idx < len(candidate_ids) and len(valid_listings) < early_exit_target:
+            batch_size = early_exit_target - len(valid_listings)
+            batch_ids = candidate_ids[idx : idx + batch_size]
+            idx += len(batch_ids)
+            stats.detail_fetched += len(batch_ids)
 
-            ok, reason = is_valid_xbox_key_listing(
-                xbox_title=game_title,
-                xbox_edition=target_edition,
-                listing_title=details["title"],
-                listing_description=details["description"],
-                seller_id=details["seller_id"],
-                match_edition=match_edition,
+            details_list = await asyncio.gather(
+                *(self._fetch_product_data(pid) for pid in batch_ids)
             )
-            if not ok:
-                stats.detail_rejected += 1
-                stats.rejection_reasons[reason or "detail_rejected"] += 1
-                logger.debug(
-                    "Filtered candidate {pid} ({title}) after /data check: {reason}",
-                    pid=details["product_id"],
-                    title=details["title"],
-                    reason=reason,
-                )
-                continue
 
-            valid_listings.append(
-                CompetitorListing(
-                    product_id=details["product_id"],
-                    title=details["title"],
-                    price_usd=details["price_usd"],
-                    sales_count=details["sales_count"],
-                    positive_reviews=details["positive_reviews"],
-                    seller_name=details["seller_name"],
+            for details in details_list:
+                if details is None:
+                    stats.detail_unavailable_or_unparsed += 1
+                    continue
+
+                ok, reason = is_valid_xbox_key_listing(
+                    xbox_title=game_title,
+                    xbox_edition=target_edition,
+                    listing_title=details["title"],
+                    listing_description=details["description"],
                     seller_id=details["seller_id"],
-                    category_id=details["category_id"],
-                    section_id=details["section_id"],
-                    edition=extract_edition(details["title"]),
+                    match_edition=match_edition,
                 )
-            )
+                if not ok:
+                    stats.detail_rejected += 1
+                    stats.rejection_reasons[reason or "detail_rejected"] += 1
+                    logger.debug(
+                        "Filtered candidate {pid} ({title}) after /data check: {reason}",
+                        pid=details["product_id"],
+                        title=details["title"],
+                        reason=reason,
+                    )
+                    continue
+
+                valid_listings.append(
+                    CompetitorListing(
+                        product_id=details["product_id"],
+                        title=details["title"],
+                        price_usd=details["price_usd"],
+                        sales_count=details["sales_count"],
+                        positive_reviews=details["positive_reviews"],
+                        seller_name=details["seller_name"],
+                        seller_id=details["seller_id"],
+                        category_id=details["category_id"],
+                        section_id=details["section_id"],
+                        edition=extract_edition(details["title"]),
+                    )
+                )
+                if len(valid_listings) >= early_exit_target:
+                    break
 
         stats.valid_total = len(valid_listings)
         valid_listings.sort(key=lambda item: (item.price_usd, -item.sales_count))

@@ -765,7 +765,7 @@ async def test_scan_command_triggers_scanner_and_sends_deal_cards(
     mock_scanner.run_scan_cycle.assert_awaited_once()
     # Immediate feedback + one deal card + one scan summary message
     assert len(bot.sent_payloads) == 3
-    assert "جاري فحص أسرع 12 عرضاً جديداً في السوق" in bot.sent_payloads[0][1]
+    assert "جاري فحص دفعة سريعة من 6 عروض جديدة في السوق" in bot.sent_payloads[0][1]
     _, card_text, card_markup = bot.sent_payloads[1]
     assert "Alan Wake 2" in card_text
     assert "9NSCAN000001" in card_text
