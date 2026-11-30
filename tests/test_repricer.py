@@ -106,7 +106,9 @@ def make_message_update(text: str, *, update_id: int = 1) -> Update:
     )
 
 
-def make_callback_update(data: str, *, update_id: int = 2) -> Update:
+def make_callback_update(
+    data: str, *, update_id: int = 2, message_text: str = "Alert"
+) -> Update:
     return Update(
         update_id=update_id,
         callback_query=CallbackQuery(
@@ -119,7 +121,7 @@ def make_callback_update(data: str, *, update_id: int = 2) -> Update:
                 date=1700000000,
                 chat=Chat(id=ADMIN_ID, type="private"),
                 from_user=User(id=123456, is_bot=True, first_name="Bot"),
-                text="Alert",
+                text=message_text,
             ),
         ),
     )
@@ -1158,58 +1160,127 @@ async def test_auto_sync_matches_xbox_store_upserts_db_reprices_and_flags_unmatc
         )
 
         await dp.feed_update(bot, make_message_update("/auto_sync", update_id=10))  # type: ignore[arg-type]
-        _, report, markup = bot.sent_payloads[-1]
-        assert "Auto-Sync Report" in report
-        assert "Newly synced & tracked: 2" in report
-        assert "Already tracked: 1" in report
-        assert "#5957900" in report
-        assert "BX3M8L83BBRW" in report
-        assert "Xbox US Price: $20.00" in report
-        assert "Stop-Loss Floor: $21.58" in report
-        assert "LMAO_94 @ $27.50" in report
-        assert "$27.48" in report
 
-        assert "#5997931" in report
-        assert "9NFC27TEST01" in report
-        assert "CheapDumper @ $15.00" in report
-        assert "STOP-LOSS" in report
+        # 1. Partner-safe check: /auto_sync MUST NOT auto-insert any DigisellerListing or XboxGame
+        #    and MUST NOT push any price updates!
+        assert updated_price_payloads == []
+        async with db_setup() as session:
+            all_listings = (await session.scalars(select(DigisellerListing))).all()
+            assert [row.digiseller_product_id for row in all_listings] == [500001]
+            assert await session.get(XboxGame, "BX3M8L83BBRW") is None
+            assert await session.get(XboxGame, "9NFC27TEST01") is None
 
-        assert "#6111222" in report
-        assert "Mysterious Unknown Bundle Key" in report
-        assert "Paused Inactive Game" not in report
+        # Verify summary header, per-product interactive review cards, and unmatched panel
+        header_text = bot.sent_payloads[0][1]
+        assert "Auto-Sync Review" in header_text
+        assert "Already tracked: 1" in header_text
+        assert "Matched candidates awaiting approval: 2" in header_text
+        assert "Paused Inactive Game" not in "\n".join(bot.sent_messages)
 
-        assert markup is not None
-        all_buttons = [btn for row in markup.inline_keyboard for btn in row]
-        cb_map = {btn.text: btn.callback_data for btn in all_buttons}
-        assert "⏸️ إيقاف الإعلان مؤقتاً" in cb_map
-        assert cb_map["🙈 Ignore #6111222"] == "autosync_ignore:6111222"
-        assert cb_map["🔍 Review #6111222"] == "autosync_review:6111222"
+        cards_by_pid: dict[int, tuple[str, InlineKeyboardMarkup]] = {}
+        unmatched_payload: tuple[str, InlineKeyboardMarkup] | None = None
+        for _chat_id, text, markup in bot.sent_payloads[1:]:
+            if markup is None:
+                continue
+            if "Candidate #5957900" in text:
+                cards_by_pid[5957900] = (text, markup)
+            elif "Candidate #5997931" in text:
+                cards_by_pid[5997931] = (text, markup)
+            elif "Unmatched Listings" in text:
+                unmatched_payload = (text, markup)
 
-        # Click Review button -> replies with Plati + Xbox search links
+        assert 5957900 in cards_by_pid
+        assert 5997931 in cards_by_pid
+        assert unmatched_payload is not None
+
+        card_595_text, card_595_markup = cards_by_pid[5957900]
+        assert "BX3M8L83BBRW" in card_595_text
+        assert "Xbox US Price: $20.00" in card_595_text
+        assert "Stop-Loss Floor: $21.58" in card_595_text
+        btns_595 = {
+            btn.text: btn.callback_data
+            for row in card_595_markup.inline_keyboard
+            for btn in row
+        }
+        assert btns_595["✅ إعلاني — تفعيل المراقبة"] == "autosync_track:5957900:BX3M8L83BBRW:20.00"
+        assert btns_595["🚫 إعلان الشريك — تجاهل نهائياً"] == "autosync_ignore:5957900"
+
+        card_599_text, card_599_markup = cards_by_pid[5997931]
+        assert "9NFC27TEST01" in card_599_text
+        btns_599 = {
+            btn.text: btn.callback_data
+            for row in card_599_markup.inline_keyboard
+            for btn in row
+        }
+        assert btns_599["✅ إعلاني — تفعيل المراقبة"] == "autosync_track:5997931:9NFC27TEST01:20.00"
+        assert btns_599["🚫 إعلان الشريك — تجاهل نهائياً"] == "autosync_ignore:5997931"
+
+        unmatched_text, unmatched_markup = unmatched_payload
+        assert "#6111222" in unmatched_text
+        assert "Mysterious Unknown Bundle Key" in unmatched_text
+        unmatched_btns = {
+            btn.text: btn.callback_data
+            for row in unmatched_markup.inline_keyboard
+            for btn in row
+        }
+        assert unmatched_btns["🚫 إعلان الشريك — تجاهل نهائياً"] == "autosync_ignore:6111222"
+        assert unmatched_btns["🔍 Review #6111222"] == "autosync_review:6111222"
+
+        # 2. Admin opts in ONLY #5957900 -> inserts XboxGame + DigisellerListing(is_active=True)
+        #    and runs RepricerService exclusively on #5957900
         await dp.feed_update(
-            bot, make_callback_update("autosync_review:6111222", update_id=11)  # type: ignore[arg-type]
+            bot,
+            make_callback_update(  # type: ignore[arg-type]
+                "autosync_track:5957900:BX3M8L83BBRW:20.00",
+                update_id=11,
+                message_text=card_595_text,
+            ),
+        )
+        track_msg = bot.sent_messages[-1]
+        assert "Tracking Enabled" in track_msg
+        assert "#5957900" in track_msg
+        assert "LMAO_94 @ $27.50" in track_msg
+        assert "$27.48" in track_msg
+        assert updated_price_payloads == [[{"product_id": 5957900, "price": 27.48}]]
+
+        # 3. Admin marks #5997931 as partner's listing -> stored in AUTO_SYNC_IGNORED:5997931,
+        #    never inserted into DigisellerListing, never repriced
+        await dp.feed_update(
+            bot,
+            make_callback_update(  # type: ignore[arg-type]
+                "autosync_ignore:5997931",
+                update_id=12,
+                message_text=card_599_text,
+            ),
+        )
+        assert "Partner listing #5997931 permanently ignored" in bot.sent_messages[-1]
+
+        # 4. Click Review & Ignore on unmatched #6111222
+        await dp.feed_update(
+            bot, make_callback_update("autosync_review:6111222", update_id=13)  # type: ignore[arg-type]
         )
         review_msg = bot.sent_messages[-1]
         assert "Review Unmatched Listing #6111222" in review_msg
         assert "https://plati.market/itm/6111222" in review_msg
         assert "https://www.xbox.com/en-US/games/search?q=" in review_msg
 
-        # Click Ignore button -> persists AUTO_SYNC_IGNORED:6111222 and next /auto_sync skips it
         await dp.feed_update(
-            bot, make_callback_update("autosync_ignore:6111222", update_id=12)  # type: ignore[arg-type]
+            bot, make_callback_update("autosync_ignore:6111222", update_id=14)  # type: ignore[arg-type]
         )
-        assert "Listing #6111222 ignored" in bot.sent_messages[-1]
+        assert "Partner listing #6111222 permanently ignored" in bot.sent_messages[-1]
 
-        await dp.feed_update(bot, make_message_update("/auto_sync", update_id=13))  # type: ignore[arg-type]
+        # 5. Re-running /auto_sync skips already-tracked (#500001, #5957900) and ignored (#5997931, #6111222)
+        await dp.feed_update(bot, make_message_update("/auto_sync", update_id=15))  # type: ignore[arg-type]
         second_report = bot.sent_messages[-1]
-        assert "Ignored: 1" in second_report
-        assert "New listings to sync: 0" in second_report
+        assert "Already tracked: 2" in second_report
+        assert "Ignored (partner): 2" in second_report
+        assert "New listings to review: 0" in second_report
 
     async with db_setup() as session:
         g1 = await session.get(XboxGame, "BX3M8L83BBRW")
         g2 = await session.get(XboxGame, "9NFC27TEST01")
         assert g1 is not None and g1.us_sale_price_usd == pytest.approx(20.00)
-        assert g2 is not None and g2.us_sale_price_usd == pytest.approx(20.00)
+        assert g2 is None  # Partner listing's XboxGame was NOT inserted
 
         l1 = await session.scalar(
             select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 5957900)
@@ -1218,17 +1289,176 @@ async def test_auto_sync_matches_xbox_store_upserts_db_reprices_and_flags_unmatc
             select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 5997931)
         )
         assert l1 is not None and l1.is_active is True and l1.current_price_usd == pytest.approx(27.48)
-        assert l2 is not None and l2.is_active is True and l2.current_price_usd == pytest.approx(21.58)
+        assert l2 is None  # Partner listing was NEVER tracked
 
-        ignored_setting = await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6111222")
-        assert ignored_setting is not None and ignored_setting.value == "true"
+        ignored_partner = await session.get(SystemSetting, "AUTO_SYNC_IGNORED:5997931")
+        ignored_unmatched = await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6111222")
+        assert ignored_partner is not None and ignored_partner.value == "true"
+        assert ignored_unmatched is not None and ignored_unmatched.value == "true"
 
     assert updated_price_payloads == [
-        [
-            {"product_id": 5957900, "price": 27.48},
-            {"product_id": 5997931, "price": 21.58},
-        ]
+        [{"product_id": 5957900, "price": 27.48}]
     ]
+
+
+async def test_autosync_track_stop_loss_alert_and_duplicate_xbox_guard(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify:
+      1. Tracking a listing whose competitor is below stop-loss triggers floor pinning + pause button.
+      2. If two untracked Digiseller listings share the same Xbox ID (e.g. seller vs partner),
+         /auto_sync shows both; once one is tracked, attempting to track the second warns cleanly.
+    """
+    import json
+    from sqlalchemy import select
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+    from tests.test_market_scanner import make_dc_product
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="shared.acc@outlook.com",
+                encrypted_password=encrypt("Pw!123", configured_settings),
+                encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                proxy_url="direct://shared.acc@outlook.com",
+                balance_usd=200.0,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+    updated_price_payloads: list[Any] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if request.url.path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "TOK_SHARED"})
+        if request.url.path == "/api/seller-goods":
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "rows": [
+                        {
+                            "id_goods": 700001,
+                            "name_goods": "EA Sports FC 27 Xbox Key (Seller)",
+                            "cnt_sell": 20,
+                            "price_usd": "28.00",
+                        },
+                        {
+                            "id_goods": 700002,
+                            "name_goods": "EA Sports FC 27 Xbox Key (Partner)",
+                            "cnt_sell": 40,
+                            "price_usd": "29.00",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/api/product/edit/prices":
+            updated_price_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"retval": 0})
+        if "productFamilies/autosuggest" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "Results": [
+                        {
+                            "ProductFamilyName": "Games",
+                            "Products": [{"ProductId": "9NFC27SHARED", "Title": "EA Sports FC 27"}],
+                        }
+                    ]
+                },
+            )
+        if "displaycatalog.mp.microsoft.com/v7.0/products" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "Products": [
+                        make_dc_product(
+                            product_id="9NFC27SHARED",
+                            title="EA Sports FC 27",
+                            list_price=20.00,
+                            msrp=69.99,
+                        )
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected HTTP call: {url_str}")
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=999001,
+                title="EA Sports FC 27 Xbox Key",
+                price_usd=Decimal("15.00"),  # below floor $21.58
+                sales_count=30,
+                seller_id=333222,
+                seller_name="CheapDumper",
+            )
+        ]
+    )
+
+    auth = DigisellerAuth(1460977, "TEST_API_KEY")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(http_handler)) as http:
+        real_digi = DigisellerClient(auth, http)
+        xbox_cat = XboxCatalogClient(http, min_delay_s=0.0)
+        bot = RecordingBot()
+        _, dp = create_bot_and_dispatcher(
+            bot=bot,  # type: ignore[arg-type]
+            session_factory=db_setup,
+            digiseller_client=real_digi,
+            plati_analyzer=mock_analyzer,
+            xbox_catalog=xbox_cat,
+            enable_scheduler=False,
+        )
+
+        # Both #700001 and #700002 appear in review cards
+        await dp.feed_update(bot, make_message_update("/auto_sync", update_id=30))  # type: ignore[arg-type]
+        cards = [
+            (text, markup)
+            for _cid, text, markup in bot.sent_payloads
+            if markup is not None and "Candidate #" in text
+        ]
+        assert len(cards) == 2
+
+        # Track #700001 -> pins at Stop-Loss Floor $21.58 + attaches pause button
+        await dp.feed_update(
+            bot,
+            make_callback_update(  # type: ignore[arg-type]
+                "autosync_track:700001:9NFC27SHARED:20.00",
+                update_id=31,
+                message_text=cards[0][0],
+            ),
+        )
+        _cid, track_text, track_markup = bot.sent_payloads[-1]
+        assert "STOP-LOSS" in track_text
+        assert "$21.58" in track_text
+        assert "CheapDumper @ $15.00" in track_text
+        assert track_markup is not None
+        pause_btns = [btn for row in track_markup.inline_keyboard for btn in row]
+        assert any(btn.text == "⏸️ إيقاف الإعلان مؤقتاً" for btn in pause_btns)
+        assert updated_price_payloads == [[{"product_id": 700001, "price": 21.58}]]
+
+        # Trying to track partner's duplicate #700002 for same Xbox ID warns cleanly without DB error
+        await dp.feed_update(
+            bot,
+            make_callback_update(  # type: ignore[arg-type]
+                "autosync_track:700002:9NFC27SHARED:20.00",
+                update_id=32,
+                message_text=cards[1][0],
+            ),
+        )
+        assert "already linked to Digiseller listing #700001" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        rows = (await session.scalars(select(DigisellerListing))).all()
+        assert len(rows) == 1
+        assert rows[0].digiseller_product_id == 700001
+        assert rows[0].current_price_usd == pytest.approx(21.58)
 
 
 async def test_sync_listings_calls_get_seller_goods_and_marks_tracked_vs_untracked(

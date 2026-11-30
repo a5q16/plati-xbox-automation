@@ -43,7 +43,7 @@ from aiogram.types import (
     Update,
 )
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
@@ -58,6 +58,7 @@ from src.db.models import (
     MSAccountStatus,
     Order,
     OrderStatus,
+    SteamBonusKey,
     SystemSetting,
     XboxGame,
 )
@@ -311,9 +312,27 @@ def format_digiseller_delivery_message(
     xbox_key: str,
     *,
     game_title: Optional[str] = None,
+    include_steam_bonus: bool = True,
 ) -> str:
-    """Build bilingual RU/EN order-chat message containing the Xbox key & bonus invite."""
+    """Build bilingual RU/EN order-chat message containing the Xbox key & review prompt."""
     title_line = f" ({game_title})" if game_title else ""
+    if include_steam_bonus:
+        review_block = (
+            "🎁 Бонус за отзыв! / Review Bonus!\n"
+            "Оставьте положительный отзыв о покупке и получите бесплатный бонусный Steam-ключ "
+            "через страницу выдачи по вашему уникальному коду (/bonus).\n"
+            "Leave a positive review on your purchase to receive a free bonus Steam key "
+            "via the delivery portal using your unique_code (/bonus)!"
+        )
+    else:
+        review_block = (
+            "⭐ Будем благодарны за ваш отзыв! / We would appreciate your review!\n"
+            "Если всё прошло успешно, пожалуйста, оставьте положительный отзыв о покупке — "
+            "это очень помогает нашему магазину!\n"
+            "If everything worked smoothly, please leave a positive review for your purchase — "
+            "it really helps our store!"
+        )
+
     return (
         f"🎮 Ваш цифровой ключ Xbox US{title_line} / Your Xbox US Digital Key{title_line}:\n"
         f"🔑 {xbox_key}\n\n"
@@ -322,11 +341,7 @@ def format_digiseller_delivery_message(
         "(при необходимости используйте регион US) и активируйте ключ.\n"
         "• Open https://redeem.microsoft.com, sign in to your Microsoft account "
         "(use US region/VPN if required), and redeem the 25-character key.\n\n"
-        "🎁 Бонус за отзыв! / Review Bonus!\n"
-        "Оставьте положительный отзыв о покупке и получите бесплатный бонусный Steam-ключ "
-        "через страницу выдачи по вашему уникальному коду (/bonus).\n"
-        "Leave a positive review on your purchase to receive a free bonus Steam key "
-        "via the delivery portal using your unique_code (/bonus)!"
+        f"{review_block}"
     )
 
 
@@ -720,9 +735,21 @@ async def complete_order_delivery(
     order.error_log = None
     await session.flush()
 
+    available_steam_keys = (
+        await session.scalar(
+            select(func.count(SteamBonusKey.id)).where(
+                SteamBonusKey.is_used.is_(False)
+            )
+        )
+        or 0
+    )
+    has_steam_bonus = available_steam_keys > 0
+
     game_title = game.title if game is not None else order.xbox_product_id
     chat_message = format_digiseller_delivery_message(
-        normalized_key, game_title=game_title
+        normalized_key,
+        game_title=game_title,
+        include_steam_bonus=has_steam_bonus,
     )
 
     chat_delivery_ok = True
@@ -765,13 +792,18 @@ async def complete_order_delivery(
     dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
 
     if chat_delivery_ok:
+        chat_note = (
+            f"Key + RU/EN review bonus invite posted 💬 (Steam keys left: {available_steam_keys})"
+            if has_steam_bonus
+            else "Key + RU/EN positive review request posted 💬 (Steam bonus stock: 0)"
+        )
         confirm_text = (
             f"✅ <b>Order #{order.id} Delivered{dry_note} | تم تسليم الطلب بنجاح</b>\n\n"
             f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
             f"• <b>Game:</b> {html.escape(game_title)}\n"
             f"• <b>Xbox Key:</b> <code>{html.escape(normalized_key)}</code>\n"
             f"{acc_summary}\n"
-            "• <b>Digiseller Chat:</b> Key + RU/EN review bonus invite posted 💬"
+            f"• <b>Digiseller Chat:</b> {chat_note}"
         )
     else:
         confirm_text = (

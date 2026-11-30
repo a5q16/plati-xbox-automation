@@ -20,6 +20,7 @@ from __future__ import annotations
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import math
+import re
 import shlex
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
@@ -545,7 +546,7 @@ async def cmd_start_or_help(
         f"• /scan — Run immediate market scan & send deal cards | فحص السوق الآن\n"
         f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
-        f"• /auto_sync — Auto-match active Plati listings with Xbox US Store & reprice | مزامنة تلقائية\n"
+        f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
         f"• /reprice — Run competitive auto-repricer now | تحديث الأسعار الآن\n"
         f"• /panic_stop [reason] — Halt operations & pause active listings | إيقاف طارئ\n"
         f"• /resume — Clear PANIC_STOP (does not re-enable old listings) | استئناف التشغيل\n"
@@ -2225,30 +2226,368 @@ def _is_seller_good_active(item: dict[str, Any]) -> bool:
     return True
 
 
-def _build_auto_sync_keyboard(
-    reprice_res: Any,
+def _callback_context(
+    callback: CallbackQuery,
+    bot: Any = None,
+) -> tuple[Any, Optional[Message], int]:
+    """Extract (bot_obj, target_message, target_chat_id) from a CallbackQuery."""
+    bot_obj = bot or getattr(callback, "bot", None)
+    msg_obj = getattr(callback, "message", None)
+    target_msg = msg_obj if isinstance(msg_obj, Message) else None
+    target_chat = (
+        callback.from_user.id
+        if getattr(callback, "from_user", None)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+    return bot_obj, target_msg, target_chat
+
+
+async def _answer_callback_safe(
+    callback: CallbackQuery,
+    bot_obj: Any,
+    text: str,
+    *,
+    show_alert: bool = False,
+) -> None:
+    if getattr(callback, "bot", None) is not None or bot_obj is not None:
+        try:
+            await callback.answer(text, show_alert=show_alert)
+        except Exception:
+            pass
+
+
+async def _clear_message_reply_markup(target_msg: Optional[Message]) -> None:
+    if (
+        target_msg is not None
+        and hasattr(target_msg, "edit_reply_markup")
+        and getattr(target_msg, "bot", None) is not None
+    ):
+        try:
+            await target_msg.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+
+def _resolve_xbox_match_cost(xbox_match: Any) -> tuple[Decimal, str]:
+    """Return (xbox_cost_d2, sale_tag) for an XboxGameData / XboxGame snapshot."""
+    is_sale = bool(
+        getattr(xbox_match, "is_on_sale", False)
+        and getattr(xbox_match, "us_sale_price_usd", None) is not None
+    )
+    raw_cost = (
+        xbox_match.us_sale_price_usd
+        if is_sale
+        else xbox_match.us_list_price_usd
+    )
+    xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    list_price = Decimal(str(xbox_match.us_list_price_usd)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    sale_tag = f" (Sale, list ${list_price:.2f})" if is_sale else ""
+    return xbox_cost, sale_tag
+
+
+def _build_autosync_candidate_card(
+    *,
+    pid: int,
+    digi_title: str,
+    live_price: Optional[Decimal],
+    xbox_match: Any,
+    accounts: list[MSAccount],
+    default_rate: Decimal,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build interactive review card text + Track/Ignore keyboard for one matched product."""
+    xbox_cost, sale_tag = _resolve_xbox_match_cost(xbox_match)
+    xbox_price_str = f"{xbox_cost:.2f}"
+    live_price_str = f"${live_price:.2f}" if live_price is not None else "N/A"
+    eff_rate = compute_effective_funding_rate(
+        accounts, xbox_cost, default_rate=default_rate
+    )
+    floor_price = calculate_min_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=eff_rate,
+        min_profit_usd=settings.min_net_profit_decimal,
+        total_fee_pct=settings.total_fee_decimal,
+    )
+    edition_label = getattr(xbox_match, "edition", None) or "Standard"
+    text = (
+        f"🆕 Candidate #{pid} | {digi_title}\n"
+        f"• Live Plati Price: {live_price_str}\n"
+        f"• Matched Xbox Game: {xbox_match.title} ({xbox_match.product_id}, {edition_label})\n"
+        f"• Xbox US Price: ${xbox_price_str}{sale_tag} | Stop-Loss Floor: ${floor_price:.2f}\n"
+        f"• Plati URL: https://plati.market/itm/{pid}\n"
+        f"• Xbox Store URL: https://www.xbox.com/en-US/games/store/-/{xbox_match.product_id}"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ إعلاني — تفعيل المراقبة",
+                    callback_data=f"autosync_track:{pid}:{xbox_match.product_id}:{xbox_price_str}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🚫 إعلان الشريك — تجاهل نهائياً",
+                    callback_data=f"autosync_ignore:{pid}",
+                )
+            ],
+        ]
+    )
+    return text, markup
+
+
+def _build_autosync_unmatched_keyboard(
     unmatched_items: list[tuple[int, str, Optional[Decimal], str]],
 ) -> Optional[InlineKeyboardMarkup]:
     rows: list[list[InlineKeyboardButton]] = []
-    stop_markup = build_reprice_alert_keyboard(reprice_res) if reprice_res is not None else None
-    if stop_markup is not None:
-        rows.extend(stop_markup.inline_keyboard)
-
+    single = len(unmatched_items) == 1
     for pid, _title, _price, _reason in unmatched_items[:20]:
+        ignore_label = (
+            "🚫 إعلان الشريك — تجاهل نهائياً"
+            if single
+            else f"🚫 إعلان الشريك #{pid} — تجاهل نهائياً"
+        )
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🙈 Ignore #{pid}",
+                    text=ignore_label,
                     callback_data=f"autosync_ignore:{pid}",
-                ),
+                )
+            ]
+        )
+        rows.append(
+            [
                 InlineKeyboardButton(
                     text=f"🔍 Review #{pid}",
                     callback_data=f"autosync_review:{pid}",
-                ),
+                )
             ]
         )
 
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def _parse_autosync_card_context(
+    text: Optional[str],
+    xbox_id: str,
+) -> tuple[Optional[str], Optional[str], Optional[Decimal]]:
+    """Extract fallback (title, edition, live_price_usd) from a review card message."""
+    if not text:
+        return None, None, None
+
+    live_price: Optional[Decimal] = None
+    price_match = re.search(r"Live Plati Price:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)", text)
+    if price_match:
+        try:
+            live_price = Decimal(price_match.group(1)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        except (InvalidOperation, ValueError):
+            live_price = None
+
+    title: Optional[str] = None
+    edition: Optional[str] = None
+    game_match = re.search(
+        rf"Matched Xbox Game:\s*(.+?)\s*\({re.escape(xbox_id)},\s*([^)]+)\)",
+        text,
+    )
+    if game_match:
+        title = game_match.group(1).strip() or None
+        raw_ed = game_match.group(2).strip()
+        edition = raw_ed if raw_ed else None
+    else:
+        cand_match = re.search(r"Candidate\s*#\d+\s*\|\s*(.+)", text)
+        if cand_match:
+            title = cand_match.group(1).strip() or None
+
+    return title, edition, live_price
+
+
+async def _hydrate_xbox_game_for_track(
+    xbox_id: str,
+    *,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> Any:
+    """Best-effort live DisplayCatalog lookup for a tracked Xbox product ID."""
+    try:
+        if xbox_catalog is not None:
+            games = await xbox_catalog.fetch_products_by_ids([xbox_id])
+        elif http_client is not None:
+            games = await XboxCatalogClient(http_client).fetch_products_by_ids([xbox_id])
+        else:
+            async with httpx.AsyncClient(
+                timeout=8.0, follow_redirects=True
+            ) as tmp_http:
+                games = await XboxCatalogClient(tmp_http).fetch_products_by_ids([xbox_id])
+        return games[0] if games else None
+    except Exception as exc:
+        if isinstance(exc, AssertionError):
+            raise
+        logger.debug("autosync_track Xbox metadata lookup fallback for {}: {}", xbox_id, exc)
+        return None
+
+
+async def _resolve_live_price_for_track(
+    digi_pid: int,
+    *,
+    card_live_price: Optional[Decimal],
+    sf: SessionFactory,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> Decimal:
+    """Resolve current Digiseller listing USD price from card text or live API."""
+    if card_live_price is not None:
+        return card_live_price
+    try:
+        raw_payload = await _fetch_live_digiseller_product(
+            digi_pid,
+            sf=sf,
+            digiseller_client=digiseller_client,
+            http_client=http_client,
+        )
+        _, live_price = _parse_digiseller_product_payload(raw_payload, digi_pid)
+        return live_price
+    except Exception as exc:
+        if isinstance(exc, AssertionError):
+            raise
+        logger.debug("autosync_track live price lookup fallback for #{}: {}", digi_pid, exc)
+        return Decimal("0.00")
+
+
+async def _run_single_listing_reprice(
+    *,
+    digi_pid: int,
+    sf: SessionFactory,
+    digiseller_client: Optional[DigisellerClient] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    repricer_service: Optional[RepricerService] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> tuple[Any, Decimal, list[MSAccount]]:
+    """Run RepricerService exclusively for one newly-tracked Digiseller product ID."""
+    repricer = repricer_service or RepricerService()
+    reprice_res = None
+    default_rate = Decimal(str(settings.DEFAULT_FUNDING_RATE))
+    accounts: list[MSAccount] = []
+
+    async with sf() as session:
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = list(
+            (
+                await session.scalars(
+                    select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                )
+            ).all()
+        )
+        async with _resolve_digiseller_client(digiseller_client, sf) as client:
+            if plati_analyzer is not None:
+                reprice_res = await repricer.run_reprice_cycle(
+                    session,
+                    plati_analyzer,
+                    client,
+                    bot=None,
+                    digiseller_product_ids=[digi_pid],
+                )
+            elif http_client is not None:
+                analyzer = PlatiAnalyzer(http_client)
+                reprice_res = await repricer.run_reprice_cycle(
+                    session,
+                    analyzer,
+                    client,
+                    bot=None,
+                    digiseller_product_ids=[digi_pid],
+                )
+            else:
+                async with httpx.AsyncClient(
+                    timeout=30.0, follow_redirects=True
+                ) as http:
+                    analyzer = PlatiAnalyzer(http)
+                    reprice_res = await repricer.run_reprice_cycle(
+                        session,
+                        analyzer,
+                        client,
+                        bot=None,
+                        digiseller_product_ids=[digi_pid],
+                    )
+    return reprice_res, default_rate, accounts
+
+
+def _format_single_reprice_status(
+    *,
+    digi_pid: int,
+    game_title: str,
+    xbox_id: str,
+    game_edition: str,
+    xbox_cost: Decimal,
+    sale_tag: str,
+    live_price: Decimal,
+    reprice_res: Any,
+    accounts: list[MSAccount],
+    default_rate: Decimal,
+) -> str:
+    """Format single-listing activation + repricer outcome message."""
+    outcome = None
+    if reprice_res is not None:
+        outcome = next(
+            (o for o in reprice_res.outcomes if o.digiseller_product_id == digi_pid),
+            None,
+        )
+
+    mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
+    header = (
+        f"✅ Tracking Enabled{mode_tag} | تم تفعيل مراقبة الإعلان\n\n"
+        f"• #{digi_pid} | {game_title} ({xbox_id}, {game_edition})\n"
+    )
+    if outcome is not None:
+        d = outcome.decision
+        if d.lowest_competitor_usd is not None:
+            comp_label = outcome.competitor_seller_name or (
+                f"#{outcome.competitor_product_id}"
+                if outcome.competitor_product_id is not None
+                else "Competitor"
+            )
+            comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
+        else:
+            comp_str = "None found (holding above floor)"
+
+        if d.should_update:
+            price_status = (
+                f"Simulated ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} (DRY_RUN)"
+                if reprice_res is not None and reprice_res.dry_run
+                else f"Updated ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f}"
+            )
+        else:
+            price_status = f"Hold @ ${d.target_price_usd:.2f}"
+
+        stop_note = " 🛑 STOP-LOSS" if d.stop_loss_hit else ""
+        return (
+            f"{header}"
+            f"• Xbox US Price: ${xbox_cost:.2f}{sale_tag} | Stop-Loss Floor: ${d.floor_price_usd:.2f}\n"
+            f"• Competitor: {comp_str}\n"
+            f"• Repricer: {price_status} [{d.action}]{stop_note}\n"
+            f"• Expected Net Profit: ${d.expected_net_profit_usd:.2f}"
+        )
+
+    eff_rate = compute_effective_funding_rate(
+        accounts, xbox_cost, default_rate=default_rate
+    )
+    floor_price = calculate_min_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=eff_rate,
+        min_profit_usd=settings.min_net_profit_decimal,
+        total_fee_pct=settings.total_fee_decimal,
+    )
+    status_note = (
+        "PANIC_STOP active — repricer paused"
+        if reprice_res is not None and reprice_res.panic_stopped
+        else "Repricer check deferred"
+    )
+    return (
+        f"{header}"
+        f"• Xbox US Price: ${xbox_cost:.2f}{sale_tag} | Stop-Loss Floor: ${floor_price:.2f}\n"
+        f"• Live Price: ${live_price:.2f} ({status_note})"
+    )
 
 
 async def cmd_auto_sync(
@@ -2261,15 +2600,15 @@ async def cmd_auto_sync(
     http_client: Optional[httpx.AsyncClient] = None,
 ) -> None:
     """
-    /auto_sync:
+    /auto_sync (Partner-Safe Opt-In):
       1. Fetch all active seller products via DigisellerClient.get_seller_goods().
-      2. For each product not yet in DigisellerListing (and not ignored), match against
-         the Xbox US Store via search_xbox_product_by_title().
-      3. Upsert XboxGame, insert DigisellerListing(is_active=True), and run an immediate
-         RepricerService check.
-      4. Send a clean Telegram report listing synced products (Xbox US price, Stop-Loss
-         floor, competitor status) and flagging unmatched listings with Ignore/Review buttons.
+      2. Skip already-tracked (DigisellerListing) and ignored (AUTO_SYNC_IGNORED:{pid}) items.
+      3. Match remaining candidates against Xbox US Store via search_xbox_product_by_title()
+         WITHOUT modifying DigisellerListing or XboxGame.
+      4. Send interactive review cards so the admin explicitly opts in to track their own
+         listings or permanently ignore partner listings.
     """
+    del plati_analyzer, repricer_service
     sf = _resolve_session_factory(session_factory)
 
     # Step 1: Fetch all active seller goods from Digiseller
@@ -2299,7 +2638,7 @@ async def cmd_auto_sync(
                 if len(batch) < 100:
                     break
 
-            # Hydrate any missing USD price before DB transaction
+            # Hydrate any missing USD price before DB read
             for good in all_goods:
                 if good["price_usd"] is None:
                     try:
@@ -2333,7 +2672,7 @@ async def cmd_auto_sync(
         )
         return
 
-    # Step 2: Inspect existing DB tracking & ignored flags (read-only)
+    # Step 2: Inspect existing DB tracking, ignored flags & funding rate context (read-only)
     async with sf() as session:
         existing_rows = (
             await session.execute(
@@ -2350,6 +2689,14 @@ async def cmd_auto_sync(
                 )
             )
         ).all()
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = list(
+            (
+                await session.scalars(
+                    select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                )
+            ).all()
+        )
 
     tracked_digi_pids = {int(digi_pid) for digi_pid, _ in existing_rows}
     tracked_xbox_to_digi = {str(xbox_pid): int(digi_pid) for digi_pid, xbox_pid in existing_rows}
@@ -2372,16 +2719,16 @@ async def cmd_auto_sync(
 
     if not candidates:
         await message.answer(
-            f"✅ Auto-Sync Complete | اكتملت المزامنة التلقائية\n\n"
+            f"✅ Auto-Sync Review Complete | اكتملت مراجعة المزامنة\n\n"
             f"• Active Digiseller products: {len(all_goods)}\n"
             f"• Already tracked: {already_tracked_count}\n"
-            f"• Ignored: {ignored_count}\n"
-            f"• New listings to sync: 0"
+            f"• Ignored (partner): {ignored_count}\n"
+            f"• New listings to review: 0"
         )
         return
 
-    # Step 3: Match each untracked candidate against Xbox US Store OUTSIDE any DB write lock
-    matched_entries: list[tuple[int, str, Decimal, Any]] = []
+    # Step 3: Match each untracked candidate against Xbox US Store (read-only; NEVER auto-insert)
+    matched_entries: list[tuple[int, str, Optional[Decimal], Any]] = []
     unmatched_entries: list[tuple[int, str, Optional[Decimal], str]] = []
 
     owns_http = http_client is None and xbox_catalog is None
@@ -2426,184 +2773,286 @@ async def cmd_auto_sync(
                 )
                 continue
 
-            tracked_xbox_to_digi[xbox_match.product_id] = pid
-            matched_entries.append(
-                (pid, title, live_price or Decimal("0.00"), xbox_match)
-            )
+            matched_entries.append((pid, title, live_price, xbox_match))
     finally:
         if owns_http and managed_http is not None:
             await managed_http.aclose()
 
-    # Step 4: Upsert XboxGame and insert DigisellerListing(is_active=True)
-    synced_pids: list[int] = []
-    if matched_entries:
-        async with sf() as session:
-            await upsert_xbox_games(session, [entry[3] for entry in matched_entries])
-            for pid, _title, live_price, xbox_match in matched_entries:
-                session.add(
-                    DigisellerListing(
-                        digiseller_product_id=pid,
-                        xbox_product_id=xbox_match.product_id,
-                        current_price_usd=float(live_price),
-                        is_active=True,
-                    )
-                )
-                synced_pids.append(pid)
-            await session.flush()
-
-    # Step 5: Run immediate RepricerService check on newly synced listings
-    reprice_res = None
-    outcome_by_pid: dict[int, Any] = {}
-    default_rate = Decimal(str(settings.DEFAULT_FUNDING_RATE))
-    accounts: list[MSAccount] = []
-
-    if synced_pids:
-        repricer = repricer_service or RepricerService()
-        try:
-            async with sf() as session:
-                default_rate = Decimal(str(await get_default_funding_rate(session)))
-                accounts = list(
-                    (
-                        await session.scalars(
-                            select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
-                        )
-                    ).all()
-                )
-                async with _resolve_digiseller_client(digiseller_client, sf) as client:
-                    if plati_analyzer is not None:
-                        reprice_res = await repricer.run_reprice_cycle(
-                            session,
-                            plati_analyzer,
-                            client,
-                            bot=None,
-                            digiseller_product_ids=synced_pids,
-                        )
-                    elif http_client is not None:
-                        analyzer = PlatiAnalyzer(http_client)
-                        reprice_res = await repricer.run_reprice_cycle(
-                            session,
-                            analyzer,
-                            client,
-                            bot=None,
-                            digiseller_product_ids=synced_pids,
-                        )
-                    else:
-                        async with httpx.AsyncClient(
-                            timeout=30.0, follow_redirects=True
-                        ) as http:
-                            analyzer = PlatiAnalyzer(http)
-                            reprice_res = await repricer.run_reprice_cycle(
-                                session,
-                                analyzer,
-                                client,
-                                bot=None,
-                                digiseller_product_ids=synced_pids,
-                            )
-            if reprice_res is not None:
-                outcome_by_pid = {
-                    o.digiseller_product_id: o for o in reprice_res.outcomes
-                }
-        except Exception as exc:
-            logger.exception("/auto_sync repricer check failed: {}", exc)
-
-    # Step 6: Build clean Telegram report
+    # Step 4: Send interactive review summary + per-product cards (zero DB mutations)
     mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
-    lines = [
-        f"🔄 Auto-Sync Report{mode_tag} | تقرير المزامنة التلقائية\n",
-        f"• Active seller products scanned: {len(all_goods)}",
-        f"• Newly synced & tracked: {len(matched_entries)}",
-        f"• Already tracked: {already_tracked_count} | Ignored: {ignored_count}",
-        f"• Unmatched / Needs review: {len(unmatched_entries)}",
-    ]
+    header_text = "\n".join(
+        [
+            f"🔍 Auto-Sync Review{mode_tag} | مراجعة المزامنة التلقائية\n",
+            f"• Active seller products scanned: {len(all_goods)}",
+            f"• Already tracked: {already_tracked_count} | Ignored (partner): {ignored_count}",
+            f"• Matched candidates awaiting approval: {len(matched_entries)}",
+            f"• Unmatched / Needs review: {len(unmatched_entries)}",
+            "\n🛡️ Partner-Safe Mode: Nothing was auto-tracked. Select your listings below:",
+        ]
+    )
+    await message.answer(header_text)
 
-    if matched_entries:
-        lines.append("\n✅ Auto-Synced Products | المنتجات المتزامنة:")
-        for pid, _digi_title, live_price, xbox_match in matched_entries:
-            xbox_cost = (
-                xbox_match.us_sale_price_usd
-                if xbox_match.is_on_sale and xbox_match.us_sale_price_usd is not None
-                else xbox_match.us_list_price_usd
-            )
-            sale_tag = (
-                f" (Sale, list ${xbox_match.us_list_price_usd:.2f})"
-                if xbox_match.is_on_sale and xbox_match.us_sale_price_usd is not None
-                else ""
-            )
-            outcome = outcome_by_pid.get(pid)
-            if outcome is not None:
-                d = outcome.decision
-                if d.lowest_competitor_usd is not None:
-                    comp_label = outcome.competitor_seller_name or (
-                        f"#{outcome.competitor_product_id}"
-                        if outcome.competitor_product_id is not None
-                        else "Competitor"
-                    )
-                    comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
-                else:
-                    comp_str = "None found (holding above floor)"
-
-                if d.should_update:
-                    price_status = (
-                        f"Simulated ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} (DRY_RUN)"
-                        if reprice_res is not None and reprice_res.dry_run
-                        else f"Updated ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f}"
-                    )
-                else:
-                    price_status = f"Hold @ ${d.target_price_usd:.2f}"
-
-                stop_note = " 🛑 STOP-LOSS" if d.stop_loss_hit else ""
-                lines.append(
-                    f"• #{pid} | {xbox_match.title} ({xbox_match.product_id}, {xbox_match.edition or 'Standard'})\n"
-                    f"  Xbox US Price: ${xbox_cost:.2f}{sale_tag} | Stop-Loss Floor: ${d.floor_price_usd:.2f}\n"
-                    f"  Competitor: {comp_str} | {price_status} [{d.action}]{stop_note} | "
-                    f"Net Profit: ${d.expected_net_profit_usd:.2f}"
-                )
-            else:
-                eff_rate = compute_effective_funding_rate(
-                    accounts, xbox_cost, default_rate=default_rate
-                )
-                floor_price = calculate_min_sell_price(
-                    xbox_us_price_usd=xbox_cost,
-                    funding_rate=eff_rate,
-                    min_profit_usd=settings.min_net_profit_decimal,
-                    total_fee_pct=settings.total_fee_decimal,
-                )
-                status_note = (
-                    "PANIC_STOP active"
-                    if reprice_res is not None and reprice_res.panic_stopped
-                    else "Competitor check pending"
-                )
-                lines.append(
-                    f"• #{pid} | {xbox_match.title} ({xbox_match.product_id})\n"
-                    f"  Xbox US Price: ${xbox_cost:.2f}{sale_tag} | Stop-Loss Floor: ${floor_price:.2f} | "
-                    f"Live Price: ${live_price:.2f} ({status_note})"
-                )
+    for pid, digi_title, live_price, xbox_match in matched_entries:
+        card_text, card_markup = _build_autosync_candidate_card(
+            pid=pid,
+            digi_title=digi_title,
+            live_price=live_price,
+            xbox_match=xbox_match,
+            accounts=accounts,
+            default_rate=default_rate,
+        )
+        await message.answer(card_text, reply_markup=card_markup)
 
     if unmatched_entries:
-        lines.append("\n⚠️ Unmatched Listings (Ignore or Review) | إعلانات غير متطابقة:")
+        unmatched_lines = [
+            "⚠️ Unmatched Listings (Ignore if partner's) | إعلانات غير متطابقة:\n"
+        ]
         for pid, title, live_price, reason in unmatched_entries[:25]:
             price_str = f"${live_price:.2f}" if live_price is not None else "N/A"
-            lines.append(
+            unmatched_lines.append(
                 f"• #{pid} | {title} ({price_str})\n"
                 f"  Reason: {reason}"
             )
+        unmatched_text = "\n".join(unmatched_lines)
+        unmatched_markup = _build_autosync_unmatched_keyboard(unmatched_entries)
+        if len(unmatched_text) > 3800:
+            if getattr(message, "bot", None) is not None:
+                await send_telegram_text(
+                    message.bot,
+                    int(message.chat.id),
+                    unmatched_text,
+                    reply_markup=unmatched_markup,
+                )
+                return
+            await send_long_message(message, unmatched_text)
+            if unmatched_markup is not None:
+                await message.answer(
+                    "👇 Ignore partner listings or review unmatched items:",
+                    reply_markup=unmatched_markup,
+                )
+            return
+        await message.answer(unmatched_text, reply_markup=unmatched_markup)
 
-    summary = "\n".join(lines)
-    markup = _build_auto_sync_keyboard(reprice_res, unmatched_entries)
-    if len(summary) > 3800:
-        if getattr(message, "bot", None) is not None:
-            await send_telegram_text(
-                message.bot,
-                int(message.chat.id),
-                summary,
-                reply_markup=markup,
+
+async def cb_autosync_track(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    repricer_service: Optional[RepricerService] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """
+    Handle [✅ إعلاني — تفعيل المراقبة] (autosync_track:{pid}:{xbox_id}:{xbox_price}):
+      1. Insert XboxGame + DigisellerListing(is_active=True)
+      2. Run immediate RepricerService check on that single listing
+    """
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot)
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4 or parts[0] != "autosync_track":
+        await _answer_callback_safe(callback, bot_obj, "Invalid tracking payload.", show_alert=True)
+        return
+
+    raw_pid = parts[1].strip()
+    xbox_id = parts[2].strip().upper()
+    raw_xbox_price = parts[3].strip()
+
+    if not raw_pid.isdigit() or int(raw_pid) <= 0:
+        await _answer_callback_safe(callback, bot_obj, "Invalid Digiseller product ID.", show_alert=True)
+        return
+    if not xbox_id or len(xbox_id) > 12 or not xbox_id.isalnum():
+        await _answer_callback_safe(callback, bot_obj, "Invalid Xbox product ID.", show_alert=True)
+        return
+    try:
+        xbox_price = Decimal(raw_xbox_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        await _answer_callback_safe(callback, bot_obj, "Invalid Xbox price.", show_alert=True)
+        return
+    if not xbox_price.is_finite() or xbox_price < Decimal("0.00"):
+        await _answer_callback_safe(callback, bot_obj, "Invalid Xbox price.", show_alert=True)
+        return
+
+    digi_pid = int(raw_pid)
+    sf = _resolve_session_factory(session_factory)
+
+    # Check existing DB tracking state before external lookups
+    async with sf() as session:
+        existing_by_digi = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.digiseller_product_id == digi_pid
+            )
+        )
+        existing_by_xbox = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.xbox_product_id == xbox_id
+            )
+        )
+        existing_game = await session.get(XboxGame, xbox_id)
+
+    if existing_by_digi is not None:
+        if existing_by_digi.xbox_product_id != xbox_id:
+            await _answer_callback_safe(
+                callback, bot_obj, "Listing linked to a different Xbox ID.", show_alert=True
+            )
+            await _send_wizard_message(
+                target_msg,
+                f"⚠️ Listing #{digi_pid} is already tracked under Xbox ID {existing_by_digi.xbox_product_id}.",
+                bot=bot_obj,
+                chat_id=target_chat,
             )
             return
-        await send_long_message(message, summary)
-        if markup is not None:
-            await message.answer("👇 Review or ignore unmatched listings:", reply_markup=markup)
+        if existing_by_digi.is_active:
+            await _answer_callback_safe(callback, bot_obj, f"Already tracked #{digi_pid}")
+            await _clear_message_reply_markup(target_msg)
+            await _send_wizard_message(
+                target_msg,
+                f"ℹ️ Listing #{digi_pid} ({xbox_id}) is already active and tracked.",
+                bot=bot_obj,
+                chat_id=target_chat,
+            )
+            return
+    elif existing_by_xbox is not None:
+        await _answer_callback_safe(
+            callback, bot_obj, "Xbox ID already linked to another listing.", show_alert=True
+        )
+        await _send_wizard_message(
+            target_msg,
+            f"⚠️ Xbox ID {xbox_id} is already linked to Digiseller listing #{existing_by_xbox.digiseller_product_id}.\n"
+            f"لا يمكن ربط نفس لعبة Xbox بأكثر من إعلان في نفس الوقت.",
+            bot=bot_obj,
+            chat_id=target_chat,
+        )
         return
-    await message.answer(summary, reply_markup=markup)
+
+    card_title, card_edition, card_live_price = _parse_autosync_card_context(
+        getattr(target_msg, "text", None), xbox_id
+    )
+    fetched_game = (
+        await _hydrate_xbox_game_for_track(
+            xbox_id,
+            xbox_catalog=xbox_catalog,
+            http_client=http_client,
+        )
+        if existing_game is None
+        else None
+    )
+    live_price = await _resolve_live_price_for_track(
+        digi_pid,
+        card_live_price=card_live_price,
+        sf=sf,
+        digiseller_client=digiseller_client,
+        http_client=http_client,
+    )
+
+    try:
+        async with sf() as session:
+            if fetched_game is not None:
+                await upsert_xbox_games(session, [fetched_game])
+                game_title = fetched_game.title
+                game_edition = fetched_game.edition or "Standard"
+                xbox_cost, sale_tag = _resolve_xbox_match_cost(fetched_game)
+            else:
+                db_game = await session.get(XboxGame, xbox_id)
+                if db_game is None:
+                    db_game = XboxGame(
+                        product_id=xbox_id,
+                        title=card_title or f"Xbox Game {xbox_id}",
+                        edition=card_edition,
+                        us_list_price_usd=float(xbox_price),
+                        us_sale_price_usd=None,
+                        is_on_sale=False,
+                    )
+                    session.add(db_game)
+                    await session.flush()
+                game_title = db_game.title
+                game_edition = db_game.edition or "Standard"
+                xbox_cost, sale_tag = _resolve_xbox_match_cost(db_game)
+
+            listing = await session.scalar(
+                select(DigisellerListing)
+                .where(DigisellerListing.digiseller_product_id == digi_pid)
+                .with_for_update()
+            )
+            if listing is None:
+                listing = DigisellerListing(
+                    digiseller_product_id=digi_pid,
+                    xbox_product_id=xbox_id,
+                    current_price_usd=float(live_price),
+                    is_active=True,
+                )
+                session.add(listing)
+            else:
+                if listing.xbox_product_id != xbox_id:
+                    await _answer_callback_safe(
+                        callback, bot_obj, "Listing linked to a different Xbox ID.", show_alert=True
+                    )
+                    await _send_wizard_message(
+                        target_msg,
+                        f"⚠️ Listing #{digi_pid} is already tracked under Xbox ID {listing.xbox_product_id}.",
+                        bot=bot_obj,
+                        chat_id=target_chat,
+                    )
+                    return
+                listing.is_active = True
+
+            ignored_setting = await session.get(
+                SystemSetting, f"{_AUTO_SYNC_IGNORE_PREFIX}{digi_pid}"
+            )
+            if ignored_setting is not None:
+                await session.delete(ignored_setting)
+
+            await session.flush()
+    except IntegrityError as exc:
+        logger.warning("IntegrityError tracking #{} -> {}: {}", digi_pid, xbox_id, exc)
+        await _answer_callback_safe(callback, bot_obj, "Already tracked.", show_alert=True)
+        await _send_wizard_message(
+            target_msg,
+            f"⚠️ Listing #{digi_pid} or Xbox ID {xbox_id} is already tracked in the database.",
+            bot=bot_obj,
+            chat_id=target_chat,
+        )
+        return
+
+    reprice_res = None
+    default_rate = Decimal(str(settings.DEFAULT_FUNDING_RATE))
+    accounts: list[MSAccount] = []
+    try:
+        reprice_res, default_rate, accounts = await _run_single_listing_reprice(
+            digi_pid=digi_pid,
+            sf=sf,
+            digiseller_client=digiseller_client,
+            plati_analyzer=plati_analyzer,
+            repricer_service=repricer_service,
+            http_client=http_client,
+        )
+    except Exception as exc:
+        logger.exception("autosync_track repricer check failed for #{}: {}", digi_pid, exc)
+
+    await _answer_callback_safe(callback, bot_obj, f"Tracked #{digi_pid}")
+    await _clear_message_reply_markup(target_msg)
+
+    confirmation = _format_single_reprice_status(
+        digi_pid=digi_pid,
+        game_title=game_title,
+        xbox_id=xbox_id,
+        game_edition=game_edition,
+        xbox_cost=xbox_cost,
+        sale_tag=sale_tag,
+        live_price=live_price,
+        reprice_res=reprice_res,
+        accounts=accounts,
+        default_rate=default_rate,
+    )
+    stop_markup = build_reprice_alert_keyboard(reprice_res) if reprice_res is not None else None
+    await _send_wizard_message(
+        target_msg,
+        confirmation,
+        bot=bot_obj,
+        chat_id=target_chat,
+        reply_markup=stop_markup,
+    )
 
 
 async def cb_autosync_ignore(
@@ -2611,22 +3060,8 @@ async def cb_autosync_ignore(
     bot: Any = None,
     session_factory: Optional[SessionFactory] = None,
 ) -> None:
-    """Handle [🙈 Ignore #{pid}] callback from /auto_sync unmatched reports."""
-    bot_obj = bot or getattr(callback, "bot", None)
-    msg_obj = getattr(callback, "message", None)
-    target_msg = msg_obj if isinstance(msg_obj, Message) else None
-    target_chat = (
-        callback.from_user.id
-        if getattr(callback, "from_user", None)
-        else settings.TELEGRAM_ADMIN_ID
-    )
-
-    async def _answer_cb(text: str, *, show_alert: bool = False) -> None:
-        if getattr(callback, "bot", None) is not None or bot_obj is not None:
-            try:
-                await callback.answer(text, show_alert=show_alert)
-            except Exception:
-                pass
+    """Handle [🚫 إعلان الشريك — تجاهل نهائياً] (autosync_ignore:{pid}) callback."""
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot)
 
     raw = (
         (callback.data or "").split(":", 1)[1].strip()
@@ -2634,7 +3069,7 @@ async def cb_autosync_ignore(
         else ""
     )
     if not raw.isdigit() or int(raw) <= 0:
-        await _answer_cb("Invalid product ID.", show_alert=True)
+        await _answer_callback_safe(callback, bot_obj, "Invalid product ID.", show_alert=True)
         return
 
     digi_pid = int(raw)
@@ -2644,11 +3079,12 @@ async def cb_autosync_ignore(
             session, f"{_AUTO_SYNC_IGNORE_PREFIX}{digi_pid}", "true"
         )
 
-    await _answer_cb(f"Ignored #{digi_pid}")
+    await _answer_callback_safe(callback, bot_obj, f"Ignored #{digi_pid}")
+    await _clear_message_reply_markup(target_msg)
     await _send_wizard_message(
         target_msg,
-        f"🙈 Listing #{digi_pid} ignored for future /auto_sync runs.\n"
-        f"تم تجاهل الإعلان #{digi_pid} في عمليات المزامنة القادمة.",
+        f"🚫 Partner listing #{digi_pid} permanently ignored (AUTO_SYNC_IGNORED:{digi_pid}=true).\n"
+        f"تم تجاهل إعلان الشريك #{digi_pid} نهائياً — لن يلمسه البوت أو يعدّل سعره.",
         bot=bot_obj,
         chat_id=target_chat,
     )
@@ -2661,21 +3097,7 @@ async def cb_autosync_review(
     digiseller_client: Optional[DigisellerClient] = None,
 ) -> None:
     """Handle [🔍 Review #{pid}] callback from /auto_sync unmatched reports."""
-    bot_obj = bot or getattr(callback, "bot", None)
-    msg_obj = getattr(callback, "message", None)
-    target_msg = msg_obj if isinstance(msg_obj, Message) else None
-    target_chat = (
-        callback.from_user.id
-        if getattr(callback, "from_user", None)
-        else settings.TELEGRAM_ADMIN_ID
-    )
-
-    async def _answer_cb(text: str, *, show_alert: bool = False) -> None:
-        if getattr(callback, "bot", None) is not None or bot_obj is not None:
-            try:
-                await callback.answer(text, show_alert=show_alert)
-            except Exception:
-                pass
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot)
 
     raw = (
         (callback.data or "").split(":", 1)[1].strip()
@@ -2683,7 +3105,7 @@ async def cb_autosync_review(
         else ""
     )
     if not raw.isdigit() or int(raw) <= 0:
-        await _answer_cb("Invalid product ID.", show_alert=True)
+        await _answer_callback_safe(callback, bot_obj, "Invalid product ID.", show_alert=True)
         return
 
     digi_pid = int(raw)
@@ -2707,14 +3129,14 @@ async def cb_autosync_review(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🙈 Ignore #{digi_pid}",
+                    text="🚫 إعلان الشريك — تجاهل نهائياً",
                     callback_data=f"autosync_ignore:{digi_pid}",
                 )
             ]
         ]
     )
 
-    await _answer_cb(f"Review #{digi_pid}")
+    await _answer_callback_safe(callback, bot_obj, f"Review #{digi_pid}")
     await _send_wizard_message(
         target_msg,
         f"🔍 Review Unmatched Listing #{digi_pid} | مراجعة إعلان غير متطابق\n\n"
@@ -2953,6 +3375,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     )
     router.callback_query.register(cb_add_acc_skip, F.data.startswith("add_acc_skip:"))
     router.callback_query.register(cb_pause_listing, F.data.startswith("pause_listing:"))
+    router.callback_query.register(cb_autosync_track, F.data.startswith("autosync_track:"))
     router.callback_query.register(cb_autosync_ignore, F.data.startswith("autosync_ignore:"))
     router.callback_query.register(cb_autosync_review, F.data.startswith("autosync_review:"))
 

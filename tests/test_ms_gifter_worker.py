@@ -38,6 +38,7 @@ from src.db.models import (
     MSAccountStatus,
     Order,
     OrderStatus,
+    SteamBonusKey,
     SystemSetting,
     XboxGame,
 )
@@ -772,6 +773,12 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
             assigned_ms_account_id=acc.id,
             status=OrderStatus.processing.value,
         )
+        session.add(
+            SteamBonusKey(
+                key_value="STEAM-AVAIL-00001",
+                is_used=False,
+            )
+        )
         session.add(order)
         await session.flush()
         order_id = order.id
@@ -782,7 +789,7 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
         with pytest.raises(ValueError, match="Invalid Xbox key format"):
             await complete_order_delivery(session, order_id, "BAD-KEY", digiseller, bot)
 
-    # First delivery succeeds
+    # First delivery succeeds (unused Steam key in stock -> bonus invite included)
     async with db_setup() as session:
         delivered1 = await complete_order_delivery(
             session,
@@ -798,6 +805,7 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
     assert call_invoice == "INV-DELIV-1"
     assert "ABC12-DEF34-GHI56-JKL78-MNO90" in call_message
     assert "Бонус за отзыв" in call_message and "Review Bonus" in call_message
+    assert "/bonus" in call_message
 
     assert len(bot.sent_messages) == 1
     assert "ABC12-DEF34-GHI56-JKL78-MNO90" in bot.sent_messages[0]
@@ -828,6 +836,72 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
         assert db_acc.gifts_sent_24h == 2
         assert db_acc.gifts_sent_14d == 5
         assert db_acc.last_gift_at is not None
+
+
+async def test_complete_order_delivery_omits_steam_bonus_when_stock_is_zero(
+    db_setup, configured_settings: bytes
+):
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.reply_to_chat = AsyncMock()
+
+    async with db_setup() as session:
+        acc = _make_oauth_account(
+            acc_id=10,
+            email="nosteam@outlook.com",
+            proxy_url="socks5://u:p@10.0.0.15:1080",
+            balance_usd=100.00,
+            fernet_key=configured_settings,
+        )
+        game = XboxGame(
+            product_id="9NBLGGH00099",
+            title="Halo Infinite",
+            us_list_price_usd=59.99,
+            us_sale_price_usd=19.99,
+            is_on_sale=True,
+        )
+        # Only already-used Steam keys in stock (available unused count == 0)
+        used_steam = SteamBonusKey(
+            key_value="STEAM-USED-99999",
+            is_used=True,
+        )
+        session.add_all([acc, game, used_steam])
+        await session.flush()
+
+        order = Order(
+            invoice_id="INV-NOSTEAM-1",
+            unique_code="UC-NOSTEAM-1",
+            digiseller_product_id=777099,
+            xbox_product_id="9NBLGGH00099",
+            sell_price_usd=29.99,
+            assigned_ms_account_id=acc.id,
+            status=OrderStatus.processing.value,
+        )
+        session.add(order)
+        await session.flush()
+        order_id = order.id
+
+    async with db_setup() as session:
+        delivered = await complete_order_delivery(
+            session,
+            order_id,
+            "ZZZZZ-YYYYY-XXXXX-WWWWW-VVVVV",
+            digiseller,
+            bot,
+        )
+        assert delivered is True
+
+    digiseller.reply_to_chat.assert_awaited_once()
+    call_invoice, call_message = digiseller.reply_to_chat.await_args.args
+    assert call_invoice == "INV-NOSTEAM-1"
+    assert "ZZZZZ-YYYYY-XXXXX-WWWWW-VVVVV" in call_message
+    assert "положительный отзыв" in call_message
+    assert "positive review" in call_message
+    assert "Steam" not in call_message
+    assert "Бонус" not in call_message
+    assert "Bonus" not in call_message
+    assert "/bonus" not in call_message
+    assert "Steam bonus stock: 0" in bot.sent_messages[-1]
 
 
 # ------------------------------------------------------------------ #
