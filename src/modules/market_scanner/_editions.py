@@ -10,15 +10,15 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+_PUNCT_TO_SPACE_RE = re.compile(r"[:\-–—|/_]+")
+
 # Ordered table of canonical edition names and regex patterns.
-# Adjectives that often occur inside game titles themselves (Gold, Special,
-# Complete, Legendary, Anniversary) require an edition/separator context so a
-# base game like "Special Forces" is not misclassified.
+# Primary edition keywords match without requiring the literal word "edition".
 _EDITION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Ultimate",
         re.compile(
-            r"(?:\bultimate(?:\s+edition)?\b|\bультимейт\b|\bультимативн\w*\s+издани\w*)",
+            r"(?:\bultimate(?:\s+edition)?\b|\bультимейт\b|\bультимативн\w*(?:\s+издани\w*)?)",
             re.IGNORECASE,
         ),
     ),
@@ -39,14 +39,14 @@ _EDITION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Gold",
         re.compile(
-            r"(?:\bgold\s+edition\b|[:\-–—]\s*gold\b|\bголд\s+издани\w*|\bзолот\w*\s+издани\w*|\bgold\s+ed\b)",
+            r"(?:\bgold(?:\s+ed(?:ition)?)?\b|\bголд(?:\s+издани\w*)?|\bзолот\w*\s+издани\w*)",
             re.IGNORECASE,
         ),
     ),
     (
         "Complete",
         re.compile(
-            r"(?:\bcomplete\s+edition\b|[:\-–—]\s*complete\b|\bполн\w*\s+издани\w*)",
+            r"(?:\bcomplete(?:\s+edition)?\b|\bполн\w*\s+издани\w*)",
             re.IGNORECASE,
         ),
     ),
@@ -106,6 +106,11 @@ _STANDARD_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_STANDARD_REJECTED_MARKER_RE = re.compile(
+    r"(?:\bbundle\b|\bбандл\b|\bdlc\b|\badd\s+on\b|\bexpansion\b|\bseason\s+pass\b|дополнени\w*)",
+    re.IGNORECASE,
+)
+
 _AMBIGUOUS_MULTI_EDITION_RE = re.compile(
     r"(?:\bselect\s+(?:an?\s+)?(?:edition|version)\b|\ball\s+editions\b|"
     r"выбор\s+издани\w*|выберите\s+издани\w*|все\s+издани\w*)",
@@ -113,13 +118,22 @@ _AMBIGUOUS_MULTI_EDITION_RE = re.compile(
 )
 
 
+def normalize_title_punctuation(title: str) -> str:
+    """Normalize separator punctuation (':', '-', '|', '/', '_') into spaces."""
+    if not title:
+        return ""
+    cleaned = _PUNCT_TO_SPACE_RE.sub(" ", title)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def extract_all_editions(title: str) -> set[str]:
     """Return all canonical non-standard (plus explicit Standard) editions found in title."""
+    normalized = normalize_title_punctuation(title)
     found: set[str] = set()
     for canonical, pattern in _EDITION_PATTERNS:
-        if pattern.search(title):
+        if pattern.search(normalized):
             found.add(canonical)
-    if _STANDARD_PATTERN.search(title):
+    if _STANDARD_PATTERN.search(normalized):
         found.add("Standard")
     return found
 
@@ -143,12 +157,12 @@ def extract_edition(title: str) -> str:
 
 def strip_edition_markers(title: str) -> str:
     """Remove edition words from a title to isolate the base game name."""
-    cleaned = title
+    cleaned = normalize_title_punctuation(title)
     for _, pattern in _EDITION_PATTERNS:
         cleaned = pattern.sub(" ", cleaned)
     cleaned = _STANDARD_PATTERN.sub(" ", cleaned)
     cleaned = re.sub(r"\bedition\b|\bиздание\b", " ", cleaned, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", cleaned).strip(" :-–—|/")
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def editions_match(expected_edition: Optional[str], listing_title: str) -> bool:
@@ -157,18 +171,24 @@ def editions_match(expected_edition: Optional[str], listing_title: str) -> bool:
 
     Rejects both direct mismatches (Standard vs Ultimate) and ambiguous
     multi-edition listings (e.g. "Standard / Deluxe / Ultimate", "Select an edition")
-    whose headline price reflects only the lowest tier.
+    whose headline price reflects only the lowest tier. Standard edition also
+    strictly rejects bundle and DLC listings.
     """
-    if _AMBIGUOUS_MULTI_EDITION_RE.search(listing_title):
+    normalized_listing = normalize_title_punctuation(listing_title)
+    if _AMBIGUOUS_MULTI_EDITION_RE.search(normalized_listing):
         return False
 
-    raw_target = (expected_edition or "Standard").strip() or "Standard"
+    raw_target = normalize_title_punctuation((expected_edition or "Standard").strip()) or "Standard"
     if _STANDARD_PATTERN.fullmatch(raw_target):
         target = "Standard"
     else:
         matched = [c for c, pat in _EDITION_PATTERNS if pat.search(raw_target)]
         target = matched[0] if len(matched) == 1 else raw_target
-    found = extract_all_editions(listing_title)
+
+    if target.lower() == "standard" and _STANDARD_REJECTED_MARKER_RE.search(normalized_listing):
+        return False
+
+    found = extract_all_editions(normalized_listing)
 
     if not found:
         return target.lower() == "standard"

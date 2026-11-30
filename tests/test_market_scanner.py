@@ -1406,7 +1406,7 @@ async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_fil
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
-        assert analyzer._max_detail_fetches == 8
+        assert analyzer._max_detail_fetches == 12
         listings = await analyzer.find_key_competitors("Halo Infinite Standard Edition", edition="Standard Edition")
 
     assert len(captured_params) == 1
@@ -1968,14 +1968,14 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
 @pytest.mark.asyncio
 async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_defaults():
     """
-    Verify fast client defaults (`max_detail_fetches=8`, `max_concurrency=8`, `min_delay_s=0.05`)
+    Verify fast client defaults (`max_detail_fetches=12`, `max_concurrency=8`, `min_delay_s=0.05`)
     and immediate early-exit in `find_key_competitors` as soon as 3 valid digital key
     competitors are confirmed in ascending `price_usd` order.
     """
     async with httpx.AsyncClient() as plain_client:
         default_plati = PlatiAnalyzer(plain_client)
         assert default_plati._search_rows == 100
-        assert default_plati._max_detail_fetches == 8
+        assert default_plati._max_detail_fetches == 12
         assert default_plati._http._semaphore._value == 8
         assert default_plati._http._min_delay_s == 0.05
         assert default_plati._http._timeout_s == 8.0
@@ -2776,7 +2776,7 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
         )
 
     assert set(seen_browse) == {"Deal", "TopPaid"}
-    assert plati_query_order == ["TopPaid AAA Blockbuster", "Mid Price Deal"]
+    assert plati_query_order == ["TopPaid AAA Blockbuster xbox", "Mid Price Deal xbox"]
     assert all(ps == 100 for ps in search_pagesizes)
     assert result.games_scanned == 3
     assert result.games_evaluated == 2
@@ -2794,3 +2794,238 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
     assert "Scan Complete" in captured_stdout
 
     await engine.dispose()
+
+
+def test_punctuation_normalization_and_edition_keywords_without_edition_word():
+    """
+    Verify:
+      1. Punctuation (`:`, `-`, `|`, `/`, `_`) normalizes into spaces so `"2:Ultimate"`
+         tokenizes cleanly into `["2", "ultimate"]`.
+      2. Primary edition keywords (`ultimate`, `deluxe`, `gold`, `complete`, `definitive`,
+         `goty`) match without requiring the literal word `"edition"`.
+      3. Standard edition strictly rejects `ultimate`, `deluxe`, `gold`, `complete`,
+         `bundle`, and `dlc` listings.
+      4. Ultimate edition matches any Xbox key listing containing `ultimate` for that base game.
+    """
+    from src.modules.market_scanner._editions import (
+        editions_match,
+        extract_edition,
+        normalize_title_punctuation,
+    )
+
+    for sep in (":", "-", "|", "/", "_"):
+        norm = normalize_title_punctuation(f"Red Dead Redemption 2{sep}Ultimate")
+        assert norm.lower().split() == ["red", "dead", "redemption", "2", "ultimate"]
+        assert extract_edition(f"Red Dead Redemption 2{sep}Ultimate Xbox Key") == "Ultimate"
+
+    for listing_title, expected_edition in [
+        ("RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY", "Ultimate"),
+        ("Alan Wake 2 Deluxe Xbox Key", "Deluxe"),
+        ("Far Cry 6 Gold Xbox Key", "Gold"),
+        ("The Witcher 3 Complete Xbox Key", "Complete"),
+        ("Mafia Definitive Xbox Key", "Definitive"),
+        ("Fallout 4 GOTY Xbox Key", "GOTY"),
+    ]:
+        assert extract_edition(listing_title) == expected_edition
+        assert editions_match(expected_edition, listing_title) is True
+
+    # Standard edition strictly rejects all non-standard editions + bundle + dlc
+    for rejected in [
+        "Red Dead Redemption 2 Ultimate Xbox Key",
+        "Red Dead Redemption 2 Deluxe Xbox Key",
+        "Red Dead Redemption 2 Gold Xbox Key",
+        "Red Dead Redemption 2 Complete Xbox Key",
+        "Red Dead Redemption 2 Bundle Xbox Key",
+        "Red Dead Redemption 2 DLC Xbox Key",
+    ]:
+        assert editions_match("Standard", rejected) is False
+        ok, _ = is_valid_xbox_key_listing(
+            xbox_title="Red Dead Redemption 2",
+            xbox_edition="Standard",
+            listing_title=rejected,
+            listing_description="25-digit official Xbox key",
+        )
+        assert ok is False, f"Standard should reject {rejected!r}"
+
+    # Ultimate matches Xbox key listings with colon-joined or word-only Ultimate
+    for valid_ult in [
+        "Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY",
+        "RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY",
+        "Red Dead Redemption 2 Ultimate Bundle Xbox Key",
+    ]:
+        ok, reason = is_valid_xbox_key_listing(
+            xbox_title="Red Dead Redemption 2: Ultimate Edition",
+            xbox_edition="Ultimate",
+            listing_title=valid_ult,
+            listing_description="25-digit official Xbox key",
+        )
+        assert ok is True, f"Ultimate should accept {valid_ult!r}, got {reason}"
+
+
+@pytest.mark.asyncio
+async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_12_detail_limit():
+    """
+    Verify PlatiAnalyzer finds actual lowest-price Xbox Ultimate keys ($15.98 & $16.15)
+    instead of higher-priced ($21.27) listings:
+      - Strips colons/punctuation and appends `" xbox"` -> `"Red Dead Redemption 2 Ultimate Edition xbox"`
+      - Passes `"order": "price"` and `"pagesize": 100` to `search.ashx`
+      - Pre-sorts candidates by USD price ascending and inspects up to 12 detail candidates
+        (surviving >8 sneaky rejections before hitting the 3 valid keys).
+    """
+    captured_search_params: list[dict[str, str]] = []
+    fetched_detail_ids: list[int] = []
+
+    # Include non-Xbox platforms, Standard edition, 9 sneaky account-activation Ultimate Xbox
+    # listings ($11.00-$14.50) to verify up to 12 detail fetches are allowed, then the two
+    # genuine cheap Xbox keys ($15.98 and $16.15) plus $21.27.
+    sneaky_listings = [
+        {
+            "id": 7000 + i,
+            "name": "Red Dead Redemption 2: Ultimate Edition Xbox Series X|S Key",
+            "id_seller": 800 + i,
+            "price_usd": f"{11.00 + i * 0.25:.2f}",
+            "is_available": 1,
+        }
+        for i in range(9)
+    ]
+
+    search_products = [
+        # Higher-priced listing appearing first in raw payload
+        {
+            "id": 7200,
+            "name": "Red Dead Redemption 2 Ultimate Edition Xbox Series X|S Key (Global)",
+            "id_seller": 910,
+            "price_usd": "21.27",
+            "is_available": 1,
+        },
+        # Non-Xbox platforms & Standard edition that must be filtered before /data
+        {
+            "id": 7301,
+            "name": "Red Dead Redemption 2: Ultimate Edition Steam Key",
+            "id_seller": 911,
+            "price_usd": "9.50",
+            "is_available": 1,
+        },
+        {
+            "id": 7302,
+            "name": "Red Dead Redemption 2: Ultimate Edition Rockstar Social Club Key",
+            "id_seller": 912,
+            "price_usd": "10.00",
+            "is_available": 1,
+        },
+        {
+            "id": 7303,
+            "name": "Red Dead Redemption 2: Ultimate Edition PSN Key",
+            "id_seller": 913,
+            "price_usd": "10.50",
+            "is_available": 1,
+        },
+        {
+            "id": 7304,
+            "name": "Red Dead Redemption 2 Xbox One X|S Key",
+            "id_seller": 914,
+            "price_usd": "10.99",
+            "is_available": 1,
+        },
+        # Actual cheapest valid Ultimate Xbox keys placed out-of-order in raw payload
+        {
+            "id": 7102,
+            "name": "RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY",
+            "id_seller": 902,
+            "price_usd": "16.15",
+            "is_available": 1,
+        },
+        {
+            "id": 7101,
+            "name": "Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY",
+            "id_seller": 901,
+            "price_usd": "15.98",
+            "is_available": 1,
+        },
+        *sneaky_listings,
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/search.ashx" in url_str:
+            captured_search_params.append(dict(request.url.params))
+            return httpx.Response(200, json={"products": search_products})
+        if "/api/products/" in url_str and "/data" in url_str:
+            pid = int(url_str.split("/api/products/")[1].split("/data")[0])
+            fetched_detail_ids.append(pid)
+            if 7000 <= pid < 7009:
+                idx = pid - 7000
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=pid,
+                        name="Red Dead Redemption 2: Ultimate Edition Xbox Series X|S Key",
+                        price_usd=f"{11.00 + idx * 0.25:.2f}",
+                        sells=50,
+                        seller_id=800 + idx,
+                        info="Покупка на ваш аккаунт Xbox с заходом!",
+                    ),
+                )
+            if pid == 7101:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=7101,
+                        name="Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY",
+                        price_usd="15.98",
+                        sells=42,
+                        seller_id=901,
+                        info="25-digit Xbox US/Global digital key code",
+                    ),
+                )
+            if pid == 7102:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=7102,
+                        name="RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY",
+                        price_usd="16.15",
+                        sells=31,
+                        seller_id=902,
+                        info="25-digit official Xbox key, no account login",
+                    ),
+                )
+            if pid == 7200:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=7200,
+                        name="Red Dead Redemption 2 Ultimate Edition Xbox Series X|S Key (Global)",
+                        price_usd="21.27",
+                        sells=19,
+                        seller_id=910,
+                        info="25-digit Xbox digital key",
+                    ),
+                )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
+        results, stats = await analyzer.find_key_competitors_with_stats(
+            "Red Dead Redemption 2: Ultimate Edition",
+            edition="Ultimate",
+        )
+
+    assert len(captured_search_params) == 1
+    params = captured_search_params[0]
+    assert params["query"] == "Red Dead Redemption 2 Ultimate Edition xbox"
+    assert params["order"] == "price"
+    assert params["pagesize"] == "100"
+    assert params["currency"] == "USD"
+
+    # 9 sneaky ($11..$13) + 3 genuine ($15.98, $16.15, $21.27) = 12 detail fetches
+    assert len(fetched_detail_ids) == 12
+    assert stats.detail_fetched == 12
+    assert [r.product_id for r in results] == [7101, 7102, 7200]
+    assert [r.price_usd for r in results] == [
+        Decimal("15.98"),
+        Decimal("16.15"),
+        Decimal("21.27"),
+    ]
+    assert results[0].title == "Red Dead Redemption 2:Ultimate Edition XBOX ONE X|S KEY"
+    assert results[1].title == "RED DEAD REDEMPTION 2 ULTIMATE XBOX KEY"

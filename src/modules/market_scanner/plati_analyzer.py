@@ -28,6 +28,7 @@ from src.core.schemas import CompetitorListing
 from src.modules.market_scanner._editions import (
     editions_match,
     extract_edition,
+    normalize_title_punctuation,
     strip_edition_markers,
 )
 from src.modules.market_scanner._http import RateLimitedHttpClient
@@ -120,7 +121,7 @@ _STRICT_DESC_REJECT_RE = re.compile(
     r"покупка\s+на\s+аккаунт|на\s+ваш\s+аккаунт|на\s+свой\s+аккаунт|на\s+новый\s+аккаунт|"
     r"с\s+заходом|активация\s+на\s+аккаунт|общий\s+аккаунт|домашний\s+аккаунт|"
     r"выдача\s+аккаунта|данные\s+от\s+аккаунта|логин\s+и\s+пароль|"
-    r"\bshared\s+account\b|\baccount\s+activation\b|\baccount\s+login\b|"
+    r"\bshared\s+account\b|\baccount\s+activation\b|(?<!\bno )(?<!\bnot )(?<!\bwithout )\baccount\s+login\b|"
     r"\b(?:buy|purchase|acquire)\s+(?:on|to)\s+your\s+(?:microsoft\s+)?account\b|"
     r"аренда|\brent\b|\bshared\b|\boffline\b|оффлайн|офлайн|"
     r"\bp[123]\b|\bп[123]\b|"
@@ -138,8 +139,8 @@ _STRICT_DESC_REJECT_RE = re.compile(
 _NEGATED_SAFE_PHRASES_RE = re.compile(
     r"(?:"
     r"без\s+(?:входа\s+(?:в|на)\s+)?аккаунт\w*|не\s+аккаунт\w*|"
-    r"\bnot\s+(?:an?\s+)?account\b|\bno\s+account\b|\bwithout\s+account\b|"
-    r"без\s+(?:входа|логин\w*)|\bno\s+login\b|"
+    r"\bnot\s+(?:an?\s+)?account(?:\s+login)?\b|\bno\s+account(?:\s+login)?\b|\bwithout\s+account(?:\s+login)?\b|"
+    r"без\s+(?:входа|логин\w*)|\b(?:no|without)\s+login\b|"
     r"без\s+(?:vpn|впн)|\b(?:no|without)\s+vpn\b|"
     r"\b(?:forever\s+)?(?:associated|linked|bound|stays?)\s+(?:with|inside)\s+your\s+microsoft\s+account\b|"
     r"\bkey\s+activation\s+service\s+to\s+your\s+account\b|"
@@ -158,6 +159,13 @@ _VPN_TOKEN_RE = re.compile(r"\b(?:vpn|впн)\b", re.IGNORECASE)
 _BARE_HOME_RE = re.compile(r"\bhome\b", re.IGNORECASE)
 
 
+_SEARCH_PUNCT_RE = re.compile(r"(?<!\d),(?!\d)|[;!?()[\]{}\"]+")
+_STANDARD_QUERY_TOKEN_RE = re.compile(
+    r"\bstandard(?:\s+edition)?\b|\bстандарт\w*(?:\s+издани\w*)?",
+    re.IGNORECASE,
+)
+
+
 def _strip_html(raw: Optional[str]) -> str:
     """Convert HTML description markup to clean plain text."""
     if not raw:
@@ -168,9 +176,10 @@ def _strip_html(raw: Optional[str]) -> str:
 
 
 def _clean_search_query(title: str) -> str:
-    """Normalize an Xbox Store game title for Digiseller catalog search."""
+    """Normalize an Xbox Store game title (colons & punctuation -> spaces) for Digiseller search."""
     cleaned = title.replace("™", "").replace("®", "").replace("©", "")
-    cleaned = re.sub(r"[–—]", " ", cleaned)
+    cleaned = normalize_title_punctuation(cleaned)
+    cleaned = _SEARCH_PUNCT_RE.sub(" ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -277,7 +286,9 @@ def _titles_match_game(xbox_title: str, listing_title: str) -> bool:
         return False
 
     # Reject DLC / subscription listings when the Xbox game itself is not a DLC/sub
-    if _DLC_OR_SUB_RE.search(listing_title) and not _DLC_OR_SUB_RE.search(xbox_title):
+    norm_listing = normalize_title_punctuation(listing_title)
+    norm_xbox = normalize_title_punctuation(xbox_title)
+    if _DLC_OR_SUB_RE.search(norm_listing) and not _DLC_OR_SUB_RE.search(norm_xbox):
         return False
 
     return True
@@ -525,7 +536,7 @@ class PlatiAnalyzer:
         httpx_client: httpx.AsyncClient,
         *,
         search_rows: int = 100,
-        max_detail_fetches: int = 8,
+        max_detail_fetches: int = 12,
         top_n: int = 5,
         max_concurrency: int = 8,
         min_delay_s: float = 0.05,
@@ -549,22 +560,35 @@ class PlatiAnalyzer:
         self,
         game_title: str,
         *,
+        edition: Optional[str] = None,
         category_id: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        """Query Plati.market public search endpoint for a cleaned Xbox game title."""
-        base_title = re.sub(
-            r"\bstandard(?:\s+edition)?\b",
-            "",
-            strip_edition_markers(game_title),
-            flags=re.IGNORECASE,
+        """Query Plati.market public search endpoint for a cleaned Xbox game title sorted by price."""
+        cleaned = _clean_search_query(game_title)
+        cleaned = _STANDARD_QUERY_TOKEN_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            cleaned = _clean_search_query(game_title)
+
+        if edition:
+            ed_clean = _clean_search_query(edition)
+            if (
+                ed_clean
+                and not _STANDARD_QUERY_TOKEN_RE.fullmatch(ed_clean)
+                and not re.search(rf"\b{re.escape(ed_clean)}\b", cleaned, re.IGNORECASE)
+            ):
+                cleaned = f"{cleaned} {ed_clean}".strip()
+
+        query = (
+            cleaned
+            if re.search(r"\bxbox\b", cleaned, re.IGNORECASE)
+            else f"{cleaned} xbox"
         )
-        query = _clean_search_query(base_title)
-        if not query:
-            query = _clean_search_query(game_title)
 
         params: dict[str, Any] = {
             "query": query,
             "currency": "USD",
+            "order": "price",
             "pagesize": max(self._search_rows, 100),
             "pagenum": 1,
             "response": "json",
@@ -635,7 +659,11 @@ class PlatiAnalyzer:
         """
         top_limit = limit if limit is not None else self._top_n
         stats = CompetitorScanStats()
-        raw_candidates = await self._search_raw_candidates(game_title, category_id=category_id)
+        raw_candidates = await self._search_raw_candidates(
+            game_title,
+            edition=edition if match_edition else None,
+            category_id=category_id,
+        )
         stats.raw_candidates = len(raw_candidates)
         if not raw_candidates:
             return [], stats
@@ -685,7 +713,7 @@ class PlatiAnalyzer:
             est_price = _extract_price_usd(item)
             if est_price is None:
                 est_price = _to_decimal_2dp(item.get("price"))
-            if est_price is None:
+            if est_price is None or est_price <= Decimal("0.00"):
                 est_price = Decimal("999999.00")
             prefiltered.append((est_price, pid))
 
