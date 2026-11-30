@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AbstractAsyncContextManager
 import contextvars
+import inspect
 import math
 import time
 from dataclasses import dataclass, field
@@ -64,8 +65,8 @@ CATALOG_REFRESHED_AT_KEY = "XBOX_CATALOG_REFRESHED_AT"
 DEFAULT_SCAN_LEASE_SECONDS = 90
 DEFAULT_SCAN_TIMEOUT_SECONDS = 40.0
 DEFAULT_CATALOG_CACHE_HOURS = 6
-DEFAULT_MAX_GAMES_PER_CYCLE = 6
-DEFAULT_RECHECK_COOLDOWN_HOURS = 2
+DEFAULT_MAX_GAMES_PER_CYCLE = 3
+DEFAULT_RECHECK_COOLDOWN_HOURS = 4
 
 # Guards only the sub-millisecond local DB read+write of SCAN_LOCK_UNTIL (never external HTTP)
 _lease_db_mutex = asyncio.Lock()
@@ -75,17 +76,88 @@ _scan_lease_held: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 @dataclass
+class ScanProgress:
+    """Live step and per-step timing telemetry for a running scan cycle."""
+
+    current_step: str = "initializing"
+    started_at: float = field(default_factory=time.monotonic)
+    step_started_at: float = field(default_factory=time.monotonic)
+    step_timings: dict[str, float] = field(default_factory=dict)
+
+    def start_step(self, step: str) -> None:
+        """Close the previous step timing and transition to ``step``."""
+        now_mono = time.monotonic()
+        if self.current_step and self.current_step != "initializing":
+            elapsed = round(max(0.0, now_mono - self.step_started_at), 2)
+            self.step_timings[self.current_step] = round(
+                self.step_timings.get(self.current_step, 0.0) + elapsed, 2
+            )
+        self.current_step = step
+        self.step_started_at = now_mono
+
+    def finish_current_step(self) -> None:
+        """Record elapsed seconds for the active step without starting a new one."""
+        now_mono = time.monotonic()
+        if self.current_step and self.current_step != "initializing":
+            elapsed = round(max(0.0, now_mono - self.step_started_at), 2)
+            self.step_timings[self.current_step] = round(
+                self.step_timings.get(self.current_step, 0.0) + elapsed, 2
+            )
+            self.step_started_at = now_mono
+
+    @property
+    def total_elapsed_seconds(self) -> float:
+        return round(max(0.0, time.monotonic() - self.started_at), 2)
+
+    @property
+    def current_step_elapsed_seconds(self) -> float:
+        return round(max(0.0, time.monotonic() - self.step_started_at), 2)
+
+    def format_timeout_detail(self) -> str:
+        """Format exact active step, step elapsed, total elapsed, and completed steps."""
+        completed = ", ".join(
+            f"{step}={sec:.2f}s" for step, sec in self.step_timings.items()
+        )
+        base = (
+            f"step={self.current_step} "
+            f"(step_elapsed={self.current_step_elapsed_seconds:.2f}s, "
+            f"total_elapsed={self.total_elapsed_seconds:.2f}s)"
+        )
+        return f"{base}; completed=[{completed}]" if completed else base
+
+
+class ScanTimeoutError(asyncio.TimeoutError):
+    """TimeoutError enriched with exact active scan step and elapsed time telemetry."""
+
+    def __init__(self, message: str, *, progress: Optional[ScanProgress] = None) -> None:
+        super().__init__(message)
+        self.progress = progress
+        self.current_step = progress.current_step if progress is not None else "unknown"
+        self.step_elapsed_seconds = (
+            progress.current_step_elapsed_seconds if progress is not None else 0.0
+        )
+        self.total_elapsed_seconds = (
+            progress.total_elapsed_seconds if progress is not None else 0.0
+        )
+        self.step_timings = dict(progress.step_timings) if progress is not None else {}
+
+
+@dataclass
 class ScanResult:
     """Structured output from a single market scanner cycle."""
 
     games_scanned: int = 0
     games_upserted: int = 0
+    games_evaluated: int = 0
     opportunities: list[MarketOpportunity] = field(default_factory=list)
     deal_scores: list[DealScore] = field(default_factory=list)
     listings_to_pause: list[ListingPauseAlert] = field(default_factory=list)
     panic_stopped: bool = False
     busy: bool = False
     timed_out: bool = False
+    elapsed_seconds: float = 0.0
+    current_step: str = ""
+    step_timings: dict[str, float] = field(default_factory=dict)
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -480,11 +552,39 @@ class ScannerService:
         *,
         min_competitor_sales: int = 5,
         funding_rate_strategy: Literal["conservative_max", "weighted_avg"] = "conservative_max",
+        max_games_per_cycle: int = DEFAULT_MAX_GAMES_PER_CYCLE,
+        recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
+        catalog_deals_only: bool = True,
+        catalog_max_items: int = 60,
     ) -> None:
         self._xbox_catalog = xbox_catalog
         self._plati_analyzer = plati_analyzer
         self._min_competitor_sales = max(0, min_competitor_sales)
         self._funding_rate_strategy = funding_rate_strategy
+        self._max_games_per_cycle = max(0, int(max_games_per_cycle))
+        self._recheck_cooldown_hours = max(0, int(recheck_cooldown_hours))
+        self._catalog_deals_only = bool(catalog_deals_only)
+        self._catalog_max_items = max(1, int(catalog_max_items))
+        self.last_progress: Optional[ScanProgress] = None
+
+    async def _fetch_catalog_games(
+        self,
+        *,
+        deals_only: bool,
+        max_items: int,
+    ) -> list[XboxGameData]:
+        """Call ``fetch_deals_and_top_games`` while tolerating minimal test doubles."""
+        fn = self._xbox_catalog.fetch_deals_and_top_games
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_kwargs or ("deals_only" in params and "max_items" in params):
+                return await fn(deals_only=deals_only, max_items=max_items)
+        except (TypeError, ValueError):
+            pass
+        return await fn()
 
     async def _load_existing_state(
         self,
@@ -569,24 +669,31 @@ class ScannerService:
         cache_cutoff = now_utc - timedelta(hours=cache_hours)
 
         refreshed_row = await session.get(SystemSetting, CATALOG_REFRESHED_AT_KEY)
+        has_fresh_catalog_stamp = False
         if refreshed_row is not None and refreshed_row.value.strip():
             refreshed_at = _parse_scan_lock_until(refreshed_row.value)
-            if refreshed_at is None or refreshed_at < cache_cutoff:
+            if (
+                refreshed_at is None
+                or refreshed_at < cache_cutoff
+                or refreshed_at > now_utc + timedelta(minutes=5)
+            ):
                 return None
+            has_fresh_catalog_stamp = True
 
-        fresh_sale_pid = await session.scalar(
-            select(XboxGame.product_id)
-            .where(
-                XboxGame.is_on_sale.is_(True),
-                or_(XboxGame.sale_end_at.is_(None), XboxGame.sale_end_at > now_utc),
-                XboxGame.last_checked_at.is_not(None),
-                XboxGame.last_checked_at >= cache_cutoff,
-                XboxGame.last_checked_at <= now_utc + timedelta(minutes=5),
+        if not has_fresh_catalog_stamp:
+            fresh_sale_pid = await session.scalar(
+                select(XboxGame.product_id)
+                .where(
+                    XboxGame.is_on_sale.is_(True),
+                    or_(XboxGame.sale_end_at.is_(None), XboxGame.sale_end_at > now_utc),
+                    XboxGame.last_checked_at.is_not(None),
+                    XboxGame.last_checked_at >= cache_cutoff,
+                    XboxGame.last_checked_at <= now_utc + timedelta(minutes=5),
+                )
+                .limit(1)
             )
-            .limit(1)
-        )
-        if fresh_sale_pid is None:
-            return None
+            if fresh_sale_pid is None:
+                return None
 
         cached_rows = (
             await session.scalars(
@@ -629,6 +736,9 @@ class ScannerService:
         catalog_cache_hours: int,
         force_refresh_catalog: bool,
         timeout_seconds: Optional[float],
+        deals_only: bool,
+        catalog_max_items: int,
+        progress: ScanProgress,
     ) -> ScanResult:
         soft_budget = (
             max(1.0, float(timeout_seconds) - 5.0)
@@ -644,10 +754,26 @@ class ScannerService:
             catalog_cache_hours=catalog_cache_hours,
             force_refresh_catalog=force_refresh_catalog,
             plati_budget_seconds=soft_budget,
+            deals_only=deals_only,
+            catalog_max_items=catalog_max_items,
+            progress=progress,
         )
-        if timeout_seconds is not None and timeout_seconds > 0:
-            return await asyncio.wait_for(coro, timeout=float(timeout_seconds))
-        return await coro
+        try:
+            if timeout_seconds is not None and timeout_seconds > 0:
+                return await asyncio.wait_for(coro, timeout=float(timeout_seconds))
+            return await coro
+        except asyncio.TimeoutError as exc:
+            progress.finish_current_step()
+            detail = progress.format_timeout_detail()
+            logger.warning(
+                "Market scan cycle timed out after {}s ({})",
+                timeout_seconds,
+                detail,
+            )
+            raise ScanTimeoutError(
+                f"Scan timed out after {timeout_seconds}s at {detail}",
+                progress=progress,
+            ) from exc
 
     async def run_scan_cycle(
         self,
@@ -655,28 +781,54 @@ class ScannerService:
         *,
         xbox_category_id: Optional[int] = None,
         now: Optional[datetime] = None,
-        max_games_per_cycle: int = DEFAULT_MAX_GAMES_PER_CYCLE,
-        recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
+        max_games_per_cycle: Optional[int] = None,
+        recheck_cooldown_hours: Optional[int] = None,
         catalog_cache_hours: int = DEFAULT_CATALOG_CACHE_HOURS,
         force_refresh_catalog: bool = False,
         timeout_seconds: Optional[float] = DEFAULT_SCAN_TIMEOUT_SECONDS,
+        deals_only: Optional[bool] = None,
+        catalog_max_items: Optional[int] = None,
+        progress: Optional[ScanProgress] = None,
     ) -> ScanResult:
         """
         Execute one bounded market scan cycle guarded by the self-healing DB lease
         ``SCAN_LOCK_UNTIL`` (90s TTL) and a hard 40s ``asyncio.wait_for`` timeout.
         """
         now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+        resolved_max_games = (
+            self._max_games_per_cycle
+            if max_games_per_cycle is None
+            else max(0, int(max_games_per_cycle))
+        )
+        resolved_cooldown = (
+            self._recheck_cooldown_hours
+            if recheck_cooldown_hours is None
+            else max(0, int(recheck_cooldown_hours))
+        )
+        resolved_deals_only = (
+            self._catalog_deals_only if deals_only is None else bool(deals_only)
+        )
+        resolved_max_items = (
+            self._catalog_max_items
+            if catalog_max_items is None
+            else max(1, int(catalog_max_items))
+        )
+        active_progress = progress if progress is not None else ScanProgress()
+        self.last_progress = active_progress
 
         if _scan_lease_held.get():
             return await self._run_scan_with_timeout(
                 session,
                 xbox_category_id=xbox_category_id,
                 now_utc=now_utc,
-                max_games_per_cycle=max_games_per_cycle,
-                recheck_cooldown_hours=recheck_cooldown_hours,
+                max_games_per_cycle=resolved_max_games,
+                recheck_cooldown_hours=resolved_cooldown,
                 catalog_cache_hours=catalog_cache_hours,
                 force_refresh_catalog=force_refresh_catalog,
                 timeout_seconds=timeout_seconds,
+                deals_only=resolved_deals_only,
+                catalog_max_items=resolved_max_items,
+                progress=active_progress,
             )
 
         if await is_panic_stopped(session):
@@ -695,11 +847,14 @@ class ScannerService:
                 session,
                 xbox_category_id=xbox_category_id,
                 now_utc=now_utc,
-                max_games_per_cycle=max_games_per_cycle,
-                recheck_cooldown_hours=recheck_cooldown_hours,
+                max_games_per_cycle=resolved_max_games,
+                recheck_cooldown_hours=resolved_cooldown,
                 catalog_cache_hours=catalog_cache_hours,
                 force_refresh_catalog=force_refresh_catalog,
                 timeout_seconds=timeout_seconds,
+                deals_only=resolved_deals_only,
+                catalog_max_items=resolved_max_items,
+                progress=active_progress,
             )
         except BaseException:
             scan_failed = True
@@ -724,31 +879,46 @@ class ScannerService:
         catalog_cache_hours: int = DEFAULT_CATALOG_CACHE_HOURS,
         force_refresh_catalog: bool = False,
         plati_budget_seconds: Optional[float] = None,
+        deals_only: bool = True,
+        catalog_max_items: int = 60,
+        progress: Optional[ScanProgress] = None,
     ) -> ScanResult:
         """
         Internal scan cycle implementation:
           1. Abort immediately if PANIC_STOP is active.
           2. Reuse fresh 6-hour ``XboxGame`` DB sale cache when available (unless
-             ``force_refresh_catalog=True``), otherwise fetch giftable Xbox US games.
-          3. Filter out active listings, skipped opportunities, and games recently checked
-             within ``recheck_cooldown_hours``, sort remaining candidates by discount %
-             descending, and slice to ``max_games_per_cycle``.
-          4. Fetch Plati key competitors via HTTP for the bounded slice (zero DB writes).
-          5. Persist ``XboxGame`` upserts/timestamps, run Expiry & Margin Guard, and stage
-             ``MarketOpportunity`` rows in a single short DB write phase.
+             ``force_refresh_catalog=True``), otherwise fetch bounded Xbox US deals
+             and COMMIT ``XboxGame`` rows to DB immediately BEFORE any Plati lookups.
+          3. Run Expiry & Margin Guard on active ``DigisellerListing`` rows.
+          4. Filter out active listings, skipped opportunities, non-sale games, and
+             games checked within ``recheck_cooldown_hours`` (default 4h), sort by
+             discount % descending, and slice to ``max_games_per_cycle`` (default 3).
+          5. Evaluate the 3 games ONE BY ONE: fetch Plati competitors (no DB lock held),
+             then immediately update ``XboxGame.last_checked_at`` + stage/commit any new
+             or updated ``MarketOpportunity`` after EACH game finishes.
         """
         now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+        active_progress = progress if progress is not None else ScanProgress()
+        self.last_progress = active_progress
 
+        active_progress.start_step("checking_panic_stop")
         if await is_panic_stopped(session):
             logger.warning("PANIC_STOP is active — aborting market scan cycle")
-            return ScanResult(panic_stopped=True)
+            active_progress.finish_current_step()
+            return ScanResult(
+                panic_stopped=True,
+                elapsed_seconds=active_progress.total_elapsed_seconds,
+                current_step=active_progress.current_step,
+                step_timings=dict(active_progress.step_timings),
+            )
 
         if settings.DRY_RUN:
             logger.info(
                 "DRY_RUN=True: staging pending_approval opportunities in DB only; no live listings altered"
             )
 
-        # Phase 1: Reuse 6h XboxGame DB cache or fetch live Xbox US catalog (zero write lock held)
+        # Phase 1: Reuse 6h XboxGame DB cache or fetch bounded Xbox US deals & commit immediately
+        active_progress.start_step("loading_catalog_cache")
         games: list[XboxGameData] = []
         used_catalog_cache = False
         if not force_refresh_catalog:
@@ -767,109 +937,43 @@ class ScannerService:
                 )
 
         if not used_catalog_cache:
-            games = await self._xbox_catalog.fetch_deals_and_top_games()
-
-        # Phase 2: Read-only DB queries (SELECT only — zero writes)
-        accounts = (
-            await session.execute(
-                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            active_progress.start_step("fetching_xbox_catalog")
+            games = await self._fetch_catalog_games(
+                deals_only=deals_only,
+                max_items=catalog_max_items,
             )
-        ).scalars().all()
 
         giftable_games = [g for g in games if g.is_giftable]
         opps_by_pid, active_listing_pids, existing_games_by_pid = await self._load_existing_state(
             session, [g.product_id for g in giftable_games]
         )
 
-        cooldown_hours = max(0, int(recheck_cooldown_hours))
-        cooldown_cutoff = now_utc - timedelta(hours=cooldown_hours)
-        eligible_candidates: list[tuple[XboxGameInfo, Optional[MarketOpportunity]]] = []
-
-        for game in giftable_games:
-            if game.product_id in active_listing_pids:
-                continue
-
-            should_skip, pending_opp = self._classify_existing_opportunities(
-                opps_by_pid.get(game.product_id, ()), now_utc
-            )
-            if should_skip:
-                continue
-
-            existing_game = existing_games_by_pid.get(game.product_id)
-            if existing_game is not None and cooldown_hours > 0:
-                last_checked = _ensure_utc(existing_game.last_checked_at)
-                if last_checked is not None and last_checked > cooldown_cutoff:
-                    old_cost = _round2(
-                        Decimal(
-                            str(
-                                existing_game.us_sale_price_usd
-                                if existing_game.is_on_sale
-                                and existing_game.us_sale_price_usd is not None
-                                else existing_game.us_list_price_usd
-                            )
-                        )
+        # Snapshot prior DB pricing/timestamps BEFORE catalog upsert so cooldown & price-change bypass remain accurate
+        prior_game_state: dict[str, tuple[Decimal, bool, Optional[datetime]]] = {}
+        for pid, row in existing_games_by_pid.items():
+            old_cost = _round2(
+                Decimal(
+                    str(
+                        row.us_sale_price_usd
+                        if row.is_on_sale and row.us_sale_price_usd is not None
+                        else row.us_list_price_usd
                     )
-                    new_cost = _round2(
-                        game.us_sale_price_usd
-                        if game.is_on_sale and game.us_sale_price_usd is not None
-                        else game.us_list_price_usd
-                    )
-                    if old_cost == new_cost and bool(existing_game.is_on_sale) == bool(
-                        game.is_on_sale
-                    ):
-                        continue
-
-            eligible_candidates.append((game, pending_opp))
-
-        # Prioritize steepest discount deals first and slice to bounded batch size
-        eligible_candidates.sort(
-            key=lambda item: _discount_percentage(item[0]),
-            reverse=True,
-        )
-        batch_limit = max(0, int(max_games_per_cycle))
-        selected_candidates = eligible_candidates[:batch_limit]
-
-        # Phase 3: External HTTP fetch #2 (Plati competitors) — still ZERO writes
-        fetched_candidates: list[
-            tuple[XboxGameInfo, Optional[MarketOpportunity], list[CompetitorListing]]
-        ] = []
-        plati_checked_pids: set[str] = set()
-        plati_deadline = (
-            time.monotonic() + plati_budget_seconds
-            if plati_budget_seconds is not None and plati_budget_seconds > 0
-            else None
-        )
-
-        for game, pending_opp in selected_candidates:
-            if plati_deadline is not None and time.monotonic() >= plati_deadline:
-                logger.warning(
-                    "Scan cycle soft Plati budget ({:.1f}s) reached after {} checks; persisting partial results",
-                    plati_budget_seconds,
-                    len(fetched_candidates),
                 )
-                break
-
-            competitors: list[CompetitorListing] = await self._plati_analyzer.find_key_competitors(
-                game.title,
-                edition=game.edition,
-                category_id=xbox_category_id,
             )
-            plati_checked_pids.add(game.product_id)
-            if not competitors:
-                continue
-            fetched_candidates.append((game, pending_opp, competitors))
+            prior_game_state[pid] = (
+                old_cost,
+                bool(row.is_on_sale),
+                _ensure_utc(row.last_checked_at),
+            )
 
-        # Phase 4: Short DB write transaction (milliseconds, zero external HTTP calls)
-        if used_catalog_cache:
-            upserted_count = 0
-            for pid in plati_checked_pids:
-                cached_game = existing_games_by_pid.get(pid)
-                if cached_game is not None:
-                    cached_game.last_checked_at = now_utc
-        else:
-            checked_pids = set(active_listing_pids) | plati_checked_pids
+        upserted_count = 0
+        if not used_catalog_cache:
+            active_progress.start_step("persisting_xbox_catalog")
             upserted_count = await upsert_xbox_games(
-                session, games, now=now_utc, checked_product_ids=checked_pids
+                session,
+                games,
+                now=now_utc,
+                checked_product_ids=set(active_listing_pids),
             )
             if games:
                 refreshed_row = await session.get(SystemSetting, CATALOG_REFRESHED_AT_KEY)
@@ -881,6 +985,16 @@ class ScannerService:
                     )
                 else:
                     refreshed_row.value = now_utc.isoformat()
+            # Commit Xbox catalog IMMEDIATELY before starting any Plati competitor lookups
+            await session.commit()
+
+        # Phase 2: Load active MS accounts & run Expiry/Margin Guard against fresh DB catalog
+        active_progress.start_step("checking_expiry_and_margin_guard")
+        accounts = (
+            await session.execute(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).scalars().all()
         listings_to_pause = await check_expiry_and_profit_guard(
             session,
             accounts,
@@ -888,91 +1002,178 @@ class ScannerService:
             funding_rate_strategy=self._funding_rate_strategy,
         )
 
+        # Phase 3: Select up to `max_games_per_cycle` uninspected sale games sorted by discount % desc
+        active_progress.start_step("selecting_candidates")
+        cooldown_hours = max(0, int(recheck_cooldown_hours))
+        cooldown_cutoff = now_utc - timedelta(hours=cooldown_hours)
+        eligible_candidates: list[tuple[XboxGameInfo, Optional[MarketOpportunity]]] = []
+
+        for game in giftable_games:
+            if game.product_id in active_listing_pids:
+                continue
+            if not game.is_on_sale:
+                continue
+
+            should_skip, pending_opp = self._classify_existing_opportunities(
+                opps_by_pid.get(game.product_id, ()), now_utc
+            )
+            if should_skip:
+                continue
+
+            prior = prior_game_state.get(game.product_id)
+            if prior is not None and cooldown_hours > 0:
+                old_cost, old_on_sale, last_checked = prior
+                if last_checked is not None and last_checked > cooldown_cutoff:
+                    new_cost = _round2(
+                        game.us_sale_price_usd
+                        if game.is_on_sale and game.us_sale_price_usd is not None
+                        else game.us_list_price_usd
+                    )
+                    if old_cost == new_cost and old_on_sale == bool(game.is_on_sale):
+                        continue
+
+            eligible_candidates.append((game, pending_opp))
+
+        eligible_candidates.sort(
+            key=lambda item: _discount_percentage(item[0]),
+            reverse=True,
+        )
+        batch_limit = max(0, int(max_games_per_cycle))
+        selected_candidates = eligible_candidates[:batch_limit]
+
+        # Phase 4: Process selected games ONE BY ONE and commit progress after EACH game
         min_profit = settings.min_net_profit_decimal
         total_fee = settings.total_fee_decimal
         created_or_updated: list[MarketOpportunity] = []
         deal_scores: list[DealScore] = []
+        games_evaluated = 0
+        plati_deadline = (
+            active_progress.started_at + plati_budget_seconds
+            if plati_budget_seconds is not None and plati_budget_seconds > 0
+            else None
+        )
 
-        for game, pending_opp, competitors in fetched_candidates:
-            total_competitor_sales = sum(c.sales_count for c in competitors)
-            if total_competitor_sales < self._min_competitor_sales:
-                logger.debug(
-                    "Skipping illiquid game {pid} ({title}): total competitor sales {sales} < {min_sales}",
+        for game, pending_opp in selected_candidates:
+            if plati_deadline is not None and time.monotonic() >= plati_deadline:
+                logger.warning(
+                    "Scan cycle soft Plati budget ({:.1f}s) reached after {} checks; stopping batch cleanly",
+                    plati_budget_seconds,
+                    games_evaluated,
+                )
+                break
+
+            active_progress.start_step(f"checking_plati:{game.title}")
+            try:
+                competitors: list[CompetitorListing] = await self._plati_analyzer.find_key_competitors(
+                    game.title,
+                    edition=game.edition,
+                    category_id=xbox_category_id,
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "Plati competitor check failed for {pid} ({title}): {err}",
                     pid=game.product_id,
                     title=game.title,
-                    sales=total_competitor_sales,
-                    min_sales=self._min_competitor_sales,
+                    err=str(exc),
                 )
                 continue
 
-            lowest = competitors[0]
-            xbox_cost = (
-                game.us_sale_price_usd
-                if game.is_on_sale and game.us_sale_price_usd is not None
-                else game.us_list_price_usd
-            )
-            effective_rate = compute_effective_funding_rate(
-                accounts, xbox_cost, now=now_utc, strategy=self._funding_rate_strategy
-            )
-            deal = score_deal(
-                game=game,
-                competitor_price_usd=lowest.price_usd,
-                competitor_product_id=str(lowest.product_id),
-                competitor_sales_count=total_competitor_sales,
-                funding_rate=effective_rate,
-                min_profit_usd=min_profit,
-                total_fee_pct=total_fee,
-            )
-            deal_scores.append(deal)
+            games_evaluated += 1
+            staged_opp: Optional[MarketOpportunity] = None
 
-            if not deal.is_viable:
-                logger.debug(
-                    "Skipping low-profit game {pid} ({title}): profit ${profit} < ${min_profit}",
-                    pid=game.product_id,
-                    title=game.title,
-                    profit=deal.expected_net_profit_usd,
-                    min_profit=min_profit,
-                )
-                continue
+            if competitors:
+                total_competitor_sales = sum(c.sales_count for c in competitors)
+                if total_competitor_sales < self._min_competitor_sales:
+                    logger.debug(
+                        "Skipping illiquid game {pid} ({title}): total competitor sales {sales} < {min_sales}",
+                        pid=game.product_id,
+                        title=game.title,
+                        sales=total_competitor_sales,
+                        min_sales=self._min_competitor_sales,
+                    )
+                else:
+                    lowest = competitors[0]
+                    xbox_cost = (
+                        game.us_sale_price_usd
+                        if game.is_on_sale and game.us_sale_price_usd is not None
+                        else game.us_list_price_usd
+                    )
+                    effective_rate = compute_effective_funding_rate(
+                        accounts, xbox_cost, now=now_utc, strategy=self._funding_rate_strategy
+                    )
+                    deal = score_deal(
+                        game=game,
+                        competitor_price_usd=lowest.price_usd,
+                        competitor_product_id=str(lowest.product_id),
+                        competitor_sales_count=total_competitor_sales,
+                        funding_rate=effective_rate,
+                        min_profit_usd=min_profit,
+                        total_fee_pct=total_fee,
+                    )
+                    deal_scores.append(deal)
 
-            if pending_opp is None:
-                opp = MarketOpportunity(
-                    xbox_product_id=game.product_id,
-                    lowest_plati_key_price_usd=float(lowest.price_usd),
-                    competitor_product_id=str(lowest.product_id),
-                    competitor_sales_count=total_competitor_sales,
-                    suggested_sell_price_usd=float(deal.suggested_sell_price_usd),
-                    expected_net_profit_usd=float(deal.expected_net_profit_usd),
-                    effective_funding_rate=float(effective_rate),
-                    status=OpportunityStatus.pending_approval.value,
-                )
-                session.add(opp)
-                created_or_updated.append(opp)
-            else:
-                pending_opp.lowest_plati_key_price_usd = float(lowest.price_usd)
-                pending_opp.competitor_product_id = str(lowest.product_id)
-                pending_opp.competitor_sales_count = total_competitor_sales
-                pending_opp.suggested_sell_price_usd = float(deal.suggested_sell_price_usd)
-                pending_opp.expected_net_profit_usd = float(deal.expected_net_profit_usd)
-                pending_opp.effective_funding_rate = float(effective_rate)
-                created_or_updated.append(pending_opp)
+                    if not deal.is_viable:
+                        logger.debug(
+                            "Skipping low-profit game {pid} ({title}): profit ${profit} < ${min_profit}",
+                            pid=game.product_id,
+                            title=game.title,
+                            profit=deal.expected_net_profit_usd,
+                            min_profit=min_profit,
+                        )
+                    elif pending_opp is None:
+                        opp = MarketOpportunity(
+                            xbox_product_id=game.product_id,
+                            lowest_plati_key_price_usd=float(lowest.price_usd),
+                            competitor_product_id=str(lowest.product_id),
+                            competitor_sales_count=total_competitor_sales,
+                            suggested_sell_price_usd=float(deal.suggested_sell_price_usd),
+                            expected_net_profit_usd=float(deal.expected_net_profit_usd),
+                            effective_funding_rate=float(effective_rate),
+                            status=OpportunityStatus.pending_approval.value,
+                        )
+                        session.add(opp)
+                        staged_opp = opp
+                    else:
+                        pending_opp.lowest_plati_key_price_usd = float(lowest.price_usd)
+                        pending_opp.competitor_product_id = str(lowest.product_id)
+                        pending_opp.competitor_sales_count = total_competitor_sales
+                        pending_opp.suggested_sell_price_usd = float(deal.suggested_sell_price_usd)
+                        pending_opp.expected_net_profit_usd = float(deal.expected_net_profit_usd)
+                        pending_opp.effective_funding_rate = float(effective_rate)
+                        staged_opp = pending_opp
 
-        await session.flush()
+            active_progress.start_step(f"committing_game:{game.title}")
+            db_game = await session.get(XboxGame, game.product_id)
+            if db_game is not None:
+                db_game.last_checked_at = now_utc
+            await session.commit()
+
+            if staged_opp is not None:
+                created_or_updated.append(staged_opp)
+
+        active_progress.finish_current_step()
+        total_elapsed = active_progress.total_elapsed_seconds
         logger.info(
-            "Scan cycle complete: scanned={scanned}, upserted={upserted}, "
-            "opportunities={opps}, pause_alerts={pauses}",
+            "Scan cycle complete in {elapsed:.2f}s: scanned={scanned}, upserted={upserted}, "
+            "evaluated={evaluated}, opportunities={opps}, pause_alerts={pauses}",
+            elapsed=total_elapsed,
             scanned=len(games),
             upserted=upserted_count,
+            evaluated=games_evaluated,
             opps=len(created_or_updated),
             pauses=len(listings_to_pause),
         )
         return ScanResult(
             games_scanned=len(games),
             games_upserted=upserted_count,
+            games_evaluated=games_evaluated,
             opportunities=created_or_updated,
             deal_scores=deal_scores,
             listings_to_pause=listings_to_pause,
             panic_stopped=False,
+            elapsed_seconds=total_elapsed,
+            current_step="completed",
+            step_timings=dict(active_progress.step_timings),
         )
 
 
@@ -986,12 +1187,18 @@ async def run_scan_cycle(
     recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
     catalog_cache_hours: int = DEFAULT_CATALOG_CACHE_HOURS,
     force_refresh_catalog: bool = False,
+    deals_only: bool = True,
+    catalog_max_items: int = 60,
 ) -> ScanResult:
     """Convenience entrypoint wiring XboxCatalogClient + PlatiAnalyzer + ScannerService."""
     service = ScannerService(
         xbox_catalog=XboxCatalogClient(httpx_client),
         plati_analyzer=PlatiAnalyzer(httpx_client),
         min_competitor_sales=min_competitor_sales,
+        max_games_per_cycle=max_games_per_cycle,
+        recheck_cooldown_hours=recheck_cooldown_hours,
+        catalog_deals_only=deals_only,
+        catalog_max_items=catalog_max_items,
     )
     return await service.run_scan_cycle(
         session,
@@ -1000,4 +1207,6 @@ async def run_scan_cycle(
         recheck_cooldown_hours=recheck_cooldown_hours,
         catalog_cache_hours=catalog_cache_hours,
         force_refresh_catalog=force_refresh_catalog,
+        deals_only=deals_only,
+        catalog_max_items=catalog_max_items,
     )

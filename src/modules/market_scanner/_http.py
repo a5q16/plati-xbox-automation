@@ -72,9 +72,18 @@ class RateLimitedHttpClient:
         *,
         params: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
+        timeout_s: Optional[float] = None,
+        max_retries: Optional[int] = None,
     ) -> httpx.Response:
         """Execute GET with concurrency bound, rate limiting, and retry/backoff."""
-        return await self._request("GET", url, params=params, headers=headers)
+        return await self._request(
+            "GET",
+            url,
+            params=params,
+            headers=headers,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
 
     async def post(
         self,
@@ -83,9 +92,19 @@ class RateLimitedHttpClient:
         params: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
         json: Optional[Any] = None,
+        timeout_s: Optional[float] = None,
+        max_retries: Optional[int] = None,
     ) -> httpx.Response:
         """Execute POST with concurrency bound, rate limiting, and retry/backoff."""
-        return await self._request("POST", url, params=params, headers=headers, json=json)
+        return await self._request(
+            "POST",
+            url,
+            params=params,
+            headers=headers,
+            json=json,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
 
     async def _request(
         self,
@@ -95,11 +114,15 @@ class RateLimitedHttpClient:
         params: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
         json: Optional[Any] = None,
+        timeout_s: Optional[float] = None,
+        max_retries: Optional[int] = None,
     ) -> httpx.Response:
         """Execute HTTP request with concurrency bound, rate limiting, and retry/backoff."""
         last_exc: Optional[Exception] = None
+        effective_timeout = self._timeout_s if timeout_s is None else float(timeout_s)
+        effective_retries = self._max_retries if max_retries is None else max(0, int(max_retries))
 
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(effective_retries + 1):
             async with self._semaphore:
                 await self._throttle()
                 try:
@@ -109,11 +132,11 @@ class RateLimitedHttpClient:
                         params=params,
                         headers=headers,
                         json=json,
-                        timeout=self._timeout_s,
+                        timeout=effective_timeout,
                     )
                 except httpx.RequestError as exc:
                     last_exc = exc
-                    if attempt >= self._max_retries:
+                    if attempt >= effective_retries:
                         raise
                     delay = self._compute_delay(attempt)
                     logger.warning(
@@ -121,7 +144,7 @@ class RateLimitedHttpClient:
                         method=method,
                         url=url,
                         attempt=attempt + 1,
-                        total=self._max_retries + 1,
+                        total=effective_retries + 1,
                         err=str(exc),
                         delay=delay,
                     )
@@ -129,7 +152,7 @@ class RateLimitedHttpClient:
                     continue
 
             if response.status_code in RETRYABLE_STATUS_CODES:
-                if attempt >= self._max_retries:
+                if attempt >= effective_retries:
                     response.raise_for_status()
                 delay = self._compute_delay(attempt, response)
                 logger.warning(
@@ -137,7 +160,7 @@ class RateLimitedHttpClient:
                     status=response.status_code,
                     url=url,
                     attempt=attempt + 1,
-                    total=self._max_retries + 1,
+                    total=effective_retries + 1,
                     delay=delay,
                 )
                 await asyncio.sleep(delay)

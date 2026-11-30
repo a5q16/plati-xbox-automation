@@ -543,6 +543,7 @@ def test_unified_runner_module_imports():
     assert callable(unified_main.run_platform)
     assert callable(unified_main.main)
     assert isinstance(unified_main.app, FastAPI)
+    assert unified_main.app.state.serverless_scan_limit == 3
 
 
 # ------------------------------------------------------------------ #
@@ -768,6 +769,8 @@ async def test_cron_fast_and_cron_scan_endpoints(
         assert scan_data["status"] == "ok"
         assert scan_data["games_scanned"] == 5
         assert scan_data["pending_deal_cards"] == 1
+        assert "elapsed_seconds" in scan_data
+        assert "games_evaluated" in scan_data
 
     assert any("Scanned Deal Game" in msg for msg in bot.sent_messages)
 
@@ -782,3 +785,67 @@ async def test_cron_fast_and_cron_scan_endpoints(
         )
         assert l_fast is not None and l_fast.current_price_usd == pytest.approx(27.98)
         assert l_exp is not None and l_exp.is_active is False
+
+
+async def test_cron_scan_serverless_limit_and_timeout_telemetry(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Verify serverless app wiring (``serverless_scan_limit=3``):
+      1. ``create_app(..., serverless_scan_limit=3)`` configures ``XboxCatalogClient``
+         with ``max_items_per_list=60`` (not 3) and ``ScannerService`` with
+         ``max_games_per_cycle=3`` & ``catalog_deals_only=True``.
+      2. ``/api/cron/scan`` reports exact ``current_step`` and elapsed seconds on timeout.
+    """
+    import asyncio
+    from src.modules.fulfillment_portal import routes as routes_mod
+    from src.modules.market_scanner.scanner_service import ScanProgress
+
+    monkeypatch.setattr(settings, "CRON_SECRET", "cron-secret-xyz")
+    monkeypatch.setattr(routes_mod, "DEFAULT_SCAN_TIMEOUT_SECONDS", 0.05)
+
+    captured: dict[str, Any] = {}
+
+    class SlowTelemetryScanner:
+        def __init__(self, *, xbox_catalog, plati_analyzer, max_games_per_cycle, catalog_deals_only, catalog_max_items):
+            captured["xbox_max_items"] = xbox_catalog._max_items_per_list
+            captured["xbox_timeout_s"] = xbox_catalog._http._timeout_s
+            captured["xbox_max_retries"] = xbox_catalog._http._max_retries
+            captured["max_games_per_cycle"] = max_games_per_cycle
+            captured["catalog_deals_only"] = catalog_deals_only
+            captured["catalog_max_items"] = catalog_max_items
+            self.last_progress: ScanProgress | None = None
+
+        async def run_scan_cycle(self, session, **kwargs):
+            prog = ScanProgress()
+            prog.start_step("checking_plati:Timeout Test Game")
+            self.last_progress = prog
+            await asyncio.sleep(0.2)
+
+    monkeypatch.setattr(routes_mod, "ScannerService", SlowTelemetryScanner)
+
+    app = create_app(
+        session_factory=db_setup,
+        digiseller_client=MagicMock(),
+        bot=RecordingBot(),
+        serverless_scan_limit=3,
+    )
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        resp = await client.get("/api/cron/scan?secret=cron-secret-xyz")
+        assert resp.status_code == 200
+        data = resp.json()
+
+    assert captured["xbox_max_items"] == 60
+    assert captured["xbox_timeout_s"] == 8.0
+    assert captured["xbox_max_retries"] == 1
+    assert captured["max_games_per_cycle"] == 3
+    assert captured["catalog_deals_only"] is True
+    assert captured["catalog_max_items"] == 60
+
+    assert data["status"] == "timeout"
+    assert data["current_step"] == "checking_plati:Timeout Test Game"
+    assert "checking_plati:Timeout Test Game" in data["detail"]
+    assert data["total_elapsed_seconds"] >= 0.0

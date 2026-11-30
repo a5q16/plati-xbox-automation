@@ -21,7 +21,10 @@ from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.fulfillment_portal.routes import SessionFactory, _is_panic_stopped, router
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepricerService
-from src.modules.market_scanner.scanner_service import ScannerService
+from src.modules.market_scanner.scanner_service import (
+    DEFAULT_MAX_GAMES_PER_CYCLE,
+    ScannerService,
+)
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 from src.modules.telegram_bot.bot import create_bot_and_dispatcher
 
@@ -84,22 +87,32 @@ def create_app(
             assert managed_http is not None
             application.state.plati_analyzer = PlatiAnalyzer(managed_http)
 
+        is_serverless = serverless_scan_limit is not None
+        catalog_limit = 60 if is_serverless else 200
+        batch_limit = serverless_scan_limit or DEFAULT_MAX_GAMES_PER_CYCLE
+
         if getattr(application.state, "xbox_catalog", None) is None and managed_http is not None:
             application.state.xbox_catalog = XboxCatalogClient(
                 managed_http,
-                max_items_per_list=serverless_scan_limit or 200,
+                max_items_per_list=catalog_limit,
+                max_retries=1,
+                timeout_s=8.0,
             )
 
         if getattr(application.state, "scanner_service", None) is None:
             assert managed_http is not None
-            scan_limit = serverless_scan_limit or 200
             xbox_cat = getattr(application.state, "xbox_catalog", None) or XboxCatalogClient(
                 managed_http,
-                max_items_per_list=scan_limit,
+                max_items_per_list=catalog_limit,
+                max_retries=1,
+                timeout_s=8.0,
             )
             application.state.scanner_service = ScannerService(
                 xbox_catalog=xbox_cat,
                 plati_analyzer=application.state.plati_analyzer,
+                max_games_per_cycle=batch_limit,
+                catalog_deals_only=True,
+                catalog_max_items=60,
             )
 
         if getattr(application.state, "dp", None) is None:

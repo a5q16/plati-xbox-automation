@@ -23,6 +23,7 @@ import inspect
 import math
 import re
 import shlex
+import time
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
@@ -62,6 +63,7 @@ from src.modules.market_scanner.scanner_service import (
     DEFAULT_SCAN_TIMEOUT_SECONDS,
     SCAN_LOCK_BUSY_MESSAGE,
     _scan_lease_held,
+    ScanProgress,
     ScannerService,
     acquire_scan_lease,
     compute_effective_funding_rate,
@@ -1867,19 +1869,32 @@ async def cmd_scan(
 
     token = _scan_lease_held.set(True)
     try:
-        await message.answer("🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)...")
+        await message.answer("🔍 جاري فحص أسرع 3 عروض جديدة في السوق (5–10 ثوانٍ)...")
+        progress = ScanProgress()
+        scan_started_at = time.monotonic()
+        active_scanner: Any = None
 
         async def _execute_scan() -> tuple[Any, list[Any], dict[str, XboxGame]]:
+            nonlocal active_scanner
             async with sf() as session:
                 if await is_panic_stopped(session):
                     return None, [], {}
                 async with resolve_scanner_service(scanner_service) as scanner:
+                    active_scanner = scanner
+                    call_kwargs: dict[str, Any] = {}
                     if force_refresh:
-                        res = await scanner.run_scan_cycle(
-                            session, force_refresh_catalog=True
+                        call_kwargs["force_refresh_catalog"] = True
+                    try:
+                        params = inspect.signature(scanner.run_scan_cycle).parameters
+                        accepts_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in params.values()
                         )
-                    else:
-                        res = await scanner.run_scan_cycle(session)
+                        if accepts_kw or "progress" in params:
+                            call_kwargs["progress"] = progress
+                    except (TypeError, ValueError):
+                        pass
+                    res = await scanner.run_scan_cycle(session, **call_kwargs)
                 if res.panic_stopped or res.busy:
                     return res, [], {}
                 pending = [
@@ -1903,13 +1918,25 @@ async def cmd_scan(
                 _execute_scan(),
                 timeout=DEFAULT_SCAN_TIMEOUT_SECONDS,
             )
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            exc_prog = getattr(exc, "progress", None)
+            scanner_prog = getattr(active_scanner, "last_progress", None)
+            timeout_prog = (
+                exc_prog
+                if isinstance(exc_prog, ScanProgress)
+                else (scanner_prog if isinstance(scanner_prog, ScanProgress) else progress)
+            )
+            detail = timeout_prog.format_timeout_detail()
             logger.warning(
-                "Manual /scan timed out after {}s", DEFAULT_SCAN_TIMEOUT_SECONDS
+                "Manual /scan timed out after {}s ({})",
+                DEFAULT_SCAN_TIMEOUT_SECONDS,
+                detail,
             )
             await message.answer(
-                "⏱️ انتهت مهلة فحص السوق (40 ثانية) — تم تحرير القفل بأمان، أعد المحاولة بعد قليل.\n"
-                "⏱️ Market scan timed out after 40s; lock released safely."
+                f"⏱️ انتهت مهلة فحص السوق ({int(DEFAULT_SCAN_TIMEOUT_SECONDS)} ثانية) عند الخطوة `{timeout_prog.current_step}` "
+                f"({timeout_prog.current_step_elapsed_seconds:.2f}s، الإجمالي {timeout_prog.total_elapsed_seconds:.2f}s) — "
+                f"تم حفظ التقدم المكتمل وتحرير القفل بأمان.\n"
+                f"⏱️ Market scan timed out after {int(DEFAULT_SCAN_TIMEOUT_SECONDS)}s at {detail}; lock released safely."
             )
             return
         except Exception as exc:
@@ -1945,11 +1972,25 @@ async def cmd_scan(
                 await send_deal_card(bot_obj, opp, game, chat_id=target_chat_id)
                 sent_cards += 1
 
+        raw_elapsed = getattr(scan_result, "elapsed_seconds", None)
+        elapsed_s = (
+            float(raw_elapsed)
+            if isinstance(raw_elapsed, (int, float)) and float(raw_elapsed) > 0.0
+            else round(max(0.0, time.monotonic() - scan_started_at), 2)
+        )
         lines = [
             "🔍 Market Scan Complete | اكتمل فحص السوق\n",
             f"• Games scanned: {scan_result.games_scanned} (upserted: {scan_result.games_upserted})",
-            f"• Deal cards sent (pending_approval): {sent_cards}",
         ]
+        evaluated = getattr(scan_result, "games_evaluated", None)
+        if isinstance(evaluated, int) and evaluated > 0:
+            lines.append(f"• Plati deals checked: {evaluated}")
+        lines.extend(
+            [
+                f"• Deal cards sent (pending_approval): {sent_cards}",
+                f"• Elapsed: {elapsed_s:.2f}s",
+            ]
+        )
         if paused_pids:
             lines.append(f"• Listings paused (expiry/margin guard): {len(paused_pids)}")
         if sent_cards == 0:

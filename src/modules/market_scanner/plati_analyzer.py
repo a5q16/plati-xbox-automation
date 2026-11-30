@@ -529,8 +529,9 @@ class PlatiAnalyzer:
         top_n: int = 5,
         max_concurrency: int = 8,
         min_delay_s: float = 0.05,
-        max_retries: int = 3,
+        max_retries: int = 1,
         base_backoff_s: float = 0.5,
+        timeout_s: float = 8.0,
     ) -> None:
         self._http = RateLimitedHttpClient(
             httpx_client,
@@ -538,6 +539,7 @@ class PlatiAnalyzer:
             min_delay_s=min_delay_s,
             max_retries=max_retries,
             base_backoff_s=base_backoff_s,
+            timeout_s=timeout_s,
         )
         self._search_rows = max(1, search_rows)
         self._max_detail_fetches = max(1, max_detail_fetches)

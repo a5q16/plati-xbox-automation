@@ -217,7 +217,7 @@ def main() -> None:
 
 
 # Top-level FastAPI ASGI app for Vercel serverless (`src/main.py` -> `app`)
-app = create_app(init_db_on_startup=True, serverless_scan_limit=30)
+app = create_app(init_db_on_startup=True, serverless_scan_limit=3)
 
 
 if __name__ == "__main__":

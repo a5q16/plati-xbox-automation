@@ -537,8 +537,9 @@ class XboxCatalogClient:
         batch_size: int = 20,
         max_concurrency: int = 8,
         min_delay_s: float = 0.05,
-        max_retries: int = 3,
+        max_retries: int = 1,
         base_backoff_s: float = 0.5,
+        timeout_s: float = 8.0,
     ) -> None:
         self._http = RateLimitedHttpClient(
             httpx_client,
@@ -546,6 +547,7 @@ class XboxCatalogClient:
             min_delay_s=min_delay_s,
             max_retries=max_retries,
             base_backoff_s=base_backoff_s,
+            timeout_s=timeout_s,
         )
         self._max_items_per_list = max(1, max_items_per_list)
         self._batch_size = max(1, min(batch_size, 20))
@@ -584,14 +586,24 @@ class XboxCatalogClient:
 
         return None, [], None
 
-    async def fetch_reco_product_ids(self, list_name: str) -> list[str]:
+    async def fetch_reco_product_ids(
+        self,
+        list_name: str,
+        *,
+        max_items: Optional[int] = None,
+        max_pages: Optional[int] = None,
+        timeout_s: Optional[float] = None,
+        max_retries: Optional[int] = None,
+    ) -> list[str]:
         """
         Fetch Xbox US game product IDs from Microsoft Store Browse + Emerald API.
 
         Supports ``list_name`` values ``"Deal"`` (active Xbox console sales) and
         ``"TopPaid"`` (most popular console games), paginating via Emerald
-        ``encodedCT`` tokens up to ``max_items_per_list``.
+        ``encodedCT`` tokens up to ``max_items`` (or ``max_items_per_list``) and
+        ``max_pages`` when specified.
         """
+        item_limit = max(1, int(max_items)) if max_items is not None else self._max_items_per_list
         browse_params = _BROWSE_LIST_PARAMS.get(
             list_name,
             {"PlayWith": "XboxSeriesX|S,XboxOne", "orderby": "MostPopular desc"},
@@ -603,8 +615,11 @@ class XboxCatalogClient:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 "Accept": "text/html,application/json",
             },
+            timeout_s=timeout_s,
+            max_retries=max_retries,
         )
         channel_key, items, encoded_ct = self._extract_browse_channel(response)
+        pages_fetched = 1
 
         collected: list[str] = []
         seen: set[str] = set()
@@ -617,7 +632,7 @@ class XboxCatalogClient:
                     ).strip().upper()
                 else:
                     pid = str(item).strip().upper()
-                if pid and pid not in seen and len(collected) < self._max_items_per_list:
+                if pid and pid not in seen and len(collected) < item_limit:
                     seen.add(pid)
                     collected.append(pid)
 
@@ -626,7 +641,8 @@ class XboxCatalogClient:
         while (
             encoded_ct
             and channel_key
-            and len(collected) < self._max_items_per_list
+            and len(collected) < item_limit
+            and (max_pages is None or pages_fetched < max_pages)
         ):
             em_resp = await self._http.post(
                 EMERALD_BROWSE_URL,
@@ -642,7 +658,10 @@ class XboxCatalogClient:
                     "Filters": "e30=",
                     "ReturnFilters": False,
                 },
+                timeout_s=timeout_s,
+                max_retries=max_retries,
             )
+            pages_fetched += 1
             _, next_items, encoded_ct = self._extract_browse_channel(em_resp)
             if not next_items:
                 break
@@ -651,7 +670,13 @@ class XboxCatalogClient:
         logger.info("Xbox Browse {list_name}: collected {n} unique IDs", list_name=list_name, n=len(collected))
         return collected
 
-    async def fetch_products_by_ids(self, product_ids: Sequence[str]) -> list[XboxGameData]:
+    async def fetch_products_by_ids(
+        self,
+        product_ids: Sequence[str],
+        *,
+        timeout_s: Optional[float] = None,
+        max_retries: Optional[int] = None,
+    ) -> list[XboxGameData]:
         """Fetch DisplayCatalog metadata in batches of 20 and filter to giftable Xbox games."""
         unique_ids = list(dict.fromkeys(pid.strip().upper() for pid in product_ids if pid and pid.strip()))
         if not unique_ids:
@@ -671,6 +696,8 @@ class XboxCatalogClient:
                         "languages": "en-US",
                         "MS-CV": DEFAULT_MS_CV,
                     },
+                    timeout_s=timeout_s,
+                    max_retries=max_retries,
                 )
                 for chunk in chunks
             )
@@ -688,22 +715,51 @@ class XboxCatalogClient:
 
         return games
 
-    async def fetch_deals_and_top_games(self) -> list[XboxGameData]:
+    async def fetch_deals_and_top_games(
+        self,
+        deals_only: bool = False,
+        max_items: int = 60,
+    ) -> list[XboxGameData]:
         """
-        Fetch Xbox US Deals and Top Paid lists, hydrate via DisplayCatalog,
+        Fetch Xbox US Deals (and optionally Top Paid) lists, hydrate via DisplayCatalog,
         and return deduplicated console-giftable paid games.
-        """
-        deal_ids, top_ids = await asyncio.gather(
-            self.fetch_reco_product_ids("Deal"),
-            self.fetch_reco_product_ids("TopPaid"),
-        )
-        combined_ids = list(dict.fromkeys([*deal_ids, *top_ids]))
 
-        games = await self.fetch_products_by_ids(combined_ids)
+        When ``deals_only=True``, fetches only the ``"Deal"`` list (capped at
+        ``max_items``, max 2 pages, 8s HTTP timeout, ``max_retries<=1``).
+        """
+        bounded_items = max(1, int(max_items))
+        if deals_only:
+            effective_timeout = (
+                min(self._http._timeout_s, 8.0) if self._http._timeout_s > 0 else 8.0
+            )
+            effective_retries = min(self._http._max_retries, 1)
+            deal_ids = await self.fetch_reco_product_ids(
+                "Deal",
+                max_items=bounded_items,
+                max_pages=2,
+                timeout_s=effective_timeout,
+                max_retries=effective_retries,
+            )
+            combined_ids = list(dict.fromkeys(deal_ids))[:bounded_items]
+            games = await self.fetch_products_by_ids(
+                combined_ids,
+                timeout_s=effective_timeout,
+                max_retries=effective_retries,
+            )
+        else:
+            per_list_limit = min(self._max_items_per_list, bounded_items)
+            deal_ids, top_ids = await asyncio.gather(
+                self.fetch_reco_product_ids("Deal", max_items=per_list_limit),
+                self.fetch_reco_product_ids("TopPaid", max_items=per_list_limit),
+            )
+            combined_ids = list(dict.fromkeys([*deal_ids, *top_ids]))[:bounded_items]
+            games = await self.fetch_products_by_ids(combined_ids)
+
         logger.info(
-            "Fetched {count} valid giftable Xbox US games from {total} candidates",
+            "Fetched {count} valid giftable Xbox US games from {total} candidates (deals_only={deals_only})",
             count=len(games),
             total=len(combined_ids),
+            deals_only=deals_only,
         )
         return games
 
@@ -797,6 +853,8 @@ async def fetch_deals_and_top_games(
     *,
     max_items_per_list: int = 200,
     min_delay_s: float = 0.05,
+    deals_only: bool = False,
+    max_items: int = 60,
 ) -> list[XboxGameData]:
     """
     Fetch Xbox US Deals & Top Paid giftable games.
@@ -809,7 +867,9 @@ async def fetch_deals_and_top_games(
             max_items_per_list=max_items_per_list,
             min_delay_s=min_delay_s,
         )
-        return await client.fetch_deals_and_top_games()
+        return await client.fetch_deals_and_top_games(
+            deals_only=deals_only, max_items=max_items
+        )
 
     async with httpx.AsyncClient(
         headers={"Accept": "application/json", "User-Agent": "XboxCatalogScanner/1.0"},
@@ -820,7 +880,9 @@ async def fetch_deals_and_top_games(
             max_items_per_list=max_items_per_list,
             min_delay_s=min_delay_s,
         )
-        return await client.fetch_deals_and_top_games()
+        return await client.fetch_deals_and_top_games(
+            deals_only=deals_only, max_items=max_items
+        )
 
 
 async def fetch_xbox_sale_games(

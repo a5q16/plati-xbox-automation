@@ -11,7 +11,9 @@ from src.modules.market_scanner.plati_analyzer import (
 )
 from src.modules.market_scanner.scanner_service import (
     ScannerService,
+    ScanProgress,
     ScanResult,
+    ScanTimeoutError,
     check_expiry_and_profit_guard,
     compute_effective_funding_rate,
     is_panic_stopped,
@@ -30,7 +32,9 @@ from src.modules.market_scanner.xbox_catalog import (
 
 __all__ = [
     "PlatiAnalyzer",
+    "ScanProgress",
     "ScanResult",
+    "ScanTimeoutError",
     "ScannerService",
     "XboxCatalogClient",
     "check_expiry_and_profit_guard",

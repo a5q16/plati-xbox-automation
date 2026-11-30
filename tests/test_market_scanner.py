@@ -1663,15 +1663,17 @@ async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp
         lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
         assert lock_row is not None and lock_row.value == ""
 
-    assert msg1_replies[0] == "🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)..."
-    assert any("Market Scan Complete" in r for r in msg1_replies)
+    assert msg1_replies[0] == "🔍 جاري فحص أسرع 3 عروض جديدة في السوق (5–10 ثوانٍ)..."
+    assert any("Market Scan Complete" in r and "Elapsed:" in r for r in msg1_replies)
 
     # Also test two direct ScannerService.run_scan_cycle calls racing concurrently
     overlap_counter = 0
     max_overlap = 0
 
     class RacingCatalog(XboxCatalogClient):
-        async def fetch_deals_and_top_games(self):  # type: ignore[override]
+        async def fetch_deals_and_top_games(  # type: ignore[override]
+            self, deals_only: bool = False, max_items: int = 60
+        ):
             nonlocal overlap_counter, max_overlap
             overlap_counter += 1
             max_overlap = max(max_overlap, overlap_counter)
@@ -1773,8 +1775,8 @@ async def test_scan_lease_self_heals_after_expiry_and_clears_on_timeout(
 
     await handlers_mod.cmd_scan(msg, session_factory=session_factory, scanner_service=mock_scanner)  # type: ignore[arg-type]
     mock_scanner.run_scan_cycle.assert_awaited_once()
-    assert replies[0] == "🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)..."
-    assert any("Market Scan Complete" in r for r in replies)
+    assert replies[0] == "🔍 جاري فحص أسرع 3 عروض جديدة في السوق (5–10 ثوانٍ)..."
+    assert any("Market Scan Complete" in r and "Elapsed:" in r for r in replies)
 
     async with session_factory() as session:
         lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
@@ -1851,7 +1853,7 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
          ``max_games_per_cycle``.
       3. Leaves unchecked games unstamped so consecutive runs cover the rest of the catalog.
     """
-    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime.now(tz=timezone.utc) - timedelta(hours=5)
 
     # Pre-seed 2 games: one checked 30m ago (skipped), one checked 3h ago (re-checked)
     async with db() as session:
@@ -1976,10 +1978,14 @@ async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_default
         assert default_plati._max_detail_fetches == 8
         assert default_plati._http._semaphore._value == 8
         assert default_plati._http._min_delay_s == 0.05
+        assert default_plati._http._timeout_s == 8.0
+        assert default_plati._http._max_retries == 1
 
         default_xbox = XboxCatalogClient(plain_client)
         assert default_xbox._http._semaphore._value == 8
         assert default_xbox._http._min_delay_s == 0.05
+        assert default_xbox._http._timeout_s == 8.0
+        assert default_xbox._http._max_retries == 1
 
     # Case 1: Top 3 cheapest candidates are all valid -> exactly 3 /data fetches, breaks immediately
     seller_suffixes = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"]
@@ -2077,7 +2083,7 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
 ):
     """
     Verify:
-      1. Default `max_games_per_cycle=6` slices cached sale games to 6 per cycle.
+      1. Default `max_games_per_cycle=3` and `recheck_cooldown_hours=4` slice cached sale games to 3 per cycle.
       2. When `XboxGame` has fresh active sale rows (`last_checked_at >= now - 6h`),
          `run_scan_cycle` skips `xbox_catalog.fetch_deals_and_top_games()` and loads
          sale candidates directly from DB.
@@ -2088,7 +2094,11 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
     """
     from unittest.mock import AsyncMock, MagicMock
     from sqlalchemy import update
-    from src.modules.market_scanner.scanner_service import ScanResult
+    from src.modules.market_scanner.scanner_service import (
+        DEFAULT_MAX_GAMES_PER_CYCLE,
+        DEFAULT_RECHECK_COOLDOWN_HOURS,
+        ScanResult,
+    )
     from src.modules.telegram_bot.bot import create_bot_and_dispatcher
     from tests.test_telegram_deals_scheduler import (
         ADMIN_ID,
@@ -2096,9 +2106,12 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
         make_message_update,
     )
 
-    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    assert DEFAULT_MAX_GAMES_PER_CYCLE == 3
+    assert DEFAULT_RECHECK_COOLDOWN_HOURS == 4
 
-    # Seed 8 active sale games in DB: 1 checked 1h ago (cache anchor, on 2h cooldown),
+    now = datetime.now(tz=timezone.utc) - timedelta(hours=5)
+
+    # Seed 8 active sale games in DB: 1 checked 1h ago (cache anchor, on 4h cooldown),
     # 7 unchecked (`last_checked_at=None`) with discounts 80%..20%.
     async with db() as session:
         session.add(
@@ -2139,7 +2152,9 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
     plati_checked: list[str] = []
 
     class CountingCatalog(XboxCatalogClient):
-        async def fetch_deals_and_top_games(self):  # type: ignore[override]
+        async def fetch_deals_and_top_games(  # type: ignore[override]
+            self, deals_only: bool = False, max_items: int = 60
+        ):
             nonlocal catalog_fetches
             catalog_fetches += 1
             return [
@@ -2165,7 +2180,7 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
             plati_analyzer=RecordingPlati(http_client, min_delay_s=0.0),
         )
 
-        # 1. Cache HIT: 0 Xbox Store HTTP calls; slices top 6 unchecked sale games by default
+        # 1. Cache HIT: 0 Xbox Store HTTP calls; slices top 3 unchecked sale games by default
         async with db() as session:
             res_cached = await service.run_scan_cycle(session, now=now)
             await session.commit()
@@ -2173,25 +2188,36 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
         assert catalog_fetches == 0
         assert res_cached.games_scanned == 8
         assert res_cached.games_upserted == 0
+        assert res_cached.games_evaluated == 3
         assert plati_checked == [
             "Cached Sale Game 80",
             "Cached Sale Game 70",
             "Cached Sale Game 60",
-            "Cached Sale Game 50",
-            "Cached Sale Game 40",
-            "Cached Sale Game 30",
         ]
 
-        # 2. Next run 30m later: still hits DB cache and picks the remaining 7th game (20% off)
+        # 2. Next run 30m later: still hits DB cache and picks the next 3 games (50%, 40%, 30%)
         plati_checked.clear()
         async with db() as session:
             await service.run_scan_cycle(session, now=now + timedelta(minutes=30))
             await session.commit()
 
         assert catalog_fetches == 0
+        assert plati_checked == [
+            "Cached Sale Game 50",
+            "Cached Sale Game 40",
+            "Cached Sale Game 30",
+        ]
+
+        # 3. Next run 40m later: picks the remaining 7th game (20% off)
+        plati_checked.clear()
+        async with db() as session:
+            await service.run_scan_cycle(session, now=now + timedelta(minutes=40))
+            await session.commit()
+
+        assert catalog_fetches == 0
         assert plati_checked == ["Cached Sale Game 20"]
 
-        # 3. force_refresh_catalog=True forces live Xbox Store fetch even while cache is fresh
+        # 4. force_refresh_catalog=True forces live Xbox Store fetch even while cache is fresh
         plati_checked.clear()
         async with db() as session:
             res_forced = await service.run_scan_cycle(
@@ -2205,7 +2231,7 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
         assert res_forced.games_upserted == 1
         assert plati_checked == ["Live Refreshed Deal"]
 
-        # 4. After 6 hours expire (`now + 7h`), cache is stale and auto-refreshes from Xbox Store
+        # 5. After 6 hours expire (`now + 7h`), cache is stale and auto-refreshes from Xbox Store
         plati_checked.clear()
         async with db() as session:
             await service.run_scan_cycle(session, now=now + timedelta(hours=7))
@@ -2214,11 +2240,11 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
         assert catalog_fetches == 2
         assert plati_checked == ["Live Refreshed Deal"]
 
-    # 5. Telegram /scan vs /scan refresh integration
+    # 6. Telegram /scan vs /scan refresh integration
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
     mock_scanner = MagicMock(spec=ScannerService)
     mock_scanner.run_scan_cycle = AsyncMock(
-        return_value=ScanResult(games_scanned=6, games_upserted=0)
+        return_value=ScanResult(games_scanned=3, games_upserted=0, games_evaluated=3, elapsed_seconds=4.25)
     )
     bot = RecordingBot()
     _, dp = create_bot_and_dispatcher(
@@ -2229,7 +2255,8 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
     )
 
     await dp.feed_update(bot, make_message_update("/scan", update_id=101))  # type: ignore[arg-type]
-    assert bot.sent_payloads[0][1] == "🔍 جاري فحص دفعة سريعة من 6 عروض جديدة في السوق (5–15 ثانية)..."
+    assert bot.sent_payloads[0][1] == "🔍 جاري فحص أسرع 3 عروض جديدة في السوق (5–10 ثوانٍ)..."
+    assert "Elapsed: 4.25s" in bot.sent_payloads[-1][1]
     assert mock_scanner.run_scan_cycle.await_count == 1
     assert mock_scanner.run_scan_cycle.await_args.kwargs.get("force_refresh_catalog") in (None, False)
 
@@ -2237,3 +2264,300 @@ async def test_six_hour_xbox_catalog_db_cache_reuse_expiry_and_scan_refresh(
     await dp.feed_update(bot, make_message_update("/scan refresh", update_id=102))  # type: ignore[arg-type]
     assert mock_scanner.run_scan_cycle.await_count == 1
     assert mock_scanner.run_scan_cycle.await_args.kwargs.get("force_refresh_catalog") is True
+
+
+@pytest.mark.asyncio
+async def test_xbox_catalog_deals_only_bounds_pages_items_timeout_and_retries():
+    """
+    Verify ``XboxCatalogClient.fetch_deals_and_top_games(deals_only=True, max_items=60)``:
+      1. Fetches only the ``Deal`` list (never ``TopPaid``).
+      2. Stops pagination at max 2 pages even when page 2 returns another ``encodedCT``.
+      3. Enforces ``max_items`` cap, 8s HTTP timeout, and ``max_retries <= 1``.
+    """
+    browse_urls: list[str] = []
+    emerald_calls = 0
+    seen_timeouts: list[Any] = []
+    dc_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal emerald_calls, dc_calls
+        url_str = str(request.url)
+        seen_timeouts.append(request.extensions.get("timeout"))
+        if "xbox.com/en-US/games/browse" in url_str:
+            browse_urls.append(url_str)
+            assert "Price=OnSale" in url_str
+            return httpx.Response(
+                200,
+                json={
+                    "channels": {
+                        "DEALS_CHAN": {
+                            "data": {
+                                "products": [{"productId": f"9NDEAL0000{i:02d}"} for i in range(4)],
+                                "encodedCT": "PAGE_2_TOKEN",
+                            }
+                        }
+                    }
+                },
+            )
+        if "emerald.xboxservices.com/xboxcomfd/browse" in url_str:
+            emerald_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "channels": {
+                        "DEALS_CHAN": {
+                            "products": [{"productId": f"9NDEAL0000{i:02d}"} for i in range(4, 10)],
+                            # Page 2 still has a token, but max_pages=2 must stop before page 3!
+                            "encodedCT": "PAGE_3_SHOULD_NOT_FETCH",
+                        }
+                    }
+                },
+            )
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            dc_calls += 1
+            if dc_calls == 1:
+                # 1st attempt fails transiently -> 1 retry succeeds; max_retries=1 allows 1 retry
+                return httpx.Response(503)
+            qs = parse_qs(urlparse(url_str).query)
+            pids = qs["bigIds"][0].split(",")
+            return httpx.Response(
+                200,
+                json={
+                    "Products": [
+                        make_dc_product(
+                            product_id=pid,
+                            title=f"Deal Game {pid[-2:]}",
+                            list_price=14.99,
+                            msrp=49.99,
+                        )
+                        for pid in pids
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalog = XboxCatalogClient(
+            client, min_delay_s=0.0, base_backoff_s=0.0, max_retries=3, timeout_s=25.0
+        )
+        games = await catalog.fetch_deals_and_top_games(deals_only=True, max_items=6)
+
+    assert len(browse_urls) == 1
+    assert emerald_calls == 1  # Page 1 browse + Page 2 emerald only (max 2 pages)
+    assert dc_calls == 2  # 1 initial failure + 1 retry
+    assert len(games) == 6
+    assert [g.product_id for g in games] == [f"9NDEAL0000{i:02d}" for i in range(6)]
+    for t in seen_timeouts:
+        if isinstance(t, dict):
+            assert t.get("read") == 8.0
+
+
+@pytest.mark.asyncio
+async def test_immediate_catalog_commit_per_game_commit_and_timeout_step_telemetry(
+    tmp_path, monkeypatch
+):
+    """
+    Verify:
+      1. Xbox catalog rows + XBOX_CATALOG_REFRESHED_AT are committed to DB IMMEDIATELY
+         before any Plati competitor lookup begins.
+      2. Each evaluated game commits its ``last_checked_at`` + ``MarketOpportunity`` to DB
+         immediately after finishing (never buffered until the end of the 3-game loop).
+      3. On timeout during game #2, ``ScanTimeoutError`` & ``cmd_scan`` report the exact
+         step (``checking_plati:Deal 70``) and elapsed seconds, while catalog rows and game #1's
+         progress remain durably committed in DB for the next cycle's 6h cache hit.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src.core.schemas import CompetitorListing
+    from src.modules.market_scanner.scanner_service import (
+        CATALOG_REFRESHED_AT_KEY,
+        ScanProgress,
+        ScanTimeoutError,
+    )
+    from src.modules.telegram_bot import handlers as handlers_mod
+
+    db_file = tmp_path / "per_game_commit.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file}",
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory():
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    now = datetime.now(tz=timezone.utc) - timedelta(hours=5)
+
+    async with session_factory() as session:
+        session.add(
+            MSAccount(
+                email="pergame@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+                balance_usd=200.0,
+                funding_rate=0.85,
+                status="active",
+            )
+        )
+
+    dc_products = [
+        make_dc_product(product_id="9NPGAME80000", title="Deal 80", list_price=10.00, msrp=50.00),
+        make_dc_product(product_id="9NPGAME70000", title="Deal 70", list_price=15.00, msrp=50.00),
+        make_dc_product(product_id="9NPGAME60000", title="Deal 60", list_price=20.00, msrp=50.00),
+        make_dc_product(product_id="9NPGAME50000", title="Deal 50", list_price=25.00, msrp=50.00),
+    ]
+    xbox_http_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal xbox_http_calls
+        url_str = str(request.url)
+        if "xbox.com/en-US/games/browse" in url_str:
+            xbox_http_calls += 1
+            return httpx.Response(
+                200,
+                json={"Items": [{"Id": p["ProductId"]} for p in dc_products]},
+            )
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            return httpx.Response(200, json={"Products": dc_products})
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    observations: dict[str, Any] = {}
+    hang_on_deal_70 = True
+
+    class InspectingPlatiAnalyzer(PlatiAnalyzer):
+        async def find_key_competitors(self, title: str, **_: Any):  # type: ignore[override]
+            async with session_factory() as probe:
+                games_in_db = (await probe.scalars(select(XboxGame))).all()
+                stamp = await probe.get(SystemSetting, CATALOG_REFRESHED_AT_KEY)
+                if title == "Deal 80":
+                    # Catalog MUST already be committed before 1st Plati check!
+                    observations["catalog_count_before_plati_1"] = len(games_in_db)
+                    observations["catalog_stamp_before_plati_1"] = stamp.value if stamp else None
+                elif title == "Deal 70":
+                    # Game #1 (Deal 80) MUST already have last_checked_at & opportunity committed before Game #2 starts!
+                    g80 = await probe.get(XboxGame, "9NPGAME80000")
+                    opp80 = await probe.scalar(
+                        select(MarketOpportunity).where(
+                            MarketOpportunity.xbox_product_id == "9NPGAME80000"
+                        )
+                    )
+                    observations["deal80_checked_before_plati_2"] = g80.last_checked_at if g80 else None
+                    observations["deal80_opp_before_plati_2"] = opp80 is not None
+                    if hang_on_deal_70:
+                        await asyncio.sleep(5.0)
+            return [
+                CompetitorListing(
+                    product_id=81001,
+                    title=f"{title} Xbox Series X|S Key",
+                    price_usd=Decimal("30.00"),
+                    sales_count=20,
+                    seller_id=55555,
+                    seller_name="RivalSeller",
+                )
+            ]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        svc = ScannerService(
+            xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+            plati_analyzer=InspectingPlatiAnalyzer(http_client, min_delay_s=0.0),
+            min_competitor_sales=5,
+        )
+
+        # Run 1: Times out during Deal 70 -> ScanTimeoutError reports exact step & elapsed seconds
+        progress = ScanProgress()
+        with pytest.raises(ScanTimeoutError) as exc_info:
+            async with session_factory() as session:
+                await svc.run_scan_cycle(
+                    session,
+                    now=now,
+                    timeout_seconds=0.15,
+                    progress=progress,
+                )
+
+        assert exc_info.value.current_step == "checking_plati:Deal 70"
+        assert "checking_plati:Deal 70" in str(exc_info.value)
+        assert observations["catalog_count_before_plati_1"] == 4
+        assert observations["catalog_stamp_before_plati_1"] is not None
+        assert observations["deal80_checked_before_plati_2"] is not None
+        assert observations["deal80_opp_before_plati_2"] is True
+
+        # Verify durable DB state after timeout: all 4 games cached, Deal 80 committed, Deal 70/60/50 still unchecked
+        async with session_factory() as session:
+            all_games = {
+                g.product_id: g for g in (await session.scalars(select(XboxGame))).all()
+            }
+            assert len(all_games) == 4
+            assert all_games["9NPGAME80000"].last_checked_at is not None
+            assert all_games["9NPGAME70000"].last_checked_at is None
+            assert all_games["9NPGAME60000"].last_checked_at is None
+            assert all_games["9NPGAME50000"].last_checked_at is None
+
+        # Run 2 (5 minutes later, no longer hanging): hits 6h DB cache (0 Xbox HTTP calls!) and processes Deal 70, 60, 50
+        hang_on_deal_70 = False
+        assert xbox_http_calls == 1
+        async with session_factory() as session:
+            res2 = await svc.run_scan_cycle(session, now=now + timedelta(minutes=5))
+
+        assert xbox_http_calls == 1
+        assert res2.games_scanned == 4
+        assert res2.games_evaluated == 3
+        assert res2.elapsed_seconds >= 0.0
+        assert "checking_plati:Deal 70" in res2.step_timings
+
+        # Run 2b (3 hours later): all 4 games are within default recheck_cooldown_hours=4 -> 0 evaluated
+        async with session_factory() as session:
+            res_cool = await svc.run_scan_cycle(session, now=now + timedelta(hours=3))
+        assert res_cool.games_evaluated == 0
+
+        # Run 2c (4.5 hours later): default recheck_cooldown_hours=4 expired -> rechecks top 3
+        async with session_factory() as session:
+            res_recheck = await svc.run_scan_cycle(
+                session, now=now + timedelta(hours=4, minutes=30)
+            )
+        assert res_recheck.games_evaluated == 3
+
+        # Run 3 via /scan with timeout reports exact step and elapsed seconds in Telegram message
+        hang_on_deal_70 = True
+        monkeypatch.setattr(handlers_mod, "DEFAULT_SCAN_TIMEOUT_SECONDS", 0.15)
+        async with session_factory() as session:
+            # Reset Deal 70 last_checked_at so it's picked again
+            g70 = await session.get(XboxGame, "9NPGAME70000")
+            assert g70 is not None
+            g70.last_checked_at = None
+
+        cmd_replies: list[str] = []
+        msg = SimpleNamespace(
+            chat=SimpleNamespace(id=123),
+            bot=None,
+            answer=AsyncMock(side_effect=lambda text, **_: cmd_replies.append(text)),
+        )
+        await handlers_mod.cmd_scan(
+            msg,  # type: ignore[arg-type]
+            session_factory=session_factory,
+            scanner_service=svc,
+        )
+        assert cmd_replies[0] == "🔍 جاري فحص أسرع 3 عروض جديدة في السوق (5–10 ثوانٍ)..."
+        assert any(
+            "checking_plati:Deal 70" in r and "timed out" in r for r in cmd_replies
+        )
+
+    await engine.dispose()

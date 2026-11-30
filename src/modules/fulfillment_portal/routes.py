@@ -55,9 +55,11 @@ from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepricerService
 from src.modules.market_scanner.scanner_service import (
+    DEFAULT_MAX_GAMES_PER_CYCLE,
     DEFAULT_SCAN_TIMEOUT_SECONDS,
     SCAN_LOCK_BUSY_MESSAGE,
     _scan_lease_held,
+    ScanProgress,
     ScannerService,
     acquire_scan_lease,
     release_scan_lease,
@@ -860,7 +862,10 @@ async def cron_scan(
     injected_digi = getattr(request.app.state, "digiseller_client", None)
     injected_scanner = getattr(request.app.state, "scanner_service", None)
     injected_analyzer = getattr(request.app.state, "plati_analyzer", None)
-    scan_limit = getattr(request.app.state, "serverless_scan_limit", None) or 30
+    scan_limit = (
+        getattr(request.app.state, "serverless_scan_limit", None)
+        or DEFAULT_MAX_GAMES_PER_CYCLE
+    )
 
     owns_http = (
         injected_digi is None
@@ -900,9 +905,14 @@ async def cron_scan(
             scanner = ScannerService(
                 xbox_catalog=XboxCatalogClient(
                     managed_http,
-                    max_items_per_list=scan_limit,
+                    max_items_per_list=60,
+                    max_retries=1,
+                    timeout_s=8.0,
                 ),
                 plati_analyzer=analyzer,
+                max_games_per_cycle=scan_limit,
+                catalog_deals_only=True,
+                catalog_max_items=60,
             )
 
         sched = BotScheduler(
@@ -918,18 +928,31 @@ async def cron_scan(
                 sched.run_market_scan_and_expiry_guard(),
                 timeout=DEFAULT_SCAN_TIMEOUT_SECONDS,
             )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "/api/cron/scan timed out after {}s", DEFAULT_SCAN_TIMEOUT_SECONDS
+        except asyncio.TimeoutError as exc:
+            exc_prog = getattr(exc, "progress", None)
+            scanner_prog = getattr(scanner, "last_progress", None)
+            timeout_prog = (
+                exc_prog
+                if isinstance(exc_prog, ScanProgress)
+                else (scanner_prog if isinstance(scanner_prog, ScanProgress) else None)
             )
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "status": "timeout",
-                    "dry_run": bool(settings.DRY_RUN),
-                    "detail": f"Scan exceeded {int(DEFAULT_SCAN_TIMEOUT_SECONDS)}s timeout.",
-                },
+            detail = (
+                f"Scan exceeded {int(DEFAULT_SCAN_TIMEOUT_SECONDS)}s timeout ({timeout_prog.format_timeout_detail()})."
+                if timeout_prog is not None
+                else f"Scan exceeded {int(DEFAULT_SCAN_TIMEOUT_SECONDS)}s timeout."
             )
+            logger.warning("/api/cron/scan timed out: {}", detail)
+            payload: dict[str, Any] = {
+                "status": "timeout",
+                "dry_run": bool(settings.DRY_RUN),
+                "detail": detail,
+            }
+            if timeout_prog is not None:
+                payload["current_step"] = timeout_prog.current_step
+                payload["step_elapsed_seconds"] = timeout_prog.current_step_elapsed_seconds
+                payload["total_elapsed_seconds"] = timeout_prog.total_elapsed_seconds
+                payload["step_timings"] = dict(timeout_prog.step_timings)
+            return JSONResponse(status_code=200, content=payload)
 
         pending_count = sum(
             1
@@ -944,6 +967,8 @@ async def cron_scan(
                 "panic_stopped": scan_res.panic_stopped,
                 "games_scanned": scan_res.games_scanned,
                 "games_upserted": scan_res.games_upserted,
+                "games_evaluated": getattr(scan_res, "games_evaluated", 0),
+                "elapsed_seconds": getattr(scan_res, "elapsed_seconds", 0.0),
                 "opportunities_count": len(scan_res.opportunities),
                 "pending_deal_cards": pending_count,
                 "paused_listings_count": len(scan_res.listings_to_pause),
