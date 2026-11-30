@@ -12,7 +12,7 @@ Endpoints:
   - POST /api/claim-bonus        (verifies positive Digiseller review & assigns 1 Steam key)
   - POST /api/telegram/webhook   (Telegram Bot webhook protected by CRON_SECRET)
   - GET  /api/setup-webhook      (Registers Telegram webhook URL on bot)
-  - GET  /api/cron/fast          (Repricer + ChatRedirect + 24h Quota Reset + Low-Balance Guard)
+  - GET  /api/cron/fast          (Expiry Guard + Repricer + ChatRedirect + 24h Quota Reset + Low-Balance Guard)
   - GET  /api/cron/scan          (Market Scan + Expiry Guard + Deal Cards)
 """
 
@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Optional
 
@@ -62,12 +63,14 @@ from src.modules.market_scanner.scanner_service import (
     ScanProgress,
     ScannerService,
     acquire_scan_lease,
+    check_expiry_and_profit_guard,
     release_scan_lease,
 )
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
 from src.modules.ms_gifter_worker.outlook_oauth import DRY_RUN_XBOX_GIFT_CODE
 from src.modules.telegram_bot.bot import create_bot_and_dispatcher
+from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts
 from src.modules.telegram_bot.scheduler import BotScheduler
 
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
@@ -724,6 +727,47 @@ async def setup_telegram_webhook(
     return JSONResponse(status_code=200, content={"ok": True, "webhook_url": webhook_url})
 
 
+async def _run_fast_sale_expiry_guard(
+    *,
+    session_factory: SessionFactory,
+    digiseller_client: DigisellerClient,
+    bot: Any,
+    admin_id: Optional[int] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Fast DB check on active ``DigisellerListing`` joined with ``XboxGame``:
+    automatically pause any listing whose ``sale_end_at`` is within
+    ``SALE_EXPIRY_SHUTOFF_HOURS`` (or already passed) and alert admin.
+    """
+    stats: dict[str, int] = {"checked_listings": 0}
+    async with session_factory() as session:
+        alerts = await check_expiry_and_profit_guard(
+            session,
+            now=now,
+            check_profit_floor=False,
+            stats_out=stats,
+        )
+
+    paused_pids: list[int] = []
+    failed: list[tuple[int, str]] = []
+    if alerts:
+        paused_pids, failed = await pause_listings_from_alerts(
+            session_factory=session_factory,
+            digiseller_client=digiseller_client,
+            bot=bot,
+            alerts=alerts,
+            admin_id=admin_id,
+        )
+
+    return {
+        "checked_listings": stats["checked_listings"],
+        "expiring_count": len(alerts),
+        "paused_product_ids": paused_pids,
+        "failed_product_ids": [pid for pid, _ in failed],
+    }
+
+
 @router.get("/api/cron/fast")
 async def cron_fast(
     request: Request,
@@ -732,9 +776,10 @@ async def cron_fast(
     """
     Serverless fast-loop cron endpoint (protected by ``CRON_SECRET`` query param or
     ``Authorization: Bearer`` header). Runs one cycle of:
-      1. RepricerService
-      2. ChatRedirectWorker
-      3. 24h Quota Reset & Low-Balance Guard
+      1. Fast DB Sale Expiry Guard (24/7 margin protection)
+      2. RepricerService
+      3. ChatRedirectWorker
+      4. 24h Quota Reset & Low-Balance Guard
     """
     if not _is_authorized_cron_request(request, secret):
         return JSONResponse(
@@ -786,6 +831,18 @@ async def cron_fast(
 
         errors: list[str] = []
         try:
+            expiry_payload = await _run_fast_sale_expiry_guard(
+                session_factory=sf,
+                digiseller_client=digi_client,
+                bot=bot,
+                admin_id=settings.TELEGRAM_ADMIN_ID,
+            )
+        except Exception as exc:
+            logger.exception("/api/cron/fast expiry_guard failed: {}", exc)
+            errors.append(f"expiry_guard: {exc}")
+            expiry_payload = {"error": str(exc)}
+
+        try:
             rep = await sched.run_auto_repricer()
             reprice_payload: dict[str, Any] = {
                 "panic_stopped": rep.panic_stopped,
@@ -818,6 +875,7 @@ async def cron_fast(
             content={
                 "status": "partial_error" if errors else "ok",
                 "dry_run": bool(settings.DRY_RUN),
+                "expiry_guard": expiry_payload,
                 "reprice": reprice_payload,
                 "chat_redirect": chat_payload,
                 "quota_and_low_balance": maint_payload,

@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 from contextlib import suppress
 from typing import Any, Optional
@@ -216,8 +217,13 @@ def main() -> None:
         logger.info("Platform stopped by KeyboardInterrupt.")
 
 
+def _is_vercel_env() -> bool:
+    val = (os.getenv("VERCEL") or "").strip().lower()
+    return val not in ("", "0", "false", "no")
+
+
 # Top-level FastAPI ASGI app for Vercel serverless (`src/main.py` -> `app`)
-app = create_app(init_db_on_startup=True, serverless_scan_limit=3)
+app = create_app(init_db_on_startup=not _is_vercel_env(), serverless_scan_limit=3)
 
 
 if __name__ == "__main__":

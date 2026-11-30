@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import httpx
 from loguru import logger
@@ -199,6 +199,37 @@ def _discount_percentage(game: XboxGameInfo) -> Decimal:
     ):
         return (game.us_list_price_usd - game.us_sale_price_usd) / game.us_list_price_usd
     return Decimal("0")
+
+
+def _discount_usd(game: XboxGameInfo) -> Decimal:
+    """Return absolute USD discount amount for prioritizing highest dollar savings."""
+    if (
+        game.is_on_sale
+        and game.us_sale_price_usd is not None
+        and game.us_list_price_usd > Decimal("0")
+        and game.us_sale_price_usd < game.us_list_price_usd
+    ):
+        return game.us_list_price_usd - game.us_sale_price_usd
+    return Decimal("0")
+
+
+def _parse_optional_decimal(value: Optional[Decimal | float | int | str]) -> Optional[Decimal]:
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+async def _emit_progress(
+    on_progress: Optional[Callable[[dict[str, Any]], Any]],
+    payload: dict[str, Any],
+) -> None:
+    if on_progress is None:
+        return
+    res = on_progress(payload)
+    if inspect.isawaitable(res):
+        await res
 
 
 async def acquire_scan_lease_on_session(
@@ -455,18 +486,21 @@ async def upsert_xbox_games(
 
 async def check_expiry_and_profit_guard(
     session: AsyncSession,
-    accounts: Sequence[MSAccount],
+    accounts: Optional[Sequence[MSAccount]] = None,
     *,
     now: Optional[datetime] = None,
     shutoff_hours: Optional[int] = None,
     min_profit_usd: Optional[Decimal] = None,
     total_fee_pct: Optional[Decimal] = None,
     funding_rate_strategy: Literal["conservative_max", "weighted_avg"] = "conservative_max",
+    check_profit_floor: bool = True,
+    stats_out: Optional[dict[str, int]] = None,
 ) -> list[ListingPauseAlert]:
     """
     Evaluate all active ``DigisellerListing``s for urgent pause triggers:
       - ``sale_end_at`` is within ``SALE_EXPIRY_SHUTOFF_HOURS`` (or already expired)
       - Current Xbox US cost yields net profit < ``MIN_NET_PROFIT_USD``
+        (when ``check_profit_floor=True``)
     """
     now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
     hours = shutoff_hours if shutoff_hours is not None else settings.SALE_EXPIRY_SHUTOFF_HOURS
@@ -478,11 +512,27 @@ async def check_expiry_and_profit_guard(
         select(DigisellerListing, XboxGame)
         .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
         .where(DigisellerListing.is_active.is_(True))
+        .order_by(DigisellerListing.id.asc())
     )
     rows = (await session.execute(stmt)).all()
+    if stats_out is not None:
+        stats_out["checked_listings"] = len(rows)
 
+    resolved_accounts: Optional[Sequence[MSAccount]] = accounts
     alerts: list[ListingPauseAlert] = []
     for listing, game in rows:
+        sale_end_utc = _ensure_utc(game.sale_end_at)
+        expiring = sale_end_utc is not None and sale_end_utc <= cutoff
+        if not check_profit_floor and not expiring:
+            continue
+
+        if resolved_accounts is None:
+            resolved_accounts = (
+                await session.scalars(
+                    select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                )
+            ).all()
+
         xbox_cost = (
             Decimal(str(game.us_sale_price_usd))
             if game.is_on_sale and game.us_sale_price_usd is not None
@@ -490,7 +540,7 @@ async def check_expiry_and_profit_guard(
         )
         sell_price = _round2(Decimal(str(listing.current_price_usd)))
         eff_rate = compute_effective_funding_rate(
-            accounts, xbox_cost, now=now_utc, strategy=funding_rate_strategy
+            resolved_accounts, xbox_cost, now=now_utc, strategy=funding_rate_strategy
         )
         net_profit = calculate_net_profit(
             sell_price_usd=sell_price,
@@ -499,9 +549,7 @@ async def check_expiry_and_profit_guard(
             total_fee_pct=fee_pct,
         )
 
-        sale_end_utc = _ensure_utc(game.sale_end_at)
-        expiring = sale_end_utc is not None and sale_end_utc <= cutoff
-        low_profit = net_profit < min_profit
+        low_profit = check_profit_floor and net_profit < min_profit
 
         if not expiring and not low_profit:
             continue
@@ -556,6 +604,8 @@ class ScannerService:
         recheck_cooldown_hours: int = DEFAULT_RECHECK_COOLDOWN_HOURS,
         catalog_deals_only: bool = True,
         catalog_max_items: int = 60,
+        min_list_price_usd: Optional[Decimal | float | int | str] = None,
+        sort_by: Literal["discount_pct", "discount_usd"] = "discount_pct",
     ) -> None:
         self._xbox_catalog = xbox_catalog
         self._plati_analyzer = plati_analyzer
@@ -565,6 +615,8 @@ class ScannerService:
         self._recheck_cooldown_hours = max(0, int(recheck_cooldown_hours))
         self._catalog_deals_only = bool(catalog_deals_only)
         self._catalog_max_items = max(1, int(catalog_max_items))
+        self._min_list_price_usd = _parse_optional_decimal(min_list_price_usd)
+        self._sort_by: Literal["discount_pct", "discount_usd"] = sort_by
         self.last_progress: Optional[ScanProgress] = None
 
     async def _fetch_catalog_games(
@@ -738,7 +790,10 @@ class ScannerService:
         timeout_seconds: Optional[float],
         deals_only: bool,
         catalog_max_items: int,
+        min_list_price_usd: Optional[Decimal],
+        sort_by: Literal["discount_pct", "discount_usd"],
         progress: ScanProgress,
+        on_progress: Optional[Callable[[dict[str, Any]], Any]] = None,
     ) -> ScanResult:
         soft_budget = (
             max(1.0, float(timeout_seconds) - 5.0)
@@ -756,7 +811,10 @@ class ScannerService:
             plati_budget_seconds=soft_budget,
             deals_only=deals_only,
             catalog_max_items=catalog_max_items,
+            min_list_price_usd=min_list_price_usd,
+            sort_by=sort_by,
             progress=progress,
+            on_progress=on_progress,
         )
         try:
             if timeout_seconds is not None and timeout_seconds > 0:
@@ -788,11 +846,15 @@ class ScannerService:
         timeout_seconds: Optional[float] = DEFAULT_SCAN_TIMEOUT_SECONDS,
         deals_only: Optional[bool] = None,
         catalog_max_items: Optional[int] = None,
+        min_list_price_usd: Optional[Decimal | float | int | str] = None,
+        sort_by: Optional[Literal["discount_pct", "discount_usd"]] = None,
+        lease_seconds: int = DEFAULT_SCAN_LEASE_SECONDS,
         progress: Optional[ScanProgress] = None,
+        on_progress: Optional[Callable[[dict[str, Any]], Any]] = None,
     ) -> ScanResult:
         """
         Execute one bounded market scan cycle guarded by the self-healing DB lease
-        ``SCAN_LOCK_UNTIL`` (90s TTL) and a hard 40s ``asyncio.wait_for`` timeout.
+        ``SCAN_LOCK_UNTIL`` (90s TTL by default) and optional ``asyncio.wait_for`` timeout.
         """
         now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
         resolved_max_games = (
@@ -813,6 +875,14 @@ class ScannerService:
             if catalog_max_items is None
             else max(1, int(catalog_max_items))
         )
+        resolved_min_list_price = (
+            _parse_optional_decimal(min_list_price_usd)
+            if min_list_price_usd is not None
+            else self._min_list_price_usd
+        )
+        resolved_sort_by: Literal["discount_pct", "discount_usd"] = (
+            sort_by if sort_by is not None else self._sort_by
+        )
         active_progress = progress if progress is not None else ScanProgress()
         self.last_progress = active_progress
 
@@ -828,14 +898,19 @@ class ScannerService:
                 timeout_seconds=timeout_seconds,
                 deals_only=resolved_deals_only,
                 catalog_max_items=resolved_max_items,
+                min_list_price_usd=resolved_min_list_price,
+                sort_by=resolved_sort_by,
                 progress=active_progress,
+                on_progress=on_progress,
             )
 
         if await is_panic_stopped(session):
             logger.warning("PANIC_STOP is active — aborting market scan cycle")
             return ScanResult(panic_stopped=True)
 
-        acquired = await acquire_scan_lease_on_session(session, now=now_utc)
+        acquired = await acquire_scan_lease_on_session(
+            session, now=now_utc, lease_seconds=lease_seconds
+        )
         if not acquired:
             logger.info("Skipping scan cycle: active SCAN_LOCK_UNTIL lease held.")
             return ScanResult(busy=True)
@@ -854,7 +929,10 @@ class ScannerService:
                 timeout_seconds=timeout_seconds,
                 deals_only=resolved_deals_only,
                 catalog_max_items=resolved_max_items,
+                min_list_price_usd=resolved_min_list_price,
+                sort_by=resolved_sort_by,
                 progress=active_progress,
+                on_progress=on_progress,
             )
         except BaseException:
             scan_failed = True
@@ -881,7 +959,10 @@ class ScannerService:
         plati_budget_seconds: Optional[float] = None,
         deals_only: bool = True,
         catalog_max_items: int = 60,
+        min_list_price_usd: Optional[Decimal] = None,
+        sort_by: Literal["discount_pct", "discount_usd"] = "discount_pct",
         progress: Optional[ScanProgress] = None,
+        on_progress: Optional[Callable[[dict[str, Any]], Any]] = None,
     ) -> ScanResult:
         """
         Internal scan cycle implementation:
@@ -988,6 +1069,17 @@ class ScannerService:
             # Commit Xbox catalog IMMEDIATELY before starting any Plati competitor lookups
             await session.commit()
 
+        await _emit_progress(
+            on_progress,
+            {
+                "event": "catalog_ready",
+                "games_count": len(games),
+                "giftable_count": len(giftable_games),
+                "upserted_count": upserted_count,
+                "used_cache": used_catalog_cache,
+            },
+        )
+
         # Phase 2: Load active MS accounts & run Expiry/Margin Guard against fresh DB catalog
         active_progress.start_step("checking_expiry_and_margin_guard")
         accounts = (
@@ -1001,8 +1093,15 @@ class ScannerService:
             now=now_utc,
             funding_rate_strategy=self._funding_rate_strategy,
         )
+        await _emit_progress(
+            on_progress,
+            {
+                "event": "expiry_guard",
+                "pause_alerts_count": len(listings_to_pause),
+            },
+        )
 
-        # Phase 3: Select up to `max_games_per_cycle` uninspected sale games sorted by discount % desc
+        # Phase 3: Select up to `max_games_per_cycle` uninspected sale games sorted by discount
         active_progress.start_step("selecting_candidates")
         cooldown_hours = max(0, int(recheck_cooldown_hours))
         cooldown_cutoff = now_utc - timedelta(hours=cooldown_hours)
@@ -1012,6 +1111,8 @@ class ScannerService:
             if game.product_id in active_listing_pids:
                 continue
             if not game.is_on_sale:
+                continue
+            if min_list_price_usd is not None and game.us_list_price_usd < min_list_price_usd:
                 continue
 
             should_skip, pending_opp = self._classify_existing_opportunities(
@@ -1034,12 +1135,26 @@ class ScannerService:
 
             eligible_candidates.append((game, pending_opp))
 
-        eligible_candidates.sort(
-            key=lambda item: _discount_percentage(item[0]),
-            reverse=True,
-        )
+        if sort_by == "discount_usd":
+            eligible_candidates.sort(
+                key=lambda item: (_discount_usd(item[0]), _discount_percentage(item[0])),
+                reverse=True,
+            )
+        else:
+            eligible_candidates.sort(
+                key=lambda item: _discount_percentage(item[0]),
+                reverse=True,
+            )
         batch_limit = max(0, int(max_games_per_cycle))
         selected_candidates = eligible_candidates[:batch_limit]
+        await _emit_progress(
+            on_progress,
+            {
+                "event": "candidates_selected",
+                "eligible_count": len(eligible_candidates),
+                "selected_count": len(selected_candidates),
+            },
+        )
 
         # Phase 4: Process selected games ONE BY ONE and commit progress after EACH game
         min_profit = settings.min_net_profit_decimal
@@ -1052,8 +1167,9 @@ class ScannerService:
             if plati_budget_seconds is not None and plati_budget_seconds > 0
             else None
         )
+        total_selected = len(selected_candidates)
 
-        for game, pending_opp in selected_candidates:
+        for idx, (game, pending_opp) in enumerate(selected_candidates, start=1):
             if plati_deadline is not None and time.monotonic() >= plati_deadline:
                 logger.warning(
                     "Scan cycle soft Plati budget ({:.1f}s) reached after {} checks; stopping batch cleanly",
@@ -1063,6 +1179,15 @@ class ScannerService:
                 break
 
             active_progress.start_step(f"checking_plati:{game.title}")
+            await _emit_progress(
+                on_progress,
+                {
+                    "event": "checking_game",
+                    "index": idx,
+                    "total": total_selected,
+                    "game": game,
+                },
+            )
             try:
                 competitors: list[CompetitorListing] = await self._plati_analyzer.find_key_competitors(
                     game.title,
@@ -1076,14 +1201,29 @@ class ScannerService:
                     title=game.title,
                     err=str(exc),
                 )
+                await _emit_progress(
+                    on_progress,
+                    {
+                        "event": "game_checked",
+                        "index": idx,
+                        "total": total_selected,
+                        "game": game,
+                        "status": "error",
+                        "error": str(exc),
+                    },
+                )
                 continue
 
             games_evaluated += 1
             staged_opp: Optional[MarketOpportunity] = None
+            deal: Optional[DealScore] = None
+            total_competitor_sales = 0
+            game_status = "no_competitors"
 
             if competitors:
                 total_competitor_sales = sum(c.sales_count for c in competitors)
                 if total_competitor_sales < self._min_competitor_sales:
+                    game_status = "illiquid"
                     logger.debug(
                         "Skipping illiquid game {pid} ({title}): total competitor sales {sales} < {min_sales}",
                         pid=game.product_id,
@@ -1113,6 +1253,7 @@ class ScannerService:
                     deal_scores.append(deal)
 
                     if not deal.is_viable:
+                        game_status = "below_min_profit"
                         logger.debug(
                             "Skipping low-profit game {pid} ({title}): profit ${profit} < ${min_profit}",
                             pid=game.product_id,
@@ -1120,27 +1261,29 @@ class ScannerService:
                             profit=deal.expected_net_profit_usd,
                             min_profit=min_profit,
                         )
-                    elif pending_opp is None:
-                        opp = MarketOpportunity(
-                            xbox_product_id=game.product_id,
-                            lowest_plati_key_price_usd=float(lowest.price_usd),
-                            competitor_product_id=str(lowest.product_id),
-                            competitor_sales_count=total_competitor_sales,
-                            suggested_sell_price_usd=float(deal.suggested_sell_price_usd),
-                            expected_net_profit_usd=float(deal.expected_net_profit_usd),
-                            effective_funding_rate=float(effective_rate),
-                            status=OpportunityStatus.pending_approval.value,
-                        )
-                        session.add(opp)
-                        staged_opp = opp
                     else:
-                        pending_opp.lowest_plati_key_price_usd = float(lowest.price_usd)
-                        pending_opp.competitor_product_id = str(lowest.product_id)
-                        pending_opp.competitor_sales_count = total_competitor_sales
-                        pending_opp.suggested_sell_price_usd = float(deal.suggested_sell_price_usd)
-                        pending_opp.expected_net_profit_usd = float(deal.expected_net_profit_usd)
-                        pending_opp.effective_funding_rate = float(effective_rate)
-                        staged_opp = pending_opp
+                        game_status = "opportunity"
+                        if pending_opp is None:
+                            opp = MarketOpportunity(
+                                xbox_product_id=game.product_id,
+                                lowest_plati_key_price_usd=float(lowest.price_usd),
+                                competitor_product_id=str(lowest.product_id),
+                                competitor_sales_count=total_competitor_sales,
+                                suggested_sell_price_usd=float(deal.suggested_sell_price_usd),
+                                expected_net_profit_usd=float(deal.expected_net_profit_usd),
+                                effective_funding_rate=float(effective_rate),
+                                status=OpportunityStatus.pending_approval.value,
+                            )
+                            session.add(opp)
+                            staged_opp = opp
+                        else:
+                            pending_opp.lowest_plati_key_price_usd = float(lowest.price_usd)
+                            pending_opp.competitor_product_id = str(lowest.product_id)
+                            pending_opp.competitor_sales_count = total_competitor_sales
+                            pending_opp.suggested_sell_price_usd = float(deal.suggested_sell_price_usd)
+                            pending_opp.expected_net_profit_usd = float(deal.expected_net_profit_usd)
+                            pending_opp.effective_funding_rate = float(effective_rate)
+                            staged_opp = pending_opp
 
             active_progress.start_step(f"committing_game:{game.title}")
             db_game = await session.get(XboxGame, game.product_id)
@@ -1150,6 +1293,22 @@ class ScannerService:
 
             if staged_opp is not None:
                 created_or_updated.append(staged_opp)
+
+            await _emit_progress(
+                on_progress,
+                {
+                    "event": "game_checked",
+                    "index": idx,
+                    "total": total_selected,
+                    "game": game,
+                    "status": game_status,
+                    "competitors_count": len(competitors),
+                    "lowest_competitor_price_usd": competitors[0].price_usd if competitors else None,
+                    "total_sales": total_competitor_sales,
+                    "deal": deal,
+                    "opportunity": staged_opp,
+                },
+            )
 
         active_progress.finish_current_step()
         total_elapsed = active_progress.total_elapsed_seconds

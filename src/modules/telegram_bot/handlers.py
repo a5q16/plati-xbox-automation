@@ -21,6 +21,7 @@ import asyncio
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import math
+import os
 import re
 import shlex
 import time
@@ -1836,6 +1837,11 @@ async def cmd_resume(
     )
 
 
+def _is_vercel_env() -> bool:
+    val = (os.getenv("VERCEL") or "").strip().lower()
+    return val not in ("", "0", "false", "no")
+
+
 async def cmd_scan(
     message: Message,
     command: Optional[CommandObject] = None,
@@ -1845,6 +1851,12 @@ async def cmd_scan(
     digiseller_client: Optional[DigisellerClient] = None,
 ) -> None:
     """/scan [refresh]: trigger one bounded ScannerService cycle guarded by SCAN_LOCK_UNTIL and send Deal Cards."""
+    if _is_vercel_env():
+        await message.answer(
+            "💻 الفحص الشامل مفعّل على الحاسوب لتفادي مهلة السيرفر. شغّل الأمر التالي على جهازك لسحب العروض فوراً:\npython scripts/local_scan.py"
+        )
+        return
+
     args_text = _extract_command_args(message, command)
     force_refresh = "refresh" in args_text.lower().split()
     sf = _resolve_session_factory(session_factory)

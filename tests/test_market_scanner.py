@@ -2561,3 +2561,236 @@ async def test_immediate_catalog_commit_per_game_commit_and_timeout_step_telemet
         )
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
+    tmp_path, monkeypatch, capsys
+):
+    """
+    Verify `scripts/local_scan.py` & `ScannerService` unrestricted full-accuracy scan:
+      1. CLI defaults match `max_games=100`, `min_list_price=14.99`, `search_rows=100`, `cooldown=0`.
+      2. Fetches BOTH `Deal` and `TopPaid` lists from Xbox Store.
+      3. Pre-filters `us_list_price_usd >= 14.99` (excludes $12.99 indie game despite 85% off).
+      4. Sorts remaining candidates by dollar discount descending ($40 off beats $15 off).
+      5. Queries Plati `search.ashx` with `pagesize=100` & `currency=USD`, sorts by USD price asc.
+      6. Sends Deal Cards directly to `TELEGRAM_ADMIN_ID` without starting polling and prints live progress.
+    """
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from scripts.local_scan import _parse_args, run_local_scan
+    from tests.test_telegram_deals_scheduler import ADMIN_ID, RecordingBot
+
+    args = _parse_args([])
+    assert args.max_games == 100
+    assert args.min_list_price == Decimal("14.99")
+    assert args.search_rows == 100
+    assert args.cooldown_hours == 0
+    assert args.use_cache is False
+
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+
+    db_file = tmp_path / "local_full_scan.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file}",
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory():
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    async with session_factory() as session:
+        session.add(
+            MSAccount(
+                email="localscan@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+                balance_usd=500.0,
+                funding_rate=0.85,
+                status="active",
+            )
+        )
+
+    # 3 sale games:
+    # - Indie Cheap ($12.99 -> $1.99, 85% off, -$11.00): MUST be filtered out (< $14.99)
+    # - Mid Deal ($19.99 -> $4.99, 75% off, -$15.00): 2nd by dollar discount
+    # - TopPaid AAA ($69.99 -> $29.99, 57% off, -$40.00): 1st by dollar discount!
+    dc_products = [
+        make_dc_product(
+            product_id="9NCHEAPINDIE",
+            title="Cheap Indie Game",
+            list_price=1.99,
+            msrp=12.99,
+        ),
+        make_dc_product(
+            product_id="9NMIDDEAL001",
+            title="Mid Price Deal",
+            list_price=4.99,
+            msrp=19.99,
+        ),
+        make_dc_product(
+            product_id="9NTOPPAIDAAA",
+            title="TopPaid AAA Blockbuster",
+            list_price=29.99,
+            msrp=69.99,
+        ),
+    ]
+
+    seen_browse: list[str] = []
+    plati_query_order: list[str] = []
+    search_pagesizes: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        parsed = urlparse(url_str)
+        qs = parse_qs(parsed.query)
+
+        if "xbox.com/en-US/games/browse" in url_str:
+            if "Price=OnSale" in url_str:
+                seen_browse.append("Deal")
+                return httpx.Response(
+                    200,
+                    json={
+                        "Items": [
+                            {"Id": "9NCHEAPINDIE"},
+                            {"Id": "9NMIDDEAL001"},
+                        ]
+                    },
+                )
+            seen_browse.append("TopPaid")
+            return httpx.Response(
+                200,
+                json={"Items": [{"Id": "9NTOPPAIDAAA"}]},
+            )
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            return httpx.Response(200, json={"Products": dc_products})
+        if parsed.path.endswith("/api/search.ashx"):
+            q = qs.get("query", [""])[0]
+            plati_query_order.append(q)
+            search_pagesizes.append(int(qs.get("pagesize", ["0"])[0]))
+            if "TopPaid AAA Blockbuster" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            {
+                                "id": 5002,
+                                "name": "TopPaid AAA Blockbuster Xbox Series X|S Key",
+                                "id_seller": 77,
+                                "price_usd": "42.00",
+                                "is_available": 1,
+                            },
+                            {
+                                "id": 5001,
+                                "name": "TopPaid AAA Blockbuster Xbox Series X|S Key",
+                                "id_seller": 78,
+                                "price_usd": "35.00",
+                                "is_available": 1,
+                            },
+                        ]
+                    },
+                )
+            if "Mid Price Deal" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "products": [
+                            {
+                                "id": 5003,
+                                "name": "Mid Price Deal Xbox Series X|S Key",
+                                "id_seller": 79,
+                                "price_usd": "10.00",
+                                "is_available": 1,
+                            }
+                        ]
+                    },
+                )
+            raise AssertionError(f"Filtered <$14.99 game should not be searched on Plati: {q}")
+
+        if "/api/products/5001/data" in parsed.path:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=5001,
+                    name="TopPaid AAA Blockbuster Xbox Series X|S Key",
+                    price_usd="35.00",
+                    sells=20,
+                    seller_id=78,
+                ),
+            )
+        if "/api/products/5002/data" in parsed.path:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=5002,
+                    name="TopPaid AAA Blockbuster Xbox Series X|S Key",
+                    price_usd="42.00",
+                    sells=10,
+                    seller_id=77,
+                ),
+            )
+        if "/api/products/5003/data" in parsed.path:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=5003,
+                    name="Mid Price Deal Xbox Series X|S Key",
+                    price_usd="10.00",
+                    sells=15,
+                    seller_id=79,
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    bot = RecordingBot()
+    digi_client = MagicMock()
+    digi_client.set_product_active = AsyncMock(return_value=None)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        result = await run_local_scan(
+            session_factory=session_factory,
+            bot=bot,
+            digiseller_client=digi_client,
+            http_client=http_client,
+            admin_id=ADMIN_ID,
+            skip_init_db=True,
+        )
+
+    assert set(seen_browse) == {"Deal", "TopPaid"}
+    assert plati_query_order == ["TopPaid AAA Blockbuster", "Mid Price Deal"]
+    assert all(ps == 100 for ps in search_pagesizes)
+    assert result.games_scanned == 3
+    assert result.games_evaluated == 2
+    assert len(result.opportunities) == 2
+
+    # Deal cards sent directly to TELEGRAM_ADMIN_ID via Bot without polling
+    assert len(bot.sent_payloads) == 2
+    assert all(chat_id == ADMIN_ID for chat_id, _, _ in bot.sent_payloads)
+    assert "TopPaid AAA Blockbuster" in bot.sent_payloads[0][1]
+    assert "$35.00" in bot.sent_payloads[0][1]
+
+    captured_stdout = capsys.readouterr().out
+    assert "TopPaid+Deals" in captured_stdout
+    assert "TopPaid AAA Blockbuster" in captured_stdout
+    assert "Scan Complete" in captured_stdout
+
+    await engine.dispose()

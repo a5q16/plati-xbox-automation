@@ -849,3 +849,202 @@ async def test_cron_scan_serverless_limit_and_timeout_telemetry(
     assert data["current_step"] == "checking_plati:Timeout Test Game"
     assert "checking_plati:Timeout Test Game" in data["detail"]
     assert data["total_elapsed_seconds"] >= 0.0
+
+
+async def test_cron_fast_sale_expiry_guard_pauses_expiring_and_expired_listings(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Verify `/api/cron/fast` runs the fast DB Sale Expiry Guard:
+      - Listing with `sale_end_at` <= now + SALE_EXPIRY_SHUTOFF_HOURS (3h) is paused.
+      - Listing with `sale_end_at` already passed is paused.
+      - Listing with `sale_end_at` > 3h away stays active and runs through repricer normally.
+      - Admin receives urgent Telegram alerts for each paused listing.
+    """
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from src.core.schemas import CompetitorListing
+    from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+
+    monkeypatch.setattr(settings, "CRON_SECRET", "cron-expiry-secret")
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_HOURS", 3)
+    monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
+
+    now_utc = datetime.now(tz=timezone.utc)
+    async with db_setup() as session:
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NSOONEXP001",
+                    title="Expiring Within 2h",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                    sale_end_at=now_utc + timedelta(hours=2),
+                ),
+                XboxGame(
+                    product_id="9NALREADYEXP",
+                    title="Already Expired Sale",
+                    edition="Standard",
+                    us_list_price_usd=49.99,
+                    us_sale_price_usd=18.00,
+                    is_on_sale=True,
+                    sale_end_at=now_utc - timedelta(minutes=30),
+                ),
+                XboxGame(
+                    product_id="9NSAFEWINDOW",
+                    title="Safe Window Game",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                    sale_end_at=now_utc + timedelta(hours=10),
+                ),
+            ]
+        )
+        await session.flush()
+
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=770001,
+                    xbox_product_id="9NSOONEXP001",
+                    current_price_usd=29.99,
+                    is_active=True,
+                ),
+                DigisellerListing(
+                    digiseller_product_id=770002,
+                    xbox_product_id="9NALREADYEXP",
+                    current_price_usd=27.99,
+                    is_active=True,
+                ),
+                DigisellerListing(
+                    digiseller_product_id=770003,
+                    xbox_product_id="9NSAFEWINDOW",
+                    current_price_usd=29.99,
+                    is_active=True,
+                ),
+            ]
+        )
+        parsed = parse_account_line(
+            "expguard@outlook.com|Pass!123|RT_EXP|CID_EXP|socks5://u:p@10.0.0.88:1080|100.00|0.85"
+        )
+        enc_pw, enc_sec = encrypt_account_credentials(parsed, key=configured_settings)
+        session.add(
+            MSAccount(
+                email=parsed.email,
+                encrypted_password=enc_pw,
+                encrypted_totp_secret=enc_sec,
+                proxy_url=parsed.proxy_url or "socks5://u:p@10.0.0.88:1080",
+                balance_usd=100.00,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+    digiseller = MagicMock()
+    digiseller.set_product_active = AsyncMock(return_value=None)
+    digiseller.update_prices_bulk = AsyncMock(return_value=None)
+    digiseller.get_recent_sales = AsyncMock(return_value={"retval": 0, "rows": []})
+    digiseller.reply_to_chat = AsyncMock(return_value=None)
+
+    checked_by_repricer: list[str] = []
+
+    class RecordingAnalyzer(PlatiAnalyzer):
+        async def find_key_competitors(self, title: str, **_: Any):
+            checked_by_repricer.append(title)
+            return [
+                CompetitorListing(
+                    product_id=95001,
+                    title=f"{title} Xbox Key",
+                    price_usd=Decimal("28.50"),
+                    sales_count=15,
+                    seller_id=555555,
+                    seller_name="Rival",
+                )
+            ]
+
+    async with httpx.AsyncClient() as http_client:
+        analyzer = RecordingAnalyzer(http_client, min_delay_s=0.0)
+        bot = RecordingBot()
+        app = create_app(
+            session_factory=db_setup,
+            digiseller_client=digiseller,
+            bot=bot,
+            plati_analyzer=analyzer,
+        )
+
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            resp = await client.get("/api/cron/fast?secret=cron-expiry-secret")
+            assert resp.status_code == 200
+            data = resp.json()
+
+    assert data["status"] == "ok"
+    assert data["expiry_guard"]["checked_listings"] == 3
+    assert data["expiry_guard"]["expiring_count"] == 2
+    assert data["expiry_guard"]["paused_product_ids"] == [770001, 770002]
+    assert data["expiry_guard"]["failed_product_ids"] == []
+
+    # Paused listings must be skipped by repricer in the same cycle; only safe listing checked
+    assert checked_by_repricer == ["Safe Window Game"]
+
+    digiseller.set_product_active.assert_any_await(770001, False)
+    digiseller.set_product_active.assert_any_await(770002, False)
+    assert digiseller.set_product_active.await_count == 2
+
+    async with db_setup() as session:
+        l1 = await session.scalar(select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 770001))
+        l2 = await session.scalar(select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 770002))
+        l3 = await session.scalar(select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 770003))
+        assert l1 is not None and l1.is_active is False
+        assert l2 is not None and l2.is_active is False
+        assert l3 is not None and l3.is_active is True
+
+    assert any("Expiring Within 2h" in msg and "sale_expiring_soon" in msg for msg in bot.sent_messages)
+    assert any("Already Expired Sale" in msg and "sale_expired" in msg for msg in bot.sent_messages)
+
+
+async def test_vercel_cold_start_skips_init_db_and_scan_replies_immediately(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Verify:
+      1. `src.main` sets `app.state.init_db_on_startup=False` when `VERCEL` env var is present.
+      2. `/scan` on Vercel (`VERCEL=1`) replies immediately in < 1s with the local_scan.py
+         instruction without opening DB or running ScannerService.
+    """
+    import importlib
+    import src.main as unified_main
+    from src.modules.market_scanner.scanner_service import ScannerService
+    from src.modules.telegram_bot.bot import create_bot_and_dispatcher
+    from tests.test_telegram_deals_scheduler import make_message_update
+
+    monkeypatch.setenv("VERCEL", "1")
+    importlib.reload(unified_main)
+    assert unified_main.app.state.init_db_on_startup is False
+
+    monkeypatch.delenv("VERCEL", raising=False)
+    importlib.reload(unified_main)
+    assert unified_main.app.state.init_db_on_startup is True
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock()
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        scanner_service=mock_scanner,
+        enable_scheduler=False,
+    )
+
+    await dp.feed_update(bot, make_message_update("/scan", update_id=9001))  # type: ignore[arg-type]
+    mock_scanner.run_scan_cycle.assert_not_awaited()
+    assert bot.sent_messages == [
+        "💻 الفحص الشامل مفعّل على الحاسوب لتفادي مهلة السيرفر. شغّل الأمر التالي على جهازك لسحب العروض فوراً:\npython scripts/local_scan.py"
+    ]
