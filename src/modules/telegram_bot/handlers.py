@@ -17,6 +17,7 @@ Part 1 implements operational admin commands:
 
 from __future__ import annotations
 
+import asyncio
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import math
@@ -58,10 +59,13 @@ from src.modules.market_scanner.repricer import (
     format_reprice_summary,
 )
 from src.modules.market_scanner.scanner_service import (
-    _scan_lock,
-    _scan_lock_held,
+    DEFAULT_SCAN_TIMEOUT_SECONDS,
+    SCAN_LOCK_BUSY_MESSAGE,
+    _scan_lease_held,
     ScannerService,
+    acquire_scan_lease,
     compute_effective_funding_rate,
+    release_scan_lease,
     upsert_xbox_games,
 )
 from src.modules.market_scanner.xbox_catalog import (
@@ -1837,93 +1841,119 @@ async def cmd_scan(
     scanner_service: Optional[ScannerService] = None,
     digiseller_client: Optional[DigisellerClient] = None,
 ) -> None:
-    """/scan: trigger one immediate ScannerService cycle and send Deal Cards."""
-    if _scan_lock.locked():
-        await message.answer(
-            "⏳ فحص السوق قيد التشغيل حالياً، انتظر انتهاء الدورة الحالية..."
-        )
+    """/scan: trigger one bounded ScannerService cycle guarded by SCAN_LOCK_UNTIL and send Deal Cards."""
+    sf = _resolve_session_factory(session_factory)
+    bot_obj = bot or message.bot
+    target_chat_id = (
+        int(message.chat.id)
+        if getattr(message, "chat", None) is not None and isinstance(message.chat.id, int)
+        else settings.TELEGRAM_ADMIN_ID
+    )
+
+    async with sf() as session:
+        if await is_panic_stopped(session):
+            await message.answer(
+                "⛔ PANIC_STOP is active — /scan aborted. Run /resume first.\n"
+                "الإيقاف الطارئ مفعل — تم إيقاف الفحص."
+            )
+            return
+
+    if not await acquire_scan_lease(sf):
+        await message.answer(SCAN_LOCK_BUSY_MESSAGE)
         return
 
-    async with _scan_lock:
-        token = _scan_lock_held.set(True)
+    token = _scan_lease_held.set(True)
+    try:
+        await message.answer("🔍 جاري فحص أسرع 12 عرضاً جديداً في السوق (15–20 ثانية)...")
+
+        async def _execute_scan() -> tuple[Any, list[Any], dict[str, XboxGame]]:
+            async with sf() as session:
+                if await is_panic_stopped(session):
+                    return None, [], {}
+                async with resolve_scanner_service(scanner_service) as scanner:
+                    res = await scanner.run_scan_cycle(session)
+                if res.panic_stopped or res.busy:
+                    return res, [], {}
+                pending = [
+                    opp
+                    for opp in res.opportunities
+                    if opp.status == OpportunityStatus.pending_approval.value
+                ]
+                games_map: dict[str, XboxGame] = {}
+                if pending:
+                    pids = list({opp.xbox_product_id for opp in pending})
+                    rows = (
+                        await session.scalars(
+                            select(XboxGame).where(XboxGame.product_id.in_(pids))
+                        )
+                    ).all()
+                    games_map = {row.product_id: row for row in rows}
+                return res, pending, games_map
+
         try:
-            sf = _resolve_session_factory(session_factory)
-            bot_obj = bot or message.bot
-            target_chat_id = (
-                int(message.chat.id)
-                if getattr(message, "chat", None) is not None and isinstance(message.chat.id, int)
-                else settings.TELEGRAM_ADMIN_ID
+            scan_result, pending_opps, games_by_pid = await asyncio.wait_for(
+                _execute_scan(),
+                timeout=DEFAULT_SCAN_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Manual /scan timed out after {}s", DEFAULT_SCAN_TIMEOUT_SECONDS
+            )
+            await message.answer(
+                "⏱️ انتهت مهلة فحص السوق (40 ثانية) — تم تحرير القفل بأمان، أعد المحاولة بعد قليل.\n"
+                "⏱️ Market scan timed out after 40s; lock released safely."
+            )
+            return
+        except Exception as exc:
+            logger.exception("Manual /scan failed: {}", exc)
+            await message.answer(f"❌ Market scan failed | فشل فحص السوق: {exc}")
+            return
+
+        if scan_result is None or scan_result.panic_stopped:
+            await message.answer(
+                "⛔ PANIC_STOP is active — /scan aborted. Run /resume first."
+            )
+            return
+        if scan_result.busy:
+            await message.answer(SCAN_LOCK_BUSY_MESSAGE)
+            return
+
+        paused_pids: list[int] = []
+        if scan_result.listings_to_pause:
+            paused_pids, _ = await pause_listings_from_alerts(
+                session_factory=sf,
+                digiseller_client=digiseller_client,
+                bot=bot_obj,
+                alerts=scan_result.listings_to_pause,
+                admin_id=target_chat_id,
             )
 
-            try:
-                async with sf() as session:
-                    if await is_panic_stopped(session):
-                        await message.answer(
-                            "⛔ PANIC_STOP is active — /scan aborted. Run /resume first.\n"
-                            "الإيقاف الطارئ مفعل — تم إيقاف الفحص."
-                        )
-                        return
+        sent_cards = 0
+        if bot_obj is not None:
+            for opp in pending_opps:
+                game = games_by_pid.get(opp.xbox_product_id)
+                if game is None:
+                    continue
+                await send_deal_card(bot_obj, opp, game, chat_id=target_chat_id)
+                sent_cards += 1
 
-                    async with resolve_scanner_service(scanner_service) as scanner:
-                        scan_result = await scanner.run_scan_cycle(session)
+        lines = [
+            "🔍 Market Scan Complete | اكتمل فحص السوق\n",
+            f"• Games scanned: {scan_result.games_scanned} (upserted: {scan_result.games_upserted})",
+            f"• Deal cards sent (pending_approval): {sent_cards}",
+        ]
+        if paused_pids:
+            lines.append(f"• Listings paused (expiry/margin guard): {len(paused_pids)}")
+        if sent_cards == 0:
+            lines.append("• No new profitable opportunities staged.")
 
-                    if scan_result.panic_stopped:
-                        await message.answer(
-                            "⛔ PANIC_STOP is active — /scan aborted. Run /resume first."
-                        )
-                        return
-
-                    pending_opps = [
-                        opp
-                        for opp in scan_result.opportunities
-                        if opp.status == OpportunityStatus.pending_approval.value
-                    ]
-                    games_by_pid: dict[str, XboxGame] = {}
-                    if pending_opps:
-                        pids = list({opp.xbox_product_id for opp in pending_opps})
-                        rows = (
-                            await session.scalars(
-                                select(XboxGame).where(XboxGame.product_id.in_(pids))
-                            )
-                        ).all()
-                        games_by_pid = {row.product_id: row for row in rows}
-            except Exception as exc:
-                logger.exception("Manual /scan failed: {}", exc)
-                await message.answer(f"❌ Market scan failed | فشل فحص السوق: {exc}")
-                return
-
-            paused_pids: list[int] = []
-            if scan_result.listings_to_pause:
-                paused_pids, _ = await pause_listings_from_alerts(
-                    session_factory=sf,
-                    digiseller_client=digiseller_client,
-                    bot=bot_obj,
-                    alerts=scan_result.listings_to_pause,
-                    admin_id=target_chat_id,
-                )
-
-            sent_cards = 0
-            if bot_obj is not None:
-                for opp in pending_opps:
-                    game = games_by_pid.get(opp.xbox_product_id)
-                    if game is None:
-                        continue
-                    await send_deal_card(bot_obj, opp, game, chat_id=target_chat_id)
-                    sent_cards += 1
-
-            lines = [
-                "🔍 Market Scan Complete | اكتمل فحص السوق\n",
-                f"• Games scanned: {scan_result.games_scanned} (upserted: {scan_result.games_upserted})",
-                f"• Deal cards sent (pending_approval): {sent_cards}",
-            ]
-            if paused_pids:
-                lines.append(f"• Listings paused (expiry/margin guard): {len(paused_pids)}")
-            if sent_cards == 0:
-                lines.append("• No new profitable opportunities staged.")
-
-            await message.answer("\n".join(lines))
-        finally:
-            _scan_lock_held.reset(token)
+        await message.answer("\n".join(lines))
+    finally:
+        _scan_lease_held.reset(token)
+        try:
+            await release_scan_lease(sf)
+        except Exception as exc:
+            logger.warning("Failed releasing SCAN_LOCK_UNTIL after /scan: {}", exc)
 
 
 async def cmd_listings(

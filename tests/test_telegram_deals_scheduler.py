@@ -763,9 +763,10 @@ async def test_scan_command_triggers_scanner_and_sends_deal_cards(
     await dp.feed_update(bot, make_message_update("/scan", update_id=1))  # type: ignore[arg-type]
 
     mock_scanner.run_scan_cycle.assert_awaited_once()
-    # One deal card + one scan summary message
-    assert len(bot.sent_payloads) == 2
-    _, card_text, card_markup = bot.sent_payloads[0]
+    # Immediate feedback + one deal card + one scan summary message
+    assert len(bot.sent_payloads) == 3
+    assert "جاري فحص أسرع 12 عرضاً جديداً في السوق" in bot.sent_payloads[0][1]
+    _, card_text, card_markup = bot.sent_payloads[1]
     assert "Alan Wake 2" in card_text
     assert "9NSCAN000001" in card_text
     assert card_markup is not None

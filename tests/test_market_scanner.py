@@ -1566,20 +1566,24 @@ async def test_sqlite_wal_pragmas_and_no_write_lock_held_during_http_fetches(
 @pytest.mark.asyncio
 async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp_path):
     """
-    Verify module-level `_scan_lock`:
+    Verify self-healing DB lease ``SCAN_LOCK_UNTIL``:
       1. Concurrent `/scan` requests immediately receive the Arabic busy notice
-         instead of launching an overlapping scan.
+         without starting an overlapping scan, while the active `/scan` sends
+         immediate progress feedback first and clears ``SCAN_LOCK_UNTIL`` in ``finally:``.
       2. Concurrent `ScannerService.run_scan_cycle` calls serialize cleanly via
-         `_scan_lock` without overlapping DB writes (`database is locked`).
+         ``SCAN_LOCK_UNTIL`` without overlapping external HTTP or DB writes.
     """
     import asyncio
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    from src.modules.market_scanner.scanner_service import ScanResult, _scan_lock
+    from src.modules.market_scanner.scanner_service import (
+        SCAN_LOCK_BUSY_MESSAGE,
+        SCAN_LOCK_KEY,
+        ScanResult,
+        _parse_scan_lock_until,
+    )
     from src.modules.telegram_bot.handlers import cmd_scan
-
-    assert not _scan_lock.locked()
 
     db_file = tmp_path / "scan_concurrent_cmd.db"
     engine = create_async_engine(
@@ -1638,16 +1642,28 @@ async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp
         cmd_scan(msg1, session_factory=session_factory, scanner_service=BlockingScanner())  # type: ignore[arg-type]
     )
     await started_event.wait()
-    assert _scan_lock.locked()
+
+    # Lease must be persisted in SystemSetting("SCAN_LOCK_UNTIL") before HTTP scan runs
+    async with session_factory() as session:
+        lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+        assert lock_row is not None
+        parsed_until = _parse_scan_lock_until(lock_row.value)
+        assert parsed_until is not None and parsed_until > datetime.now(tz=timezone.utc)
 
     # Second /scan while first is running MUST immediately reply busy and skip running
     await cmd_scan(msg2, session_factory=session_factory, scanner_service=BlockingScanner())  # type: ignore[arg-type]
-    assert msg2_replies == ["⏳ فحص السوق قيد التشغيل حالياً، انتظر انتهاء الدورة الحالية..."]
+    assert msg2_replies == [SCAN_LOCK_BUSY_MESSAGE]
     assert run_count == 1
 
     release_event.set()
     await task1
-    assert not _scan_lock.locked()
+
+    # Lease cleared in finally: and immediate feedback sent before completion summary
+    async with session_factory() as session:
+        lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+        assert lock_row is not None and lock_row.value == ""
+
+    assert msg1_replies[0] == "🔍 جاري فحص أسرع 12 عرضاً جديداً في السوق (15–20 ثانية)..."
     assert any("Market Scan Complete" in r for r in msg1_replies)
 
     # Also test two direct ScannerService.run_scan_cycle calls racing concurrently
@@ -1659,7 +1675,7 @@ async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp
             nonlocal overlap_counter, max_overlap
             overlap_counter += 1
             max_overlap = max(max_overlap, overlap_counter)
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.05)
             overlap_counter -= 1
             return []
 
@@ -1676,5 +1692,262 @@ async def test_concurrent_scan_lock_prevents_overlapping_scans_and_db_writes(tmp
         r1, r2 = await asyncio.gather(_direct_run(), _direct_run())
 
     assert max_overlap == 1
+    assert {r1.busy, r2.busy} == {False, True}
     assert r1.games_scanned == 0 and r2.games_scanned == 0
+    async with session_factory() as session:
+        lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+        assert lock_row is not None and lock_row.value == ""
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scan_lease_self_heals_after_expiry_and_clears_on_timeout(
+    tmp_path, monkeypatch
+):
+    """
+    Verify:
+      1. Expired ``SCAN_LOCK_UNTIL`` leases (e.g. after a Vercel 60s kill) self-heal
+         automatically on the next `/scan` and `/api/cron/scan` invocation.
+      2. Active ``SCAN_LOCK_UNTIL`` causes `/api/cron/scan` to return ``status="busy"``
+         immediately without running a scan.
+      3. ``asyncio.TimeoutError`` inside `/scan` releases ``SCAN_LOCK_UNTIL`` cleanly in ``finally:``.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from httpx import ASGITransport
+    from src.modules.fulfillment_portal.main import create_app
+    from src.modules.market_scanner import scanner_service as scanner_mod
+    from src.modules.market_scanner.scanner_service import (
+        SCAN_LOCK_BUSY_MESSAGE,
+        SCAN_LOCK_KEY,
+        ScanResult,
+    )
+    from src.modules.telegram_bot import handlers as handlers_mod
+
+    monkeypatch.setattr(settings, "CRON_SECRET", "cron-lease-secret")
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
+
+    db_file = tmp_path / "scan_lease_heal.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file}",
+        future=True,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    @asynccontextmanager
+    async def session_factory():
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    # 1. Seed an EXPIRED lease (simulating a killed serverless function)
+    expired_ts = (datetime.now(tz=timezone.utc) - timedelta(seconds=10)).isoformat()
+    async with session_factory() as session:
+        session.add(SystemSetting(key=SCAN_LOCK_KEY, value=expired_ts))
+
+    replies: list[str] = []
+
+    async def _ans(text: str, **_: Any):
+        replies.append(text)
+
+    mock_scanner = MagicMock(spec=ScannerService)
+    mock_scanner.run_scan_cycle = AsyncMock(
+        return_value=ScanResult(games_scanned=4, games_upserted=4)
+    )
+    msg = SimpleNamespace(chat=SimpleNamespace(id=987654321), bot=None, answer=AsyncMock(side_effect=_ans))
+
+    await handlers_mod.cmd_scan(msg, session_factory=session_factory, scanner_service=mock_scanner)  # type: ignore[arg-type]
+    mock_scanner.run_scan_cycle.assert_awaited_once()
+    assert replies[0] == "🔍 جاري فحص أسرع 12 عرضاً جديداً في السوق (15–20 ثانية)..."
+    assert any("Market Scan Complete" in r for r in replies)
+
+    async with session_factory() as session:
+        lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+        assert lock_row is not None and lock_row.value == ""
+
+    # 2. Active future lease blocks /api/cron/scan immediately; expired lease allows /api/cron/scan
+    app = create_app(
+        session_factory=session_factory,
+        scanner_service=mock_scanner,
+        digiseller_client=MagicMock(),
+        plati_analyzer=MagicMock(spec=PlatiAnalyzer),
+    )
+    mock_scanner.run_scan_cycle.reset_mock()
+
+    async with session_factory() as session:
+        row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+        assert row is not None
+        row.value = (datetime.now(tz=timezone.utc) + timedelta(seconds=60)).isoformat()
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        busy_resp = await client.get("/api/cron/scan?secret=cron-lease-secret")
+        assert busy_resp.status_code == 200
+        assert busy_resp.json()["status"] == "busy"
+        assert busy_resp.json()["detail"] == SCAN_LOCK_BUSY_MESSAGE
+        mock_scanner.run_scan_cycle.assert_not_awaited()
+
+        # Expire the lease -> /api/cron/scan self-heals and runs scan
+        async with session_factory() as session:
+            row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+            assert row is not None
+            row.value = (datetime.now(tz=timezone.utc) - timedelta(seconds=5)).isoformat()
+
+        ok_resp = await client.get("/api/cron/scan?secret=cron-lease-secret")
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["status"] == "ok"
+        assert ok_resp.json()["games_scanned"] == 4
+        mock_scanner.run_scan_cycle.assert_awaited_once()
+
+    # 3. Hard timeout clears SCAN_LOCK_UNTIL in finally:
+    monkeypatch.setattr(handlers_mod, "DEFAULT_SCAN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(scanner_mod, "DEFAULT_SCAN_TIMEOUT_SECONDS", 0.05)
+
+    async def slow_scan(session, **_: Any):
+        await asyncio.sleep(0.2)
+        return ScanResult()
+
+    slow_scanner = MagicMock(spec=ScannerService)
+    slow_scanner.run_scan_cycle = AsyncMock(side_effect=slow_scan)
+    timeout_replies: list[str] = []
+    msg_to = SimpleNamespace(
+        chat=SimpleNamespace(id=987654321),
+        bot=None,
+        answer=AsyncMock(side_effect=lambda text, **_: timeout_replies.append(text)),
+    )
+
+    await handlers_mod.cmd_scan(msg_to, session_factory=session_factory, scanner_service=slow_scanner)  # type: ignore[arg-type]
+    assert any("timed out" in r for r in timeout_replies)
+    async with session_factory() as session:
+        lock_row = await session.get(SystemSetting, SCAN_LOCK_KEY)
+        assert lock_row is not None and lock_row.value == ""
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_batch(db):
+    """
+    Verify bounded catalog scanning:
+      1. Skips games checked within ``recheck_cooldown_hours`` (unchanged price),
+         while still checking games with expired cooldown (> 2h) or never checked.
+      2. Sorts eligible candidates by discount percentage descending and slices to
+         ``max_games_per_cycle``.
+      3. Leaves unchecked games unstamped so consecutive runs cover the rest of the catalog.
+    """
+    now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Pre-seed 2 games: one checked 30m ago (skipped), one checked 3h ago (re-checked)
+    async with db() as session:
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NCOOLDOWN01",
+                    title="Recently Checked Game",
+                    edition="Standard",
+                    us_list_price_usd=100.00,
+                    us_sale_price_usd=10.00,  # 90% off, but checked 30m ago -> skip!
+                    is_on_sale=True,
+                    last_checked_at=now - timedelta(minutes=30),
+                ),
+                XboxGame(
+                    product_id="9NOLDCACHE01",
+                    title="Stale Checked Game",
+                    edition="Standard",
+                    us_list_price_usd=50.00,
+                    us_sale_price_usd=20.00,  # 60% off, checked 3h ago -> recheck!
+                    is_on_sale=True,
+                    last_checked_at=now - timedelta(hours=3),
+                ),
+            ]
+        )
+        await session.commit()
+
+    # Catalog returns 6 eligible/cooldown games with discounts: 90% (cooldown), 80%, 70%, 60% (stale), 50%, 20%
+    dc_products = [
+        make_dc_product(product_id="9NCOOLDOWN01", title="Recently Checked Game", list_price=10.00, msrp=100.00),
+        make_dc_product(product_id="9NDISC20PCT0", title="Small Discount 20", list_price=40.00, msrp=50.00),
+        make_dc_product(product_id="9NDISC50PCT0", title="Half Off 50", list_price=25.00, msrp=50.00),
+        make_dc_product(product_id="9NDISC80PCT0", title="Mega Deal 80", list_price=10.00, msrp=50.00),
+        make_dc_product(product_id="9NOLDCACHE01", title="Stale Checked Game", list_price=20.00, msrp=50.00),
+        make_dc_product(product_id="9NDISC70PCT0", title="Great Deal 70", list_price=15.00, msrp=50.00),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+            return httpx.Response(
+                200,
+                json={"Items": [{"Id": p["ProductId"]} for p in dc_products]},
+            )
+        if "xbox.com/en-US/games/browse" in url_str:
+            return httpx.Response(200, json={"Items": []})
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            return httpx.Response(200, json={"Products": dc_products})
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    checked_titles_run1: list[str] = []
+    checked_titles_run2: list[str] = []
+
+    class RecordingAnalyzer(PlatiAnalyzer):
+        def __init__(self, http_client: httpx.AsyncClient, sink: list[str]) -> None:
+            super().__init__(http_client, min_delay_s=0.0)
+            self._sink = sink
+
+        async def find_key_competitors(self, title: str, **_: Any):  # type: ignore[override]
+            self._sink.append(title)
+            return []
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        # Cycle 1: max_games_per_cycle=3 -> skips 90% (cooldown), picks top 3 by discount: 80%, 70%, 60%
+        svc1 = ScannerService(
+            xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+            plati_analyzer=RecordingAnalyzer(http_client, checked_titles_run1),
+        )
+        async with db() as session:
+            res1 = await svc1.run_scan_cycle(
+                session, now=now, max_games_per_cycle=3, recheck_cooldown_hours=2
+            )
+            await session.commit()
+
+        assert res1.games_scanned == 6
+        assert checked_titles_run1 == ["Mega Deal 80", "Great Deal 70", "Stale Checked Game"]
+
+        # Unchecked games (50%, 20%) must remain last_checked_at=None so next cycle checks them
+        async with db() as session:
+            g_50 = await session.get(XboxGame, "9NDISC50PCT0")
+            g_80 = await session.get(XboxGame, "9NDISC80PCT0")
+            assert g_50 is not None and g_50.last_checked_at is None
+            assert g_80 is not None and g_80.last_checked_at is not None
+
+        # Cycle 2 (30 mins later): 80%, 70%, 60%, 90% are all on 2h cooldown -> picks remaining 50%, 20%
+        svc2 = ScannerService(
+            xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+            plati_analyzer=RecordingAnalyzer(http_client, checked_titles_run2),
+        )
+        async with db() as session:
+            await svc2.run_scan_cycle(
+                session,
+                now=now + timedelta(minutes=30),
+                max_games_per_cycle=3,
+                recheck_cooldown_hours=2,
+            )
+            await session.commit()
+
+        assert checked_titles_run2 == ["Half Off 50", "Small Discount 20"]

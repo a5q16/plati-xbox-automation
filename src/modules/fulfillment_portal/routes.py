@@ -54,7 +54,14 @@ from src.modules.digiseller_client.auth import DigisellerAuth
 from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepricerService
-from src.modules.market_scanner.scanner_service import ScannerService
+from src.modules.market_scanner.scanner_service import (
+    DEFAULT_SCAN_TIMEOUT_SECONDS,
+    SCAN_LOCK_BUSY_MESSAGE,
+    _scan_lease_held,
+    ScannerService,
+    acquire_scan_lease,
+    release_scan_lease,
+)
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
 from src.modules.ms_gifter_worker.outlook_oauth import DRY_RUN_XBOX_GIFT_CODE
@@ -838,6 +845,16 @@ async def cron_scan(
 
     await _ensure_db_ready(request)
     sf = _get_session_factory(request)
+    if not await acquire_scan_lease(sf):
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "busy",
+                "dry_run": bool(settings.DRY_RUN),
+                "detail": SCAN_LOCK_BUSY_MESSAGE,
+            },
+        )
+
     bot, _ = _resolve_bot_and_dispatcher(request)
 
     injected_digi = getattr(request.app.state, "digiseller_client", None)
@@ -850,12 +867,14 @@ async def cron_scan(
         or injected_scanner is None
         or injected_analyzer is None
     )
-    managed_http = (
-        httpx.AsyncClient(timeout=30.0, follow_redirects=True)
-        if owns_http
-        else None
-    )
+    managed_http: Optional[httpx.AsyncClient] = None
+    token = _scan_lease_held.set(True)
     try:
+        managed_http = (
+            httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+            if owns_http
+            else None
+        )
         if injected_digi is not None:
             digi_client = injected_digi
         else:
@@ -901,7 +920,24 @@ async def cron_scan(
             plati_analyzer=analyzer,
             admin_id=settings.TELEGRAM_ADMIN_ID,
         )
-        scan_res = await sched.run_market_scan_and_expiry_guard()
+        try:
+            scan_res = await asyncio.wait_for(
+                sched.run_market_scan_and_expiry_guard(),
+                timeout=DEFAULT_SCAN_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "/api/cron/scan timed out after {}s", DEFAULT_SCAN_TIMEOUT_SECONDS
+            )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "timeout",
+                    "dry_run": bool(settings.DRY_RUN),
+                    "detail": f"Scan exceeded {int(DEFAULT_SCAN_TIMEOUT_SECONDS)}s timeout.",
+                },
+            )
+
         pending_count = sum(
             1
             for opp in scan_res.opportunities
@@ -921,5 +957,10 @@ async def cron_scan(
             },
         )
     finally:
+        _scan_lease_held.reset(token)
+        try:
+            await release_scan_lease(sf)
+        except Exception as exc:
+            logger.warning("Failed releasing SCAN_LOCK_UNTIL after /api/cron/scan: {}", exc)
         if managed_http is not None:
             await managed_http.aclose()
