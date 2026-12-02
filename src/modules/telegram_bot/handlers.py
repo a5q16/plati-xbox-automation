@@ -60,10 +60,14 @@ from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.market_scanner._editions import extract_edition
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import (
+    LISTING_FLOOR_PREFIX,
     RepricerService,
     build_reprice_alert_keyboard,
     format_reprice_summary,
+    listing_floor_key,
+    parse_listing_floor,
     save_plati_comp_cache,
+    save_reprice_signatures,
 )
 from src.modules.market_scanner.scanner_service import (
     DEFAULT_SCAN_TIMEOUT_SECONDS,
@@ -576,6 +580,7 @@ async def cmd_start_or_help(
         f"• /scan [refresh] — Run immediate market scan (add 'refresh' to re-fetch Xbox Store) | فحص السوق الآن\n"
         f"• /check <game title> — Instant check 1 game on Xbox US vs Plati.market | فحص لعبة محددة الآن\n"
         f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
+        f"• /set_floor <id> <price|auto> — Set custom stop-loss floor USD (or 'auto') | تعيين حد السعر الأدنى\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
         f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
         f"• /unignore <id...> — Remove listing ID(s) from /auto_sync ignore list | إزالة من التجاهل\n"
@@ -2388,6 +2393,24 @@ async def cmd_listings(
             )
             or 0
         )
+        custom_floors: dict[int, Decimal] = {}
+        if active_rows:
+            floor_keys = [
+                listing_floor_key(listing.digiseller_product_id)
+                for listing, _ in active_rows
+            ]
+            floor_rows = (
+                await session.scalars(
+                    select(SystemSetting).where(SystemSetting.key.in_(floor_keys))
+                )
+            ).all()
+            for row in floor_rows:
+                if row.key.startswith(LISTING_FLOOR_PREFIX):
+                    raw_pid = row.key[len(LISTING_FLOOR_PREFIX) :]
+                    if raw_pid.isdigit():
+                        parsed_floor = parse_listing_floor(row.value)
+                        if parsed_floor is not None:
+                            custom_floors[int(raw_pid)] = parsed_floor
 
     if not active_rows:
         await message.answer(
@@ -2415,31 +2438,209 @@ async def cmd_listings(
         eff_rate = compute_effective_funding_rate(
             accounts, xbox_cost, default_rate=default_rate
         )
-        floor_price = calculate_min_sell_price(
+        auto_floor = calculate_min_sell_price(
             xbox_us_price_usd=xbox_cost,
             funding_rate=eff_rate,
             min_profit_usd=min_profit,
             total_fee_pct=total_fee,
         )
+        custom_floor = custom_floors.get(listing.digiseller_product_id)
         net_profit = calculate_net_profit(
             sell_price_usd=curr_price,
             xbox_us_price_usd=xbox_cost,
             funding_rate=eff_rate,
             total_fee_pct=total_fee,
         )
-        status_label = (
-            "🟢 OK"
-            if net_profit >= min_profit
-            else f"🛑 BELOW FLOOR (<${min_profit:.2f})"
-        )
+        if custom_floor is not None:
+            floor_display = f"${custom_floor:.2f} (Custom; Auto: ${auto_floor:.2f})"
+            if curr_price < custom_floor:
+                status_label = f"🛑 BELOW CUSTOM FLOOR (<${custom_floor:.2f})"
+            elif net_profit < min_profit:
+                status_label = f"🟢 OK (Custom Floor; profit ${net_profit:.2f})"
+            else:
+                status_label = "🟢 OK (Custom Floor)"
+        else:
+            floor_display = f"${auto_floor:.2f}"
+            status_label = (
+                "🟢 OK"
+                if net_profit >= min_profit
+                else f"🛑 BELOW FLOOR (<${min_profit:.2f})"
+            )
         lines.append(
             f"• #{listing.digiseller_product_id} | {game.title} ({game.product_id})\n"
-            f"  Price: ${curr_price:.2f} | Floor: ${floor_price:.2f} | "
+            f"  Price: ${curr_price:.2f} | Floor: {floor_display} | "
             f"Net Profit: ${net_profit:.2f} | {status_label}\n"
             f"  🔗 https://plati.market/itm/{listing.digiseller_product_id}"
         )
 
     await send_long_message(message, "\n".join(lines))
+
+
+def _parse_set_floor_args(raw_args: str) -> tuple[int, Optional[Decimal]]:
+    """Parse ``/set_floor <digiseller_product_id> <min_sell_price_usd|auto>`` arguments."""
+    if not raw_args or not raw_args.strip():
+        raise ValueError("Missing arguments.")
+
+    try:
+        tokens = shlex.split(raw_args.strip())
+    except ValueError:
+        tokens = raw_args.strip().split()
+
+    pid_raw: Optional[str] = None
+    val_raw: Optional[str] = None
+    if any("=" in tok for tok in tokens):
+        for tok in tokens:
+            if "=" not in tok:
+                raise ValueError(f"Unexpected token {tok!r}.")
+            k, v = tok.split("=", 1)
+            k_low = k.strip().lower()
+            if k_low in ("digiseller_product_id", "product_id", "id", "pid"):
+                pid_raw = v.strip()
+            elif k_low in ("min_sell_price_usd", "floor", "price", "value"):
+                val_raw = v.strip()
+            else:
+                raise ValueError(f"Unknown parameter {k!r}.")
+    else:
+        if len(tokens) != 2:
+            raise ValueError("Expected exactly 2 arguments: <digiseller_product_id> <min_sell_price_usd|auto>.")
+        pid_raw, val_raw = tokens[0].strip(), tokens[1].strip()
+
+    if not pid_raw or val_raw is None or not val_raw:
+        raise ValueError("Missing product ID or floor value.")
+
+    cleaned_pid = pid_raw.lstrip("#")
+    if not cleaned_pid.isdigit() or int(cleaned_pid) <= 0:
+        raise ValueError(f"Invalid Digiseller product ID: {pid_raw!r}")
+    digi_pid = int(cleaned_pid)
+
+    if val_raw.lower() == "auto":
+        return digi_pid, None
+
+    cleaned_price = val_raw.lstrip("$").replace(",", ".").strip()
+    try:
+        dec = Decimal(cleaned_price)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid floor price {val_raw!r}. Pass a USD price (e.g. 83.50) or 'auto'.") from exc
+    if not dec.is_finite() or dec <= Decimal("0.00"):
+        raise ValueError("Custom floor price must be greater than $0.00.")
+    return digi_pid, dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+async def cmd_set_floor(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """
+    /set_floor <digiseller_product_id> <min_sell_price_usd|auto>:
+      Set or clear a per-listing custom hard Stop-Loss Floor in
+      ``SystemSetting('LISTING_FLOOR:{pid}')``.
+    """
+    raw_args = _extract_command_args(message, command)
+    try:
+        digi_pid, custom_floor = _parse_set_floor_args(raw_args)
+    except ValueError as exc:
+        await message.answer(
+            f"❌ {exc}\n"
+            "Usage | الاستخدام:\n"
+            "• /set_floor <digiseller_product_id> <min_sell_price_usd|auto>\n"
+            "• Example: /set_floor 6420751 83.50\n"
+            "• Reset to auto: /set_floor 6420751 auto"
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    key = listing_floor_key(digi_pid)
+    async with sf() as session:
+        row = (
+            await session.execute(
+                select(DigisellerListing, XboxGame)
+                .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .where(DigisellerListing.digiseller_product_id == digi_pid)
+            )
+        ).first()
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = (
+            await session.scalars(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).all()
+
+        auto_floor: Optional[Decimal] = None
+        expected_profit: Optional[Decimal] = None
+        game_label = f"#{digi_pid}"
+        if row is not None:
+            _listing, game = row
+            game_label = f"#{digi_pid} | {game.title} ({game.product_id})"
+            raw_cost = (
+                game.us_sale_price_usd
+                if game.is_on_sale and game.us_sale_price_usd is not None
+                else game.us_list_price_usd
+            )
+            xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            eff_rate = compute_effective_funding_rate(
+                accounts, xbox_cost, default_rate=default_rate
+            )
+            auto_floor = calculate_min_sell_price(
+                xbox_us_price_usd=xbox_cost,
+                funding_rate=eff_rate,
+                min_profit_usd=settings.min_net_profit_decimal,
+                total_fee_pct=settings.total_fee_decimal,
+            )
+            if custom_floor is not None:
+                expected_profit = calculate_net_profit(
+                    sell_price_usd=custom_floor,
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    total_fee_pct=settings.total_fee_decimal,
+                )
+
+        if custom_floor is None:
+            existing = await session.get(SystemSetting, key)
+            removed = existing is not None
+            if existing is not None:
+                await session.delete(existing)
+                await session.flush()
+
+            lines = [
+                "♻️ Custom Floor Cleared (Auto Mode) | تم إلغاء الحد المخصص والعودة للوضع التلقائي",
+                f"• Listing: {game_label}",
+            ]
+            if auto_floor is not None:
+                lines.append(
+                    f"• Active Stop-Loss Floor: ${auto_floor:.2f} (Auto, min profit ${settings.min_net_profit_decimal:.2f})"
+                )
+            if not removed:
+                lines.append("• Note: No custom floor was previously set; already using Auto floor.")
+            if row is None:
+                lines.append(
+                    f"• ⚠️ Note: Listing #{digi_pid} is not currently tracked in DigisellerListing."
+                )
+            await message.answer("\n".join(lines))
+            return
+
+        await upsert_system_setting(session, key, f"{custom_floor:.2f}")
+        await session.flush()
+
+    lines = [
+        "🛡️ Custom Stop-Loss Floor Updated | تم تحديث حد الخسارة المخصص",
+        f"• Listing: {game_label}",
+        f"• Custom Hard Floor: ${custom_floor:.2f} (SystemSetting['{key}'] = {custom_floor:.2f})",
+    ]
+    if auto_floor is not None:
+        lines.append(f"• Overridden Auto Floor: ${auto_floor:.2f}")
+    if expected_profit is not None:
+        lines.append(f"• Expected Net Profit at Floor: ${expected_profit:.2f}")
+        if expected_profit < Decimal("0.00"):
+            lines.append(
+                "⚠️ Warning: Selling at this custom floor yields negative net profit!"
+            )
+    if row is None:
+        lines.append(
+            f"• ⚠️ Note: Listing #{digi_pid} is not currently tracked in DigisellerListing."
+        )
+    lines.append("• Run /reprice or wait for the next cron cycle to apply.")
+    await message.answer("\n".join(lines))
 
 
 async def cmd_reprice(
@@ -2474,6 +2675,10 @@ async def cmd_reprice(
                             client,
                             bot=None,
                         )
+            if result.outcomes and (
+                result.updated_count > 0 or result.stop_loss_count > 0
+            ):
+                await save_reprice_signatures(session, result)
     except Exception as exc:
         logger.exception("Manual /reprice failed: {}", exc)
         await message.answer(f"❌ Auto-repricer failed | فشل تحديث الأسعار: {exc}")
@@ -4318,6 +4523,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_scan, Command("scan"))
     router.message.register(cmd_check, Command("check"))
     router.message.register(cmd_listings, Command("listings"))
+    router.message.register(cmd_set_floor, Command("set_floor"))
     router.message.register(cmd_auto_sync, Command("auto_sync"))
     router.message.register(cmd_unignore, Command("unignore"))
     router.message.register(cmd_ignore_partner, Command("ignore_partner"))

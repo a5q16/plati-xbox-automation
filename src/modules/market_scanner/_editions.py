@@ -213,14 +213,20 @@ def strip_edition_markers(title: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def editions_match(expected_edition: Optional[str], listing_title: str) -> bool:
+def editions_match(
+    expected_edition: Optional[str],
+    listing_title: str,
+    *,
+    allow_bundle: bool = False,
+) -> bool:
     """
     Verify that a competitor listing matches the target Xbox game's edition.
 
     Rejects both direct mismatches (Standard vs Ultimate) and ambiguous
     multi-edition listings (e.g. "Standard / Deluxe / Ultimate", "Select an edition")
     whose headline price reflects only the lowest tier. Standard edition also
-    strictly rejects bundle and DLC listings (while permitting Digital Version / Cross-Gen).
+    strictly rejects bundle and DLC listings (while permitting Digital Version / Cross-Gen,
+    and permitting ``bundle`` only when ``allow_bundle=True`` for collection/bundle titles).
     """
     normalized_listing = normalize_title_punctuation(listing_title)
     if _AMBIGUOUS_MULTI_EDITION_RE.search(normalized_listing):
@@ -234,6 +240,10 @@ def editions_match(expected_edition: Optional[str], listing_title: str) -> bool:
         target = matched[0] if len(matched) == 1 else raw_target
 
     listing_for_bundle_check = _STANDARD_BENIGN_FORMAT_RE.sub(" ", normalized_listing)
+    if allow_bundle:
+        listing_for_bundle_check = re.sub(
+            r"\b(?:bundle|бандл)\b", " ", listing_for_bundle_check, flags=re.IGNORECASE
+        )
     if target.lower() == "standard" and _STANDARD_REJECTED_MARKER_RE.search(listing_for_bundle_check):
         return False
 

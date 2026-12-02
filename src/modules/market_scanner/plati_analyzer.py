@@ -68,12 +68,48 @@ _ROMAN_TO_DIGIT = {
     "ix": "9",
     "x": "10",
 }
+_DIGIT_TO_ROMAN = {digit: roman for roman, digit in _ROMAN_TO_DIGIT.items()}
 
 _TWO_DP = Decimal("0.01")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WORD_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 
 _STOPWORDS = frozenset({"the", "a", "an", "of", "and", "or", "for", "in", "on", "to", "with"})
+_COLLECTION_OR_BUNDLE_RE = re.compile(
+    r"\b(?:collection|complete|bundle|trilogy|anthology)\b",
+    re.IGNORECASE,
+)
+_COLLECTION_KEYWORD_SET = frozenset({"collection", "complete", "bundle", "trilogy", "anthology"})
+_BENIGN_COLLECTION_BETWEEN_TOKENS = frozenset(
+    {
+        "xbox",
+        "series",
+        "one",
+        "x",
+        "s",
+        "xs",
+        "key",
+        "keys",
+        "code",
+        "codes",
+        "digital",
+        "edition",
+        "global",
+        "us",
+        "usa",
+        "eu",
+        "ru",
+        "remastered",
+        "enhanced",
+        "definitive",
+        "standard",
+        "standart",
+        "ultimate",
+        "deluxe",
+        "gold",
+        "complete",
+    }
+)
 
 # Positive signals
 _XBOX_PLATFORM_RE = re.compile(r"xbox", re.IGNORECASE)
@@ -128,6 +164,17 @@ _DESC_DLC_OR_ADDON_RE = re.compile(
     r"(?:требуется|необходима)\s+(?:базовая|оригинальная)\s+игра|"
     r"\bthis\s+is\s+(?:a|an)\s+(?:dlc|add-?on|expansion)\b|"
     r"(?:это|является)\s+дополнени\w*"
+    r")",
+    re.IGNORECASE,
+)
+
+# Currency/subscription-only description guard used when the target game itself is a
+# Collection/Complete/Bundle/Trilogy/Anthology (which legitimately mentions expansions/add-ons).
+_DESC_CURRENCY_OR_SUB_RE = re.compile(
+    r"(?:"
+    r"\bproduct\s+type\s*[-:]\s*(?:digital\s+)?(?:currency|subscription)\b|"
+    r"\btype\s*:\s*(?:digital\s+)?(?:in-?game\s+currency|currency|subscription)\b|"
+    r"тип\s+(?:товара|продукта)\s*[-:]\s*(?:подписк\w*|валют\w*)"
     r")",
     re.IGNORECASE,
 )
@@ -244,11 +291,11 @@ _FACET_NAME_RE = re.compile(r'data-name=["\']([^"\']*)["\']', re.IGNORECASE)
 _SUGGEST_ID_RE = re.compile(r"/(\d+)/?$")
 
 _FACET_BAD_RE = re.compile(
-    r"(?:\baccounts?\b|\bservices?\b|\bactivation\b|\bdlc\b|\bseason\s*pass\b|"
-    r"\bcurrency\b|\bin-?game\b|\brent(?:al)?\b|аккаунт\w*|услуг\w*|аренд\w*|дополнени\w*)",
+    r"(?:\baccounts?\b|\bservices?\b|\bactivation\b|\bdlc\b|\bseason\s*pass\b|\bupgrade\b|"
+    r"\bcurrency\b|\bin-?game\b|\brent(?:al)?\b|аккаунт\w*|услуг\w*|аренд\w*|дополнени\w*|апгрейд\w*)",
     re.IGNORECASE,
 )
-_FACET_KEY_RE = re.compile(r"(?:\bcode\b|\bkey\b|код|ключ)", re.IGNORECASE)
+_FACET_KEY_RE = re.compile(r"(?:\bcodes?\b|\bkeys?\b|код\w*|ключ\w*)", re.IGNORECASE)
 _FACET_BUNDLE_RE = re.compile(r"\bbundle\b|бандл", re.IGNORECASE)
 
 
@@ -393,6 +440,66 @@ def _extract_unexpected_digits(xbox_title: str, listing_title: str) -> set[str]:
     return listing_digits - game_digits - {"25"}
 
 
+def _collection_title_has_foreign_qualifier(
+    xbox_title: str,
+    listing_title: str,
+    game_tokens: Sequence[str],
+) -> bool:
+    """
+    When ``xbox_title`` names a Collection/Bundle/Trilogy/Anthology (e.g.
+    ``"Destiny 2: The Collection"``), reject competing distinct collections like
+    ``"Destiny 2: Armory Collection"`` or ``"Destiny 2: Legacy Collection"`` or
+    reverse-ordered mashups like ``"Dishonored The Complete Collection +Destiny 2"``.
+    """
+    norm_xbox = normalize_title_punctuation(xbox_title)
+    if not _COLLECTION_OR_BUNDLE_RE.search(norm_xbox) or not game_tokens:
+        return False
+
+    xbox_words = _WORD_RE.findall(_clean_search_query(_normalize_match_numbers(xbox_title)).lower())
+    target_coll_words = {w for w in xbox_words if w in _COLLECTION_KEYWORD_SET}
+    if not target_coll_words:
+        return False
+
+    listing_words = _WORD_RE.findall(
+        _clean_search_query(_normalize_match_numbers(listing_title)).lower()
+    )
+    first_tok = game_tokens[0]
+    first_aliases = {first_tok}
+    if first_tok in _ROMAN_TO_DIGIT:
+        first_aliases.add(_ROMAN_TO_DIGIT[first_tok])
+    elif first_tok in _DIGIT_TO_ROMAN:
+        first_aliases.add(_DIGIT_TO_ROMAN[first_tok])
+
+    start_idx: Optional[int] = None
+    for idx, tok in enumerate(listing_words):
+        if tok in first_aliases:
+            start_idx = idx
+            break
+    if start_idx is None:
+        return True
+
+    coll_idx: Optional[int] = None
+    for idx in range(start_idx, len(listing_words)):
+        if listing_words[idx] in target_coll_words:
+            coll_idx = idx
+            break
+    if coll_idx is None:
+        return True
+
+    allowed = set(game_tokens) | _STOPWORDS | _BENIGN_COLLECTION_BETWEEN_TOKENS
+    for tok in game_tokens:
+        if tok in _ROMAN_TO_DIGIT:
+            allowed.add(_ROMAN_TO_DIGIT[tok])
+        elif tok in _DIGIT_TO_ROMAN:
+            allowed.add(_DIGIT_TO_ROMAN[tok])
+
+    for tok in listing_words[start_idx + 1 : coll_idx]:
+        if tok.isdigit() or tok in allowed:
+            continue
+        return True
+    return False
+
+
 def _titles_match_game(xbox_title: str, listing_title: str) -> bool:
     """Verify listing_title corresponds to xbox_title (and isn't a different sequel or DLC)."""
     game_tokens = _core_title_tokens(xbox_title)
@@ -401,11 +508,20 @@ def _titles_match_game(xbox_title: str, listing_title: str) -> bool:
 
     listing_clean = _clean_search_query(_normalize_match_numbers(listing_title)).lower()
     listing_tokens = set(_WORD_RE.findall(listing_clean))
+    listing_tokens_expanded = set(listing_tokens)
+    for tok in listing_tokens:
+        if tok in _ROMAN_TO_DIGIT:
+            listing_tokens_expanded.add(_ROMAN_TO_DIGIT[tok])
+        elif tok in _DIGIT_TO_ROMAN:
+            listing_tokens_expanded.add(_DIGIT_TO_ROMAN[tok])
 
-    if not all(tok in listing_tokens for tok in game_tokens):
+    if not all(tok in listing_tokens_expanded for tok in game_tokens):
         return False
 
     if _extract_unexpected_digits(xbox_title, listing_title):
+        return False
+
+    if _collection_title_has_foreign_qualifier(xbox_title, listing_title, game_tokens):
         return False
 
     norm_listing = normalize_title_punctuation(listing_title)
@@ -558,7 +674,8 @@ def _check_title_identity_and_blacklist(
 
     if match_edition:
         target_edition = xbox_edition or extract_edition(xbox_title)
-        if not editions_match(target_edition, title_norm):
+        allow_bundle = bool(_COLLECTION_OR_BUNDLE_RE.search(normalize_title_punctuation(xbox_title)))
+        if not editions_match(target_edition, title_norm, allow_bundle=allow_bundle):
             return False, "edition_mismatch"
 
     return True, None
@@ -626,7 +743,11 @@ def is_valid_xbox_key_listing(
             return False, "rejected_description_keyword"
 
         norm_xbox = normalize_title_punctuation(xbox_title)
-        if not _DLC_OR_SUB_RE.search(norm_xbox) and _DESC_DLC_OR_ADDON_RE.search(desc_norm):
+        target_is_collection_or_bundle = bool(_COLLECTION_OR_BUNDLE_RE.search(norm_xbox))
+        if target_is_collection_or_bundle:
+            if _DESC_CURRENCY_OR_SUB_RE.search(desc_norm):
+                return False, "title_or_dlc_mismatch"
+        elif not _DLC_OR_SUB_RE.search(norm_xbox) and _DESC_DLC_OR_ADDON_RE.search(desc_norm):
             return False, "title_or_dlc_mismatch"
 
         if match_edition and detect_description_edition_conflict(
@@ -1036,14 +1157,122 @@ def _prefilter_search_item(
     return False, first_reason or "prefilter_rejected"
 
 
-def _suggest_tokens(title: str) -> list[str]:
+def _suggest_tokens(title: str, *, expand_gta: bool = False) -> list[str]:
     norm = _strip_subtitle_and_edition_noise(_normalize_match_numbers(title)).lower()
     out: list[str] = []
     for tok in _WORD_RE.findall(norm):
         if tok in _STOPWORDS:
             continue
+        if expand_gta and tok == "gta":
+            out.extend(["grand", "theft", "auto"])
+            continue
         out.append(_ROMAN_TO_DIGIT.get(tok, tok))
     return out
+
+
+def _score_suggest_payload(
+    payload: Any,
+    target_toks: Sequence[str],
+    *,
+    allow_subset: bool = False,
+    expand_gta: bool = False,
+) -> Optional[int]:
+    """Select the highest-scoring canonical Plati ``Games`` ``ID_CB`` from a suggest JSON list."""
+    if not isinstance(payload, list) or not target_toks:
+        return None
+    target_set = set(target_toks)
+    target_digits = {t for t in target_toks if t.isdigit()}
+
+    best: Optional[tuple[int, float, int, int]] = None
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("type") or "").strip().lower() != "games":
+            continue
+        link = str(item.get("link") or "").strip()
+        m_id = _SUGGEST_ID_RE.search(link)
+        if not m_id:
+            continue
+        id_cb = _to_int(m_id.group(1), default=0)
+        if id_cb <= 0:
+            continue
+
+        name = html.unescape(str(item.get("name") or "")).strip()
+        cand_toks = _suggest_tokens(name, expand_gta=expand_gta)
+        if not cand_toks:
+            continue
+        cand_digits = {t for t in cand_toks if t.isdigit()}
+        if cand_digits != target_digits:
+            continue
+
+        cand_set = set(cand_toks)
+        overlap = len(target_set & cand_set)
+        if overlap == 0:
+            continue
+        recall = overlap / len(target_set)
+        precision = overlap / len(cand_set)
+        if allow_subset:
+            if precision < 1.0:
+                continue
+        elif recall < 0.75 or precision < 0.75:
+            continue
+        f1 = (2.0 * overlap) / (len(target_set) + len(cand_set))
+        exact = 1 if target_set == cand_set else 0
+        score = (exact, round(f1, 6), -len(cand_toks), -id_cb)
+        if best is None or score > best:
+            best = score
+
+    return -best[3] if best is not None else None
+
+
+def _build_suggest_fallback_queries(query_base: str, original_title: str) -> list[tuple[str, bool, bool]]:
+    """
+    Build ``(query, allow_subset, expand_gta)`` fallback queries for ``/api/suggest.ashx``
+    when the primary query returns no canonical ``Games`` entry:
+      - Roman <-> Arabic & ``Grand Theft Auto`` <-> ``GTA`` aliases (e.g. ``GTA 6``, ``Grand Theft Auto 6``)
+      - Base-franchise strip for Collection/Bundle/Trilogy/Anthology titles (e.g. ``Destiny 2``)
+    """
+    fallbacks: list[tuple[str, bool, bool]] = []
+    seen_q: set[str] = {query_base.strip().lower()}
+
+    def _add(q_str: str, *, allow_subset: bool = False, expand_gta: bool = False) -> None:
+        cleaned = re.sub(r"\s+", " ", q_str).strip()
+        low = cleaned.lower()
+        if cleaned and low not in seen_q:
+            seen_q.add(low)
+            fallbacks.append((cleaned, allow_subset, expand_gta))
+
+    q_low = query_base.lower()
+    # Roman <-> Arabic swap (e.g. "Grand Theft Auto VI" -> "Grand Theft Auto 6")
+    swapped_roman = re.sub(
+        r"\b(ii|iii|iv|v|vi|vii|viii|ix|x)\b",
+        lambda m: _ROMAN_TO_DIGIT[m.group(1).lower()],
+        query_base,
+        flags=re.IGNORECASE,
+    )
+    if swapped_roman.lower() != q_low:
+        _add(swapped_roman, expand_gta=True)
+
+    # Explicit GTA 6 / Grand Theft Auto 6 / GTA 5 / Grand Theft Auto 5 aliases
+    if re.search(r"\b(?:grand\s+theft\s+auto|gta)\b", q_low):
+        if re.search(r"\b(?:6|vi)\b", q_low):
+            for alias in ("Grand Theft Auto 6", "GTA 6", "Grand Theft Auto VI"):
+                _add(alias, expand_gta=True)
+        elif re.search(r"\b(?:5|v)\b", q_low):
+            for alias in ("Grand Theft Auto 5", "GTA 5", "Grand Theft Auto V"):
+                _add(alias, expand_gta=True)
+
+    if _COLLECTION_OR_BUNDLE_RE.search(original_title) or _COLLECTION_OR_BUNDLE_RE.search(query_base):
+        base_stripped = re.sub(
+            r"(?:\s+\bthe\b)?\s+\b(?:collection|complete|bundle|trilogy|anthology)\b.*$",
+            "",
+            query_base,
+            flags=re.IGNORECASE,
+        ).strip()
+        if base_stripped:
+            _add(base_stripped, allow_subset=True, expand_gta=False)
+
+    return fallbacks
 
 
 class PlatiAnalyzer:
@@ -1088,71 +1317,50 @@ class PlatiAnalyzer:
         target_edition = edition or extract_edition(game_title)
         return self._last_discovery_meta.get((game_title, target_edition))
 
+    async def _fetch_suggest_payload(self, query: str) -> Any:
+        try:
+            response = await self._http.get(
+                PLATI_SUGGEST_URL,
+                params={"q": query, "lang": "en-US"},
+                headers={"Accept": "application/json"},
+            )
+            return response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug("Plati suggest failed for {!r}: {}", query, exc)
+            return None
+
     async def _resolve_game_category(
         self,
         query_base: str,
         original_title: str,
     ) -> Optional[int]:
         """Resolve Plati canonical game ``ID_CB`` via ``plati.market/api/suggest.ashx``."""
-        try:
-            response = await self._http.get(
-                PLATI_SUGGEST_URL,
-                params={"q": query_base, "lang": "en-US"},
-                headers={"Accept": "application/json"},
-            )
-            payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.debug("Plati suggest failed for {!r}: {}", query_base, exc)
-            return None
-
-        if not isinstance(payload, list):
-            return None
-
         target_toks = _suggest_tokens(query_base) or _suggest_tokens(original_title)
         if not target_toks:
             return None
-        target_set = set(target_toks)
-        target_digits = {t for t in target_toks if t.isdigit()}
 
-        best: Optional[tuple[int, float, int, int]] = None
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("type") or "").strip().lower() != "games":
-                continue
-            link = str(item.get("link") or "").strip()
-            m_id = _SUGGEST_ID_RE.search(link)
-            if not m_id:
-                continue
-            id_cb = _to_int(m_id.group(1), default=0)
-            if id_cb <= 0:
-                continue
+        payload = await self._fetch_suggest_payload(query_base)
+        matched = _score_suggest_payload(payload, target_toks)
+        if matched is not None:
+            return matched
 
-            name = html.unescape(str(item.get("name") or "")).strip()
-            cand_toks = _suggest_tokens(name)
-            if not cand_toks:
-                continue
-            cand_digits = {t for t in cand_toks if t.isdigit()}
-            if cand_digits != target_digits:
-                continue
-
-            cand_set = set(cand_toks)
-            overlap = len(target_set & cand_set)
-            if overlap == 0:
-                continue
-            recall = overlap / len(target_set)
-            precision = overlap / len(cand_set)
-            if recall < 0.75 or precision < 0.75:
-                continue
-            f1 = (2.0 * overlap) / (len(target_set) + len(cand_set))
-            exact = 1 if target_set == cand_set else 0
-            score = (exact, round(f1, 6), -len(cand_toks), -id_cb)
-            if best is None or score > best:
-                best = score
-
-        if best is None:
-            return None
-        return -best[3]
+        for alt_query, allow_subset, expand_gta in _build_suggest_fallback_queries(
+            query_base, original_title
+        ):
+            alt_payload = await self._fetch_suggest_payload(alt_query)
+            alt_target = (
+                _suggest_tokens(query_base, expand_gta=expand_gta)
+                or _suggest_tokens(original_title, expand_gta=expand_gta)
+            )
+            matched = _score_suggest_payload(
+                alt_payload,
+                alt_target,
+                allow_subset=allow_subset,
+                expand_gta=expand_gta,
+            )
+            if matched is not None:
+                return matched
+        return None
 
     async def _fetch_game_facet_candidates(
         self,
@@ -1384,6 +1592,19 @@ class PlatiAnalyzer:
             self._fetch_cataloguer_candidates(query_base, category_id=category_id),
         )
         id_cb, id_cs, facet_items = game_res
+
+        # For Collection/Bundle titles containing stopwords (e.g. "Destiny 2 The Collection"),
+        # Cataloguer ElasticSearch can miss items indexed without stopwords (e.g. "Destiny 2 Collection").
+        if _COLLECTION_OR_BUNDLE_RE.search(normalize_title_punctuation(game_title)):
+            stopword_free_q = " ".join(
+                tok for tok in _WORD_RE.findall(query_base) if tok.lower() not in _STOPWORDS
+            )
+            if stopword_free_q and stopword_free_q.lower() != query_base.lower():
+                extra_cat = await self._fetch_cataloguer_candidates(
+                    stopword_free_q, category_id=category_id
+                )
+                if extra_cat:
+                    cat_items = [*cat_items, *extra_cat]
 
         merged_by_id: dict[int, dict[str, Any]] = {}
         for src_item in (*facet_items, *cat_items):

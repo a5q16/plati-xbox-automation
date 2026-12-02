@@ -23,7 +23,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, Optional, Sequence
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -51,8 +51,36 @@ from src.modules.market_scanner.scanner_service import (
 
 _TWO_DP = Decimal("0.01")
 PLATI_COMP_CACHE_PREFIX = "PLATI_COMP_CACHE:"
+REPRICE_LAST_SIG_PREFIX = "REPRICE_LAST_SIG:"
+LISTING_FLOOR_PREFIX = "LISTING_FLOOR:"
 
 RepriceAction = Literal["undercut", "recover_up", "hold", "stop_loss"]
+
+
+def reprice_last_sig_key(digiseller_product_id: int) -> str:
+    """Return the SystemSetting key storing the last-notified repricer signature."""
+    return f"{REPRICE_LAST_SIG_PREFIX}{int(digiseller_product_id)}"
+
+
+def listing_floor_key(digiseller_product_id: int) -> str:
+    """Return the SystemSetting key storing a per-listing custom hard floor USD price."""
+    return f"{LISTING_FLOOR_PREFIX}{int(digiseller_product_id)}"
+
+
+def parse_listing_floor(raw_value: Optional[str]) -> Optional[Decimal]:
+    """Parse stored ``LISTING_FLOOR:{pid}`` value into a positive 2dp Decimal or None."""
+    if not raw_value or not isinstance(raw_value, str):
+        return None
+    cleaned = raw_value.strip().lstrip("$").replace(",", ".")
+    if not cleaned or cleaned.lower() in {"auto", "none", "off", "default"}:
+        return None
+    try:
+        dec = Decimal(cleaned)
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec <= Decimal("0.00"):
+        return None
+    return dec.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
 
 
 def plati_comp_cache_key(xbox_product_id: str) -> str:
@@ -188,6 +216,7 @@ class RepriceListingOutcome:
     competitor_product_id: Optional[int] = None
     competitor_seller_name: Optional[str] = None
     applied: bool = False
+    custom_floor_active: bool = False
 
 
 @dataclass(slots=True)
@@ -199,8 +228,51 @@ class RepriceRunResult:
     checked_count: int = 0
     updated_count: int = 0
     stop_loss_count: int = 0
+    notification_suppressed: bool = False
     outcomes: list[RepriceListingOutcome] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+
+
+def build_reprice_signature(dry_run: bool, outcome: RepriceListingOutcome) -> str:
+    """Build per-listing deduplication signature for repricer notifications."""
+    d = outcome.decision
+    comp_price = (
+        f"{d.lowest_competitor_usd:.2f}"
+        if d.lowest_competitor_usd is not None
+        else "none"
+    )
+    return (
+        f"{bool(dry_run)}:{d.action}:{d.current_price_usd:.2f}:"
+        f"{d.target_price_usd:.2f}:{comp_price}:{bool(d.stop_loss_hit)}"
+    )
+
+
+async def save_reprice_signatures(
+    session: AsyncSession,
+    result: RepriceRunResult,
+) -> None:
+    """Persist ``REPRICE_LAST_SIG:{digiseller_product_id}`` for every checked outcome."""
+    if not result.outcomes:
+        return
+    keys = [reprice_last_sig_key(item.digiseller_product_id) for item in result.outcomes]
+    existing_rows = (
+        await session.scalars(
+            select(SystemSetting).where(SystemSetting.key.in_(keys))
+        )
+    ).all()
+    existing_by_key = {row.key: row for row in existing_rows}
+
+    for item in result.outcomes:
+        key = reprice_last_sig_key(item.digiseller_product_id)
+        sig = build_reprice_signature(result.dry_run, item)
+        row = existing_by_key.get(key)
+        if row is None:
+            new_row = SystemSetting(key=key, value=sig)
+            session.add(new_row)
+            existing_by_key[key] = new_row
+        else:
+            row.value = sig
+    await session.flush()
 
 
 def compute_reprice_decision(
@@ -212,12 +284,14 @@ def compute_reprice_decision(
     total_fee_pct: int | float | str | Decimal,
     undercut_usd: int | float | str | Decimal = Decimal("0.02"),
     min_change_usd: int | float | str | Decimal = Decimal("0.02"),
+    custom_floor_price_usd: Optional[int | float | str | Decimal] = None,
 ) -> RepriceDecision:
     """
     Compute the safe repricing decision for one active listing.
 
     Guarantees ``target_price_usd >= floor_price_usd`` at all times using
-    ``calculate_min_sell_price`` from ``src/core/pricing.py``.
+    ``calculate_min_sell_price`` from ``src/core/pricing.py`` (or an explicit
+    admin ``custom_floor_price_usd`` override when configured).
     """
     curr = _round2(_d(current_price_usd))
     xbox_cost = _d(xbox_us_price_usd)
@@ -234,12 +308,20 @@ def compute_reprice_decision(
     if min_change < Decimal("0"):
         raise ValueError(f"min_change_usd must be >= 0, got {min_change}")
 
-    floor_price = calculate_min_sell_price(
-        xbox_us_price_usd=xbox_cost,
-        funding_rate=rate,
-        min_profit_usd=min_prof,
-        total_fee_pct=fee_pct,
-    )
+    if custom_floor_price_usd is not None:
+        custom_floor = _round2(_d(custom_floor_price_usd))
+        if custom_floor <= Decimal("0.00"):
+            raise ValueError(
+                f"custom_floor_price_usd must be > 0, got {custom_floor}"
+            )
+        floor_price = custom_floor
+    else:
+        floor_price = calculate_min_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=rate,
+            min_profit_usd=min_prof,
+            total_fee_pct=fee_pct,
+        )
 
     comp_price: Optional[Decimal] = None
     stop_loss_hit = False
@@ -404,10 +486,11 @@ def format_reprice_summary(result: RepriceRunResult) -> str:
                 comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
             else:
                 comp_str = "none"
+            floor_tag = " [Custom]" if item.custom_floor_active else ""
             lines.append(
                 f"  {arrow} #{item.digiseller_product_id} {item.title}\n"
                 f"    • Price: ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} [{d.action}]\n"
-                f"    • Competitor: {comp_str} | Hard Stop-Loss Floor: ${d.floor_price_usd:.2f} | "
+                f"    • Competitor: {comp_str} | Hard Stop-Loss Floor: ${d.floor_price_usd:.2f}{floor_tag} | "
                 f"Expected Net Profit: ${d.expected_net_profit_usd:.2f}"
             )
 
@@ -425,10 +508,11 @@ def format_reprice_summary(result: RepriceRunResult) -> str:
                 comp_str = f"{comp_label} @ ${d.lowest_competitor_usd:.2f}"
             else:
                 comp_str = "N/A"
+            floor_tag = " [Custom]" if item.custom_floor_active else ""
             lines.append(
                 f"  • #{item.digiseller_product_id} {item.title}\n"
                 f"    • Price: ${d.current_price_usd:.2f} → ${d.target_price_usd:.2f} | "
-                f"Competitor {comp_str} < Floor ${d.floor_price_usd:.2f} | "
+                f"Competitor {comp_str} < Floor ${d.floor_price_usd:.2f}{floor_tag} | "
                 f"Expected Net Profit: ${d.expected_net_profit_usd:.2f}"
             )
 
@@ -536,7 +620,7 @@ class RepricerService:
         listing_by_digi_pid: dict[int, DigisellerListing] = {}
         outcome_by_digi_pid: dict[int, RepriceListingOutcome] = {}
 
-        # Batch-load PLATI_COMP_CACHE:{xbox_product_id} entries for active listings
+        # Batch-load PLATI_COMP_CACHE:{xbox_product_id} and LISTING_FLOOR:{pid} entries
         cache_keys = [plati_comp_cache_key(game.product_id) for _, game in active_rows]
         cache_rows = (
             await session.scalars(
@@ -548,6 +632,23 @@ class RepricerService:
             parsed_cache = parse_plati_comp_cache(row.value)
             if parsed_cache is not None and row.key.startswith(PLATI_COMP_CACHE_PREFIX):
                 cached_by_xbox_pid[row.key[len(PLATI_COMP_CACHE_PREFIX) :]] = parsed_cache
+
+        floor_keys = [
+            listing_floor_key(listing.digiseller_product_id) for listing, _ in active_rows
+        ]
+        floor_rows = (
+            await session.scalars(
+                select(SystemSetting).where(SystemSetting.key.in_(floor_keys))
+            )
+        ).all()
+        custom_floors_by_digi_pid: dict[int, Decimal] = {}
+        for row in floor_rows:
+            if row.key.startswith(LISTING_FLOOR_PREFIX):
+                raw_pid = row.key[len(LISTING_FLOOR_PREFIX) :]
+                if raw_pid.isdigit():
+                    parsed_floor = parse_listing_floor(row.value)
+                    if parsed_floor is not None:
+                        custom_floors_by_digi_pid[int(raw_pid)] = parsed_floor
 
         use_fast_hybrid = (
             type(plati_analyzer) is PlatiAnalyzer
@@ -666,6 +767,7 @@ class RepricerService:
                     cache_dirty = True
 
             cheapest = filtered[0] if filtered else None
+            custom_floor = custom_floors_by_digi_pid.get(listing.digiseller_product_id)
 
             decision = compute_reprice_decision(
                 current_price_usd=listing.current_price_usd,
@@ -678,6 +780,7 @@ class RepricerService:
                 total_fee_pct=total_fee,
                 undercut_usd=undercut,
                 min_change_usd=min_change,
+                custom_floor_price_usd=custom_floor,
             )
 
             comp_name: Optional[str] = None
@@ -702,6 +805,7 @@ class RepricerService:
                     cheapest.product_id if cheapest is not None else None
                 ),
                 competitor_seller_name=comp_name,
+                custom_floor_active=(custom_floor is not None),
             )
             result.outcomes.append(outcome)
             if decision.stop_loss_hit:
@@ -733,22 +837,57 @@ class RepricerService:
             await session.flush()
 
         target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
-        should_notify = (
+        has_notifiable_event = (
             result.updated_count > 0
             or result.stop_loss_count > 0
             or bool(result.errors)
-            or notify_on_no_changes
         )
-        if bot is not None and target_admin > 0 and should_notify:
-            from src.modules.telegram_bot._helpers import send_telegram_text
 
-            summary_text = format_reprice_summary(result)
-            markup = build_reprice_alert_keyboard(result)
-            await send_telegram_text(
-                bot,
-                target_admin,
-                summary_text,
-                reply_markup=markup,
-            )
+        sig_keys = [
+            reprice_last_sig_key(item.digiseller_product_id)
+            for item in result.outcomes
+        ]
+        prev_sigs: dict[int, str] = {}
+        if sig_keys:
+            sig_rows = (
+                await session.scalars(
+                    select(SystemSetting).where(SystemSetting.key.in_(sig_keys))
+                )
+            ).all()
+            for row in sig_rows:
+                if row.key.startswith(REPRICE_LAST_SIG_PREFIX):
+                    raw_pid = row.key[len(REPRICE_LAST_SIG_PREFIX) :]
+                    if raw_pid.isdigit():
+                        prev_sigs[int(raw_pid)] = row.value
+
+        any_sig_changed = any(
+            prev_sigs.get(item.digiseller_product_id)
+            != build_reprice_signature(result.dry_run, item)
+            for item in result.outcomes
+        )
+
+        if bot is not None and target_admin > 0:
+            if notify_on_no_changes:
+                should_notify = True
+            elif not has_notifiable_event:
+                should_notify = False
+            elif any_sig_changed or bool(result.errors):
+                should_notify = True
+            else:
+                should_notify = False
+                result.notification_suppressed = True
+
+            if should_notify:
+                from src.modules.telegram_bot._helpers import send_telegram_text
+
+                summary_text = format_reprice_summary(result)
+                markup = build_reprice_alert_keyboard(result)
+                await send_telegram_text(
+                    bot,
+                    target_admin,
+                    summary_text,
+                    reply_markup=markup,
+                )
+                await save_reprice_signatures(session, result)
 
         return result

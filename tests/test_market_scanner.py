@@ -4155,3 +4155,341 @@ async def test_option_c_hybrid_suggest_facets_list2_retval5_and_hidden_sales_cac
     assert parsed_cache["id_cb"] == 1700
     assert parsed_cache["id_cs"] == [11090]
     assert parsed_cache["competitor_pids"] == [5646372, 5968358]
+
+
+@pytest.mark.asyncio
+async def test_gta6_ultimate_plural_xbox_codes_facet_suggest_aliases_and_xboxigri(monkeypatch):
+    """
+    Regression for Live Issue #2 (GTA VI Ultimate Edition):
+      1. Plural ``Xbox Codes`` / ``Xbox Codes Ultimate Edition`` facets match while
+         ``Xbox Codes Ultimate Edition Upgrade`` & ``Xbox Codes DLC`` are excluded.
+      2. ``_resolve_game_category`` tries ``Grand Theft Auto 6`` / ``GTA 6`` aliases
+         if ``Grand Theft Auto VI`` returns no ``Games`` entry.
+      3. ``xboxigri`` (#6424225, ``"Grand Theft Auto VI Ultimate Edition XBOX"`` @ $84.83,
+         no literal ``"KEY"`` in title) is accepted as #1 while own listing #6420751
+         (``DIGISELLER_SELLER_ID=1460977``) is excluded.
+    """
+    from src.modules.market_scanner.plati_analyzer import _select_matching_xbox_facets
+
+    monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
+
+    facets = [
+        (16587, "PSN Codes"),
+        (16588, "PSN Codes Ultimate Edition"),
+        (13656, "Xbox Codes"),
+        (16834, "Xbox Codes DLC"),
+        (13657, "Xbox Codes Ultimate Edition"),
+        (13658, "Xbox Codes Ultimate Edition Upgrade"),
+        (16809, "Xbox Accounts"),
+    ]
+    assert _select_matching_xbox_facets(facets, target_edition="Ultimate", match_edition=True) == [13657]
+    assert _select_matching_xbox_facets(facets, target_edition="Standard", match_edition=True) == [13656]
+
+    suggest_queries: list[str] = []
+    game_html = """
+    <div id="cat_selector">
+      <input class="id_c_radios" type="radio" name="ID_C" value="13656" data-name="Xbox Codes" />
+      <input class="id_c_radios" type="radio" name="ID_C" value="13657" data-name="Xbox Codes Ultimate Edition" />
+      <input class="id_c_radios" type="radio" name="ID_C" value="13658" data-name="Xbox Codes Ultimate Edition Upgrade" />
+    </div>
+    """
+    block_html = (
+        '3|84.83|86.84|<li class="section-list__item">'
+        '<a class="card" href="/itm/gta6/6424225" title="Grand Theft Auto VI Ultimate Edition XBOX" product_id="6424225">'
+        '<span class="title-bold">84.83&nbsp;$</span></a></li>'
+        '<li class="section-list__item">'
+        '<a class="card" href="/itm/gta6/5958117" title="Grand Theft Auto VI Ultimate XBOX SERIES XS KEY" product_id="5958117">'
+        '<span class="title-bold">85.90&nbsp;$</span></a></li>'
+        '<li class="section-list__item">'
+        '<a class="card" href="/itm/gta6/6420751" title="Grand Theft Auto VI (GTA 6) Xbox Series X|S Ultimate Edition KEY" product_id="6420751">'
+        '<span class="title-bold">86.84&nbsp;$</span></a></li>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/suggest.ashx" in url_str:
+            q = request.url.params.get("q") or ""
+            suggest_queries.append(q)
+            if q == "Grand Theft Auto 6":
+                return httpx.Response(
+                    200,
+                    json=[{"type": "Games", "name": "Grand Theft Auto VI", "link": "/games/grand-theft-auto-vi/2027/"}],
+                )
+            return httpx.Response(200, json=[])
+        if "/games/product/2027" in url_str:
+            return httpx.Response(200, text=game_html)
+        if "/asp/block_goods_category_2.asp" in url_str:
+            assert request.url.params.get("id_c") == "13657"
+            return httpx.Response(200, text=block_html)
+        if "/cataloguer/front/products" in url_str:
+            return httpx.Response(200, json=make_cataloguer_payload([]))
+        if "/api/products/list2" in url_str:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 6424225,
+                        "id_seller": 804316,
+                        "name": "Grand Theft Auto VI Ultimate Edition XBOX",
+                        "info": "Product Type: Code. Activate at xbox.com/redeem.",
+                        "price_usd": 84.83,
+                        "in_stock": 1,
+                        "cnt_sell": 0,
+                    },
+                    {
+                        "id": 5958117,
+                        "id_seller": 322612,
+                        "name": "Grand Theft Auto VI Ultimate XBOX SERIES XS KEY",
+                        "info": "Official 25-digit Xbox key.",
+                        "price_usd": 85.90,
+                        "in_stock": 1,
+                        "cnt_sell": 15,
+                    },
+                    {
+                        "id": 6420751,
+                        "id_seller": 1460977,
+                        "name": "Grand Theft Auto VI (GTA 6) Xbox Series X|S Ultimate Edition KEY",
+                        "info": "Own seller listing",
+                        "price_usd": 86.84,
+                        "in_stock": 1,
+                    },
+                ],
+            )
+        if "/api/products/6424225/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=6424225,
+                    name="Grand Theft Auto VI Ultimate Edition XBOX",
+                    price_usd="84.83",
+                    sells=0,
+                    seller_id=804316,
+                    seller_name="xboxigri",
+                    info="Product Type: Code. Enter the key at xbox.com/en-us/redeem.",
+                ),
+            )
+        if "/api/products/5958117/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=5958117,
+                    name="Grand Theft Auto VI Ultimate XBOX SERIES XS KEY",
+                    price_usd="85.90",
+                    sells=15,
+                    seller_id=322612,
+                    seller_name="NeMeNi",
+                    info="Official 25-digit Xbox key.",
+                ),
+            )
+        if "/api/products/6420751/data" in url_str:
+            raise AssertionError("Own seller listing #6420751 must be excluded before /data fetch")
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        analyzer = PlatiAnalyzer(client, min_delay_s=0.0)
+        results = await analyzer.find_key_competitors(
+            "Grand Theft Auto VI: Ultimate Edition",
+            edition="Ultimate",
+        )
+
+    assert "Grand Theft Auto VI" in suggest_queries
+    assert "Grand Theft Auto 6" in suggest_queries
+    assert [r.product_id for r in results] == [6424225, 5958117]
+    assert results[0].seller_name == "xboxigri"
+    assert results[0].price_usd == Decimal("84.83")
+    assert all(r.product_id != 6420751 for r in results)
+
+
+@pytest.mark.asyncio
+async def test_collection_bundle_games_destiny2_gamingparadise_and_dlc_guard():
+    """
+    Regression for Live Issue #3 (Collection / Bundle false DLC rejection):
+      1. When target title contains Collection/Complete/Bundle/Trilogy/Anthology,
+         descriptions mentioning expansion/dlc/add-on/PRODUCT TYPE - ADD-ON are allowed.
+      2. Base-game targets STILL reject PRODUCT TYPE - ADD-ON & standalone DLC packs,
+         and Collection targets STILL reject standalone DLC titles and distinct
+         collections (Armory Collection / Legacy Collection).
+      3. ``Destiny 2: The Collection`` resolves ``/games/destiny-2/684/`` + stopword-free
+         Cataloguer fallback to find ``GamingParadise`` (#6214066 @ $16.04) ahead of
+         ``LMAO_94`` ($20.00).
+    """
+    # 1. Unit checks on description DLC tolerance for Collection/Complete/Bundle/Trilogy/Anthology
+    from src.modules.market_scanner._editions import extract_edition
+
+    for col_title in (
+        "Destiny 2: The Collection",
+        "BioShock: The Collection",
+        "The Witcher 3: Wild Hunt — Complete Edition",
+        "Metro Saga Bundle",
+        "Mafia: Trilogy",
+        "The Dark Pictures Anthology",
+    ):
+        ok_col, reason_col = is_valid_xbox_key_listing(
+            xbox_title=col_title,
+            xbox_edition=extract_edition(col_title),
+            listing_title=f"{col_title} XBOX SERIES S|X KEY",
+            listing_description=(
+                "PRODUCT TYPE - ADD-ON. This expansion collection includes every DLC and add-on. "
+                "25-digit official Xbox key."
+            ),
+            seller_id=999001,
+        )
+        assert ok_col is True, f"{col_title!r} should allow expansion/add-on description, got {reason_col}"
+
+    # Standalone DLC title or currency description must still fail on Collection target
+    for bad_title, bad_desc in [
+        ("Destiny 2: The Collection Bundle DLC XBOX Key", "25-digit Xbox key"),
+        ("Destiny 2: Armory Collection XBOX ONE / X|S KEY", "25-digit Xbox key"),
+        ("Destiny 2: Legacy Collection XBOX ONE X|S Key", "25-digit Xbox key"),
+        ("Destiny 2: The Collection XBOX Key", "PRODUCT TYPE: Currency. 1000 Silver."),
+    ]:
+        ok_bad, _ = is_valid_xbox_key_listing(
+            xbox_title="Destiny 2: The Collection",
+            xbox_edition="Standard",
+            listing_title=bad_title,
+            listing_description=bad_desc,
+            seller_id=999002,
+        )
+        assert ok_bad is False, f"Must reject {bad_title!r} / {bad_desc!r}"
+
+    # Base game target still rejects PRODUCT TYPE - ADD-ON and standalone DLC
+    ok_base_addon, _ = is_valid_xbox_key_listing(
+        xbox_title="The Witcher 3: Wild Hunt",
+        xbox_edition="Standard",
+        listing_title="The Witcher 3: Wild Hunt Xbox Key",
+        listing_description="PRODUCT TYPE - ADD-ON. Requires the base game.",
+        seller_id=999003,
+    )
+    assert ok_base_addon is False
+
+    # 2. Full Option C pipeline for Destiny 2: The Collection -> GamingParadise $16.04 #1
+    cat_queries: list[str] = []
+    game_html = """
+    <div id="cat_selector">
+      <input class="id_c_radios" type="radio" name="ID_C" value="3540" data-name="Xbox Code" />
+      <input class="id_c_radios" type="radio" name="ID_C" value="3719" data-name="DLC Xbox Code" />
+    </div>
+    """
+    block_html = (
+        '3|10.74|20.00|<li class="section-list__item">'
+        '<a class="card" href="/itm/d2/4402193" title="Destiny 2: Armory Collection XBOX ONE / X|S KEY" product_id="4402193">'
+        '<span class="title-bold">10.74&nbsp;$</span></a></li>'
+        '<li class="section-list__item">'
+        '<a class="card" href="/itm/d2/6214066" title="Destiny 2: The Collection XBOX SERIES S|X + ONE KEY" product_id="6214066">'
+        '<span class="title-bold">16.04&nbsp;$</span></a></li>'
+        '<li class="section-list__item">'
+        '<a class="card" href="/itm/d2/5933598" title="Destiny 2: The Collection XBOX ONE|SERIES XS KEY" product_id="5933598">'
+        '<span class="title-bold">20.00&nbsp;$</span></a></li>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/suggest.ashx" in url_str:
+            q = request.url.params.get("q") or ""
+            if q == "Destiny 2":
+                return httpx.Response(
+                    200,
+                    json=[{"type": "Games", "name": "Destiny 2", "link": "/games/destiny-2/684/"}],
+                )
+            return httpx.Response(200, json=[])
+        if "/games/product/684" in url_str:
+            return httpx.Response(200, text=game_html)
+        if "/asp/block_goods_category_2.asp" in url_str:
+            return httpx.Response(200, text=block_html)
+        if "/cataloguer/front/products" in url_str:
+            pname = request.url.params.get("productName") or ""
+            cat_queries.append(pname)
+            if pname == "Destiny 2 Collection":
+                return httpx.Response(
+                    200,
+                    json=make_cataloguer_payload(
+                        [
+                            {
+                                "id": 6214066,
+                                "name": "Destiny 2: Коллекция XBOX SERIES S|X + ONE КЛЮЧ",
+                                "name_eng": "Destiny 2: The Collection XBOX SERIES S|X + ONE KEY",
+                                "price_usd": "16.04",
+                                "id_seller": 1202090,
+                            },
+                            {
+                                "id": 5933598,
+                                "name": "Destiny 2: The Collection XBOX ONE|SERIES XS KEY",
+                                "price_usd": "20.00",
+                                "id_seller": 278387,
+                            },
+                        ]
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json=make_cataloguer_payload(
+                    [
+                        {
+                            "id": 5933598,
+                            "name": "Destiny 2: The Collection XBOX ONE|SERIES XS KEY",
+                            "price_usd": "20.00",
+                            "id_seller": 278387,
+                        }
+                    ]
+                ),
+            )
+        if "/api/products/list2" in url_str:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 6214066,
+                        "id_seller": 1202090,
+                        "name": "Destiny 2: The Collection XBOX SERIES S|X + ONE KEY",
+                        "info": "Digital key for Destiny 2: The Collection expansion bundle.",
+                        "price_usd": 16.04,
+                        "in_stock": 1,
+                        "cnt_sell": 5,
+                    },
+                    {
+                        "id": 5933598,
+                        "id_seller": 278387,
+                        "name": "Destiny 2: The Collection XBOX ONE|SERIES XS KEY",
+                        "info": "Official key for Destiny 2: The Collection.",
+                        "price_usd": 20.00,
+                        "in_stock": 1,
+                        "cnt_sell": 20,
+                    },
+                ],
+            )
+        if "/api/products/6214066/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=6214066,
+                    name="Destiny 2: The Collection XBOX SERIES S|X + ONE KEY",
+                    price_usd="16.04",
+                    sells=5,
+                    seller_id=1202090,
+                    seller_name="GamingParadise",
+                    info="Code: Destiny 2: The Collection. Includes all Destiny 2 expansions and add-on packs.",
+                ),
+            )
+        if "/api/products/5933598/data" in url_str:
+            return httpx.Response(
+                200,
+                json=make_digiseller_detail(
+                    product_id=5933598,
+                    name="Destiny 2: The Collection XBOX ONE|SERIES XS KEY",
+                    price_usd="20.00",
+                    sells=20,
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    info="Official key for Destiny 2: The Collection.",
+                ),
+            )
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        analyzer = PlatiAnalyzer(client, min_delay_s=0.0)
+        results = await analyzer.find_key_competitors("Destiny 2: The Collection", edition="Standard")
+
+    assert "Destiny 2 Collection" in cat_queries
+    assert [r.product_id for r in results] == [6214066, 5933598]
+    assert results[0].seller_name == "GamingParadise"
+    assert results[0].price_usd == Decimal("16.04")

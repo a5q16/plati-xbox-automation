@@ -34,8 +34,9 @@ from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 
 LIVE_PLATI_QUERIES = [
-    "EA SPORTS FC 27 Xbox",
-    "Grand Theft Auto VI Xbox",
+    ("EA SPORTS FC 27 Xbox", None, False),
+    ("Grand Theft Auto VI: Ultimate Edition", "Ultimate", True),
+    ("Destiny 2: The Collection", "Standard", True),
 ]
 
 
@@ -86,11 +87,12 @@ async def run_live_check() -> None:
             min_delay_s=0.2,
         )
 
-        for query in LIVE_PLATI_QUERIES:
-            print(f"\n--- Query: {query!r} ---")
+        for query, target_edition, match_edition in LIVE_PLATI_QUERIES:
+            print(f"\n--- Query: {query!r} (edition={target_edition}) ---")
             competitors, stats = await analyzer.find_key_competitors_with_stats(
                 query,
-                match_edition=False,  # Show all valid key editions across sellers for generic query
+                edition=target_edition,
+                match_edition=match_edition,
             )
             print(
                 f"Raw results: {stats.raw_candidates} | "

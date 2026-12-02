@@ -2020,3 +2020,310 @@ async def test_repricer_fast_path_uses_plati_comp_cache_and_shared_list2(
     parsed = parse_plati_comp_cache(updated_row.value)
     assert parsed is not None
     assert parsed["competitor_pids"] == [77002, 77001]
+
+
+# ============================================================
+#  8. Notification Deduplication & Per-Listing /set_floor Tests
+# ============================================================
+
+
+async def test_repricer_deduplication_suppresses_unchanged_cron_spam_and_allows_manual_reprice(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify Live Issue #1 (Stop Repetitive Repricer Telegram Spam):
+      - Scheduled runs (via BotScheduler / /api/cron/fast) persist
+        ``SystemSetting('REPRICE_LAST_SIG:{pid}')`` containing
+        ``f'{dry_run}:{action}:{current_price}:{target_price}:{competitor_price}:{stop_loss_hit}'``.
+      - Repeat scheduled runs with identical signatures suppress Telegram alerts.
+      - Competitor/price/action/dry_run changes re-enable notification and update signature.
+      - Manual ``/reprice`` ALWAYS replies to admin even when signatures match.
+    """
+    from src.modules.market_scanner.repricer import (
+        build_reprice_signature,
+        reprice_last_sig_key,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NDEDUP00001",
+        title="Dedup Game",
+        xbox_sale_price=20.00,
+        digi_pid=610001,
+        current_price=30.00,
+    )
+
+    comp_price = Decimal("28.50")
+
+    def make_comps() -> list[CompetitorListing]:
+        return [
+            CompetitorListing(
+                product_id=93001,
+                title="Dedup Game Xbox Key",
+                price_usd=comp_price,
+                sales_count=20,
+                seller_id=444001,
+                seller_name="RivalDedup",
+            )
+        ]
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(side_effect=lambda *a, **kw: make_comps())
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        plati_analyzer=mock_analyzer,
+        enable_scheduler=True,
+    )
+    sched: BotScheduler = dp["scheduler"]
+
+    # 1. First scheduled run (DRY_RUN=True, undercut 30.00 -> 28.48) sends Telegram alert & saves sig
+    res1 = await sched.run_auto_repricer()
+    assert res1.updated_count == 1
+    assert res1.notification_suppressed is False
+    assert len(bot.sent_messages) == 1
+    expected_sig1 = build_reprice_signature(True, res1.outcomes[0])
+    assert expected_sig1 == "True:undercut:30.00:28.48:28.50:False"
+
+    async with db_setup() as session:
+        sig_row = await session.get(SystemSetting, reprice_last_sig_key(610001))
+        assert sig_row is not None
+        assert sig_row.value == expected_sig1
+
+    # 2. Second scheduled run with unchanged market suppresses spam completely
+    res2 = await sched.run_auto_repricer()
+    assert res2.updated_count == 1
+    assert res2.notification_suppressed is True
+    assert len(bot.sent_messages) == 1
+
+    # 3. Manual /reprice ALWAYS responds even though signature matches
+    await dp.feed_update(bot, make_message_update("/reprice", update_id=50))  # type: ignore[arg-type]
+    assert len(bot.sent_messages) == 2
+    assert "$30.00 → $28.48" in bot.sent_messages[-1]
+
+    # 4. Competitor lowers price -> signature changes -> scheduled run notifies again
+    comp_price = Decimal("27.00")
+    res3 = await sched.run_auto_repricer()
+    assert res3.notification_suppressed is False
+    assert len(bot.sent_messages) == 3
+    assert "$26.98" in bot.sent_messages[-1]
+
+    # 5. Live stop-loss pinned at floor ($21.58): alerts once on dump, suppresses repeats,
+    #    and alerts again only when competitor drops further
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    async with db_setup() as session:
+        from sqlalchemy import select
+
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 610001)
+        )
+        assert listing is not None
+        listing.current_price_usd = 21.58
+
+    comp_price = Decimal("16.00")
+    res4 = await sched.run_auto_repricer()
+    assert res4.stop_loss_count == 1
+    assert res4.notification_suppressed is False
+    assert len(bot.sent_messages) == 4
+
+    res5 = await sched.run_auto_repricer()
+    assert res5.stop_loss_count == 1
+    assert res5.notification_suppressed is True
+    assert len(bot.sent_messages) == 4  # suppressed!
+
+    comp_price = Decimal("15.50")
+    res6 = await sched.run_auto_repricer()
+    assert res6.stop_loss_count == 1
+    assert res6.notification_suppressed is False
+    assert len(bot.sent_messages) == 5
+
+
+async def test_set_floor_command_overrides_stop_loss_and_displays_in_listings(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify Live Issue #4 (/set_floor <pid> <price|auto>):
+      - /set_floor 6420751 83.50 persists SystemSetting('LISTING_FLOOR:6420751')='83.50'.
+      - RepricerService uses 83.50 as the hard stop-loss floor (overriding the higher
+        automatic $3.50-profit floor), allowing undercutting xboxigri @ $84.83 -> $84.81,
+        and pinning to $83.50 when a competitor dumps below $83.50.
+      - /listings displays the active custom floor alongside the auto floor.
+      - /set_floor 6420751 auto removes the custom floor and restores the automatic floor.
+    """
+    from src.modules.market_scanner.repricer import listing_floor_key
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    # Seed GTA VI Ultimate: Xbox US $99.99 @ 0.85 -> auto floor = (84.9915 + 3.50) / 0.95 = $93.15
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NGTA6ULTIM8",
+        title="Grand Theft Auto VI: Ultimate Edition",
+        xbox_sale_price=99.99,
+        digi_pid=6420751,
+        current_price=86.84,
+    )
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    comp_price = Decimal("84.83")
+    mock_analyzer.find_key_competitors = AsyncMock(
+        side_effect=lambda *a, **kw: [
+            CompetitorListing(
+                product_id=6424225,
+                title="Grand Theft Auto VI Ultimate Edition XBOX",
+                price_usd=comp_price,
+                sales_count=0,
+                seller_id=804316,
+                seller_name="xboxigri",
+            )
+        ]
+    )
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        plati_analyzer=mock_analyzer,
+        enable_scheduler=False,
+    )
+
+    # Non-admin cannot invoke /set_floor
+    from tests.test_telegram_handlers import NON_ADMIN_ID, make_message_update as make_msg_user
+
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_msg_user("/set_floor 6420751 83.50", user_id=NON_ADMIN_ID, update_id=60),
+    )
+    assert bot.sent_messages == []
+
+    # Invalid usage replies cleanly
+    await dp.feed_update(bot, make_message_update("/set_floor 6420751", update_id=61))  # type: ignore[arg-type]
+    assert "Usage" in bot.sent_messages[-1]
+
+    # 1. Set custom floor $83.50 for #6420751
+    await dp.feed_update(bot, make_message_update("/set_floor 6420751 83.50", update_id=62))  # type: ignore[arg-type]
+    set_msg = bot.sent_messages[-1]
+    assert "Custom Stop-Loss Floor Updated" in set_msg
+    assert "$83.50" in set_msg
+    assert "$93.15" in set_msg
+
+    async with db_setup() as session:
+        setting = await session.get(SystemSetting, listing_floor_key(6420751))
+        assert setting is not None
+        assert setting.value == "83.50"
+
+    # 2. /listings shows custom floor alongside auto floor
+    await dp.feed_update(bot, make_message_update("/listings", update_id=63))  # type: ignore[arg-type]
+    listings_msg = bot.sent_messages[-1]
+    assert "#6420751" in listings_msg
+    assert "Floor: $83.50 (Custom; Auto: $93.15)" in listings_msg
+
+    # 3. /reprice undercuts xboxigri $84.83 -> $84.81 instead of pushing above $93.15
+    await dp.feed_update(bot, make_message_update("/reprice", update_id=64))  # type: ignore[arg-type]
+    reprice_msg = bot.sent_messages[-1]
+    assert "$86.84 → $84.81" in reprice_msg
+    assert "Hard Stop-Loss Floor: $83.50 [Custom]" in reprice_msg
+    mock_digi.update_prices_bulk.assert_awaited_with({6420751: Decimal("84.81")})
+
+    # 4. Competitor dumps below $83.50 -> pins to custom floor $83.50 (not $93.15)
+    comp_price = Decimal("80.00")
+    async with db_setup() as session:
+        res_dump = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+    assert res_dump.outcomes[0].decision.floor_price_usd == Decimal("83.50")
+    assert res_dump.outcomes[0].decision.target_price_usd == Decimal("83.50")
+    assert res_dump.outcomes[0].decision.stop_loss_hit is True
+    assert res_dump.outcomes[0].custom_floor_active is True
+
+    # 5. /set_floor 6420751 auto clears override & restores $93.15 auto floor
+    await dp.feed_update(bot, make_message_update("/set_floor 6420751 auto", update_id=65))  # type: ignore[arg-type]
+    auto_msg = bot.sent_messages[-1]
+    assert "Custom Floor Cleared" in auto_msg
+    assert "$93.15" in auto_msg
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, listing_floor_key(6420751)) is None
+
+    await dp.feed_update(bot, make_message_update("/listings", update_id=66))  # type: ignore[arg-type]
+    assert "Floor: $93.15 |" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        res_restored = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+    assert res_restored.outcomes[0].decision.floor_price_usd == Decimal("93.15")
+    assert res_restored.outcomes[0].decision.target_price_usd == Decimal("93.15")
+    assert res_restored.outcomes[0].custom_floor_active is False
+
+
+async def test_cron_fast_suppresses_duplicate_reprice_telegram_notifications(
+    db_setup, configured_settings, monkeypatch
+):
+    """Verify repeated ``GET /api/cron/fast`` calls suppress identical repricer alerts."""
+    from httpx import ASGITransport
+    from src.modules.fulfillment_portal.main import create_app
+
+    monkeypatch.setattr(settings, "CRON_SECRET", "cron-dedup-secret")
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NCRONDEDUP1",
+        title="Cron Dedup Game",
+        xbox_sale_price=20.00,
+        digi_pid=620001,
+        current_price=30.00,
+    )
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value=None)
+    mock_digi.set_product_active = AsyncMock(return_value=None)
+    mock_digi.get_recent_sales = AsyncMock(return_value={"retval": 0, "rows": []})
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=94001,
+                title="Cron Dedup Game Xbox Key",
+                price_usd=Decimal("28.50"),
+                sales_count=12,
+                seller_id=444002,
+                seller_name="RivalCronDedup",
+            )
+        ]
+    )
+
+    bot = RecordingBot()
+    app = create_app(
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        bot=bot,
+        plati_analyzer=mock_analyzer,
+    )
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        resp1 = await client.get("/api/cron/fast?secret=cron-dedup-secret")
+        assert resp1.status_code == 200
+        assert resp1.json()["reprice"]["updated_count"] == 1
+        assert len(bot.sent_messages) == 1
+
+        resp2 = await client.get("/api/cron/fast?secret=cron-dedup-secret")
+        assert resp2.status_code == 200
+        assert resp2.json()["reprice"]["updated_count"] == 1
+        assert len(bot.sent_messages) == 1  # Suppressed identical spam!

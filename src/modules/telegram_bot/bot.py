@@ -46,6 +46,7 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="scan", description="Run immediate market scan & send deal cards"),
     BotCommand(command="check", description="Instant check 1 game on Xbox US vs Plati.market"),
     BotCommand(command="listings", description="Show active listings, floors & net profits"),
+    BotCommand(command="set_floor", description="Set custom hard floor USD for a listing (or 'auto')"),
     BotCommand(command="sync_listings", description="List live Plati products and tracking status"),
     BotCommand(command="auto_sync", description="Auto-sync active Plati listings with Xbox US Store"),
     BotCommand(command="unignore", description="Remove listing ID(s) from /auto_sync ignore list"),
