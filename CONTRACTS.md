@@ -4,6 +4,14 @@
 > platform modules. Any module implementor MUST conform to the schemas, function
 > signatures, and rules defined here. Changes require updating this file first
 > and reviewing impacts on all dependents before writing code.
+>
+> **Hybrid Deployment Architecture:**
+> - **Vercel (`src/main.py`, `vercel.json` `maxDuration=60`)**: Runs Telegram Webhook (`POST /api/telegram/webhook`), FastAPI Fulfillment Portal (`/redeem`, `/bonus`, `/api/order-status`, `/api/claim-bonus`), and `/api/cron/fast` (`RepricerService` + `check_expiry_and_profit_guard()`).
+> - **Supabase PostgreSQL (`src/db/session.py`)**: Shared cloud database across Vercel and Local PC.
+> - **Local Windows PC (`scripts/local_scan.py`)**: Runs heavy Xbox US + Plati.market scanning without 60s serverless timeouts and pushes Telegram Deal Cards directly without Bot polling (`/scan` on `VERCEL=1` redirects to `scripts/local_scan.py`).
+>
+> **LOCKED CORE MODULES:** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED — DO NOT MODIFY**.
+> **ACTIVE PENDING DESIGN REVIEW:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) documents the forensic 4-game Plati search audit and the proposed Option C architecture + `SystemSetting("PLATI_COMP_CACHE:{xbox_product_id}")` caching for Vercel's Repricer.
 
 ---
 
@@ -245,10 +253,10 @@ class GiftTaskResult(BaseModel):
 
 ### 3.1 Responsibilities
 
-1. Poll **Xbox US Store Browse + Emerald API** (`https://www.xbox.com/en-US/games/browse` + `https://emerald.xboxservices.com/xboxcomfd/browse?locale=en-US`) and **Xbox US DisplayCatalog v7.0** (`bigIds=...&market=US&languages=en-US`), filtering out virtual currency packs, F2P titles, PC-only items, trials, and non-giftable SKUs.
-2. Search and hydrate competitor listings on Plati.market via **Plati Search API + Digiseller public API** (`GET https://plati.io/api/search.ashx` + `GET https://api.digiseller.ru/api/products/{id}/data?currency=USD&lang=en-US`), strictly keeping 25-digit Xbox digital keys matching the target game & edition.
-3. Evaluate deals (`DealScore`) using `calculate_net_profit` (`src/core/pricing.py`) and active `MSAccount` funding rates.
-4. Upsert `XboxGame` rows, flag active `DigisellerListing`s for expiry/margin pause (`listings_to_pause`), and stage `MarketOpportunity(status='pending_approval')` records in DB.
+1. Poll **Xbox US Store Browse + Emerald API** (`https://www.xbox.com/en-US/games/browse` + `https://emerald.xboxservices.com/xboxcomfd/browse?locale=en-US`) and **Xbox US DisplayCatalog v7.0** (`bigIds=...&market=US&languages=en-US`), plus on-demand `search_xbox_product_by_title()` via Xbox US autosuggest, filtering out virtual currency packs, F2P titles, PC-only items, trials, and non-giftable SKUs. Also caches catalog refresh freshness via `SystemSetting('XBOX_CATALOG_REFRESHED_AT')`.
+2. Search and hydrate competitor listings on Plati.market via **Plati Search API + Digiseller public API** (`GET https://plati.io/api/search.ashx` + `GET https://api.digiseller.ru/api/products/{id}/data?currency=USD&lang=en-US`), keeping 25-digit Xbox digital keys (including region/VPN keys) matching the target game & edition. *(Pending Option C upgrade per `RESEARCH_SEARCH_ENGINE.md`.)*
+3. Evaluate deals (`DealScore`) using `calculate_net_profit` (`src/core/pricing.py`) and active `MSAccount` funding rates, check expiry/margin on active listings (`check_expiry_and_profit_guard`), and run competitive repricing via `RepricerService`.
+4. Coordinate multi-environment execution via self-healing DB lease `SystemSetting('SCAN_LOCK_UNTIL')`: full catalog scans run on Local Windows PC (`scripts/local_scan.py`), while Vercel `/api/cron/fast` runs `RepricerService` + expiry guard in `< 15s`.
 5. Respect `SystemSetting(key='PANIC_STOP')`.
 
 ### 3.2 Class & Function Signatures
@@ -312,9 +320,10 @@ class PlatiAnalyzer:
         self,
         httpx_client: httpx.AsyncClient,
         *,
-        search_rows: int = 30,
-        max_detail_fetches: int = 15,
+        search_rows: int = 500,
+        max_detail_fetches: int = 10,
         top_n: int = 5,
+        early_exit_target: int = 3,
         max_concurrency: int = 4,
         min_delay_s: float = 0.2,
         max_retries: int = 3,
@@ -330,22 +339,20 @@ class PlatiAnalyzer:
         limit: Optional[int] = None,
     ) -> list[CompetitorListing]:
         """
+        Current live implementation (pending Option C upgrade per RESEARCH_SEARCH_ENGINE.md):
         Search Plati/Digiseller via:
-            GET https://plati.io/api/search.ashx?query=...&currency=USD&pagesize=50&response=json
-        Hydrate candidates via:
+            GET https://plati.io/api/search.ashx?query=...&currency=USD&pagesize=500&order=price&pagenum=1&response=json
+        Hydrate top candidates via:
             GET https://api.digiseller.ru/api/products/{product_id}/data?currency=USD&lang=en-US
 
-        Real /products/{id}/data schema:
-          - USD price: product.prices.default.USD / product.prices.initial.USD / product.price
-          - Category:  product.category_id, product.section_id, product.breadcrumbs
-          - Stats:     product.statistics.sales, refunds, good_reviews, bad_reviews
-          - Seller:    product.seller.id, product.seller.name
-
         Filters:
-          - Keep only genuine 25-digit Xbox digital keys matching target game & edition
-          - Reject account activation/login, rent, shared, home, offline, P1/P2/P3,
-            Argentina/Turkey/Nigeria/foreign regions, VPN activation, own seller_id
+          - Keep genuine 25-digit Xbox digital keys matching target game & edition (region/VPN keys currently allowed)
+          - Reject account activation/login, rent, shared, home, offline, P1/P2/P3, DLC/subscriptions, wrong editions, own seller_id
         Returns top N sorted by price_usd ASC.
+
+        Note: See RESEARCH_SEARCH_ENGINE.md for documented gaps (pagesize/sort behavior,
+        _STRICT_DESC_REJECT_RE '\\bshared\\b', options-only account traps, and early_exit_target=3)
+        and the Option C migration blueprint.
         """
         ...
 
@@ -425,6 +432,44 @@ async def run_scan_cycle(
     *,
     min_competitor_sales: int = 5,
 ) -> ScanResult: ...
+```
+
+```python
+# src/modules/market_scanner/xbox_catalog.py & scanner_service.py additions
+
+# On-demand lookup used by /check <game>
+async def search_xbox_product_by_title(query: str, ...) -> Optional[XboxGameData]: ...
+
+# Self-healing DB scan lease (SystemSetting key='SCAN_LOCK_UNTIL')
+async def acquire_scan_lease_on_session(...) -> bool: ...
+async def release_scan_lease_on_session(...) -> None: ...
+
+# Expiry & profitability guard run by /api/cron/fast and scan cycles
+async def check_expiry_and_profit_guard(...) -> list[ListingPauseAlert]: ...
+```
+
+```python
+# src/modules/market_scanner/repricer.py & scripts/local_scan.py
+
+def compute_reprice_decision(...) -> ...:
+    """Pure competitive repricing: $0.02 undercut, upward recovery, $3.50 stop-loss floor via calculate_min_sell_price."""
+    ...
+
+class RepricerService:
+    async def run_reprice_cycle(self, session: AsyncSession, ...) -> ...:
+        """
+        Run competitive repricing for tracked active DigisellerListing rows.
+        Executed every ~5m on Vercel (/api/cron/fast) or locally via /reprice.
+        Planned optimization in RESEARCH_SEARCH_ENGINE.md: consume
+        SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}') populated by Local PC
+        scripts/local_scan.py to keep Vercel cycle latency < 15s.
+        """
+        ...
+
+# scripts/local_scan.py — Local Windows PC CLI runner
+# Runs full-catalog Xbox US scan (default max_games=100, min_list_price=$14.99,
+# TopPaid+Deals up to 400 items) against Supabase PostgreSQL and pushes
+# Deal Cards directly to Telegram without starting a polling bot.
 ```
 
 ### 3.3 DB Interactions (Module A)
@@ -650,115 +695,63 @@ class DigisellerClient:
 
 ### 5.1 Responsibilities
 
-1. Send deal approval cards to admin.
-2. Accept `/approve {opportunity_id}` and `/reject {opportunity_id}` replies.
-3. Handle `/add_acc`, `/update_rate`, `/panic_stop` admin commands.
-4. Forward fulfillment alerts and error notifications.
+1. Expose 20 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
+2. Send rich Deal Cards (`deal_cards.py`) with Top-3 Plati competitor ladder (`format_competitor_ladder`), 2-step Draft Preview & Edit workflow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`), and listing pause controls (`pause_listings_from_alerts`).
+3. Manage MS accounts (`/add_acc` with manual/skip 2FA & direct proxy callbacks `add_acc_skip:totp_secret|proxy_url`, `/import_accs`, `/accounts`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`).
+4. Control scanning, diagnostics, repricing, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/sync_listings`, `/auto_sync`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`).
+5. Dispatch Assisted Manual Fulfillment Cards and reprice/stop-loss alerts to `TELEGRAM_ADMIN_ID`.
 
-### 5.2 Command Contracts
+### 5.2 Command Contracts (`ADMIN_COMMANDS` — `aiogram` 3.x)
 
-All commands must be gated by `TELEGRAM_ADMIN_ID` check:
+All commands and callbacks are gated to `settings.TELEGRAM_ADMIN_ID`:
 
-```python
-async def guard_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Return True only if message.from_user.id == settings.TELEGRAM_ADMIN_ID."""
-    ...
-```
+| Command | Summary & Behavior |
+|---------|--------------------|
+| `/start`, `/help`, `/status` | Onboarding, command list, active MS accounts/balances, open orders, `DRY_RUN` & `PANIC_STOP` flags |
+| `/accounts`, `/add_acc`, `/import_accs` | List accounts, FSM add account (supports `add_acc_skip:totp_secret` -> `manual` mode & `add_acc_skip:proxy_url` -> `direct://{email}`), bulk pipe-delimited import |
+| `/update_rate`, `/update_balance` | Update MS account funding rate or balance in DB |
+| `/refill_plan`, `/retire_acc` | Gift-card top-up recommendations & safe account retirement |
+| `/add_steam_keys` | Bulk import bonus Steam keys into `SteamBonusKey` |
+| `/scan` | Acquires `SCAN_LOCK_UNTIL` DB lease. When `VERCEL=1`, blocks heavy scan to avoid 60s timeout and instructs admin to run `python scripts/local_scan.py` locally |
+| `/check <game>` | On-demand single-game lookup via `search_xbox_product_by_title()` + Plati competitor check & profitability breakdown |
+| `/listings`, `/sync_listings`, `/reprice` | View tracked `DigisellerListing` rows, sync from Digiseller seller goods, trigger immediate `RepricerService.run_reprice_cycle()` |
+| `/auto_sync` | Partner-safe opt-in sync: scans unlisted Digiseller seller goods (excluding `AUTO_SYNC_IGNORED:{pid}`) with `[Track & Reprice]` (`autosync_track`), `[Ignore]` (`autosync_ignore`), `[Review]` (`autosync_review`) inline callbacks |
+| `/panic_stop`, `/resume`, `/cancel` | Toggle `SystemSetting(key='PANIC_STOP')` (`true`/`false`), cancel active FSM dialog |
 
-#### `/add_acc` — Register a new MS account
-
-```
-/add_acc email=foo@live.com proxy=socks5://user:pass@host:port funding_rate=0.86
-```
-
-Creates an `MSAccount` with status `active` and balance prompted separately.
-
-**DB side effects:**
-- `INSERT INTO ms_accounts (email, proxy_url, funding_rate, status, ...)`
-- Validates `proxy_url` is unique; replies with error if duplicate.
-
-#### `/update_rate` — Change funding rate for an account
-
-```
-/update_rate account_id=3 rate=0.87
-```
-
-**DB side effects:**
-- `UPDATE ms_accounts SET funding_rate=0.87 WHERE id=3`
-
-#### `/panic_stop` — Emergency halt all operations
-
-```
-/panic_stop [reason]
-```
-
-**DB side effects:**
-- `INSERT OR REPLACE INTO system_settings (key, value) VALUES ('PANIC_STOP', 'true')`
-- All modules must poll `SystemSetting(key='PANIC_STOP')` before any action.
-- Bot replies: "⛔ PANIC STOP activated. All operations halted."
-
-#### `/resume` — Re-enable after panic
-
-```
-/resume
-```
-
-**DB side effects:**
-- `UPDATE system_settings SET value='false' WHERE key='PANIC_STOP'`
-
-#### `/status` — System health summary
-
-Returns:
-- Number of active MS accounts + total balance
-- Open orders by status
-- DRY_RUN state
-- PANIC_STOP state
-
-### 5.3 Deal Approval Card Format
+### 5.3 Deal Cards & Draft Preview Flow (`deal_cards.py`)
 
 ```python
 async def send_deal_card(
     opportunity: MarketOpportunity,
     game: XboxGameInfo,
-    bot,  # telegram.Bot instance
+    bot: Any,  # aiogram Bot instance
+    ...,
 ) -> None:
     """
-    Send an inline-keyboard approval card to TELEGRAM_ADMIN_ID.
-
-    Card content:
-        🎮 {game.title}
-        💰 MS Price: ${us_sale_price_usd} | Sell: ${suggested_sell_price_usd}
-        📈 Net Profit: ${expected_net_profit_usd} | Competitor: ${lowest_plati_price}
-        📊 Competitor Sales: {competitor_sales_count}
-        ⏰ Sale ends: {sale_end_at or 'Unknown'}
-
-    Buttons:
-        [✅ Approve] [❌ Reject] [🔇 Ignore 24h]
+    Sends bilingual Arabic/English Deal Card to TELEGRAM_ADMIN_ID showing:
+      - Xbox US Store / sale price & sale end time
+      - Top-3 Plati key competitors via format_competitor_ladder()
+      - Suggested sell price, stop-loss floor & projected net profit
+      - 2-step Draft Preview & Publish flow callbacks:
+        preview:{opp_id}, confirm_pub:{opp_id}, draft_edit_price:{opp_id},
+        draft_edit_title:{opp_id}, draft_edit_desc:{opp_id}, draft_cancel:{opp_id}
     """
     ...
 ```
-
-**On approval callback:**
-1. Update `MarketOpportunity.status = 'approved'`
-2. Call `digiseller_client.create_uniquefixed_product()`
-3. Insert `DigisellerListing`
-4. Update `MarketOpportunity.status = 'published'`
-5. Confirm to admin.
 
 ---
 
 ## 6. Module D — `fulfillment_portal`
 
 **Location:** `src/modules/fulfillment_portal/`  
-**Entry point:** `src/modules/fulfillment_portal/main.py`
+**Entry points:** `src/main.py` (Vercel ASGI + local runner), `src/modules/fulfillment_portal/routes.py`
 
 ### 6.1 Responsibilities
 
-1. Accept buyer requests at `GET /redeem?uniquecode={unique_code}`.
-2. Verify payment via Digiseller API.
-3. Trigger `ms_gifter_worker` and wait for key.
-4. Deliver key to buyer (HTML page, bilingual RU/EN).
-5. Check for positive review to issue Steam bonus key.
+1. Accept buyer requests at `GET /redeem?uniquecode={unique_code}` and async polling at `GET /api/order-status`.
+2. Verify payment via Digiseller API, dispatch Assisted Manual Fulfillment (`ms_gifter_worker`), and deliver bilingual RU/EN key pages.
+3. Check for positive review at `/bonus` and `POST /api/claim-bonus` to issue Steam bonus keys.
+4. Host Vercel production serverless endpoints: Telegram Webhook (`POST /api/telegram/webhook`, `GET /api/setup-webhook`), Fast Cron Repricer & Sale Expiry Guard (`GET /api/cron/fast`), and guarded Scan Cron (`GET /api/cron/scan`).
 
 ### 6.2 FastAPI Route Contracts
 
@@ -822,6 +815,49 @@ async def claim_bonus_key(
 async def health() -> dict:
     """Returns {"status": "ok", "dry_run": bool, "panic_stop": bool}"""
     ...
+
+
+@router.get("/api/order-status")
+async def order_status(...) -> dict:
+    """Async status polling endpoint consumed by /redeem page."""
+    ...
+
+
+@router.post("/api/claim-bonus")
+async def api_claim_bonus(...) -> dict:
+    """Verifies >=4-star Digiseller review and claims one SteamBonusKey."""
+    ...
+
+
+@router.post("/api/telegram/webhook")
+async def telegram_webhook(...) -> dict:
+    """Receives Telegram Bot API updates on Vercel (secret-token verified)."""
+    ...
+
+
+@router.get("/api/setup-webhook")
+async def setup_webhook(...) -> dict:
+    """Registers Telegram webhook URL against PORTAL_BASE_URL."""
+    ...
+
+
+@router.get("/api/cron/fast")
+async def cron_fast(...) -> dict:
+    """
+    Vercel Cron (Bearer CRON_SECRET, maxDuration=60):
+    Runs RepricerService.run_reprice_cycle() + check_expiry_and_profit_guard().
+    """
+    ...
+
+
+@router.get("/api/cron/scan")
+async def cron_scan(...) -> dict:
+    """
+    Vercel Cron (Bearer CRON_SECRET):
+    Lightweight serverless fallback scan (serverless_scan_limit=3); full-catalog
+    scanning is offloaded to Local PC scripts/local_scan.py.
+    """
+    ...
 ```
 
 ### 6.3 Delivery Page Contract
@@ -841,7 +877,7 @@ The HTML response MUST:
 
 ### 7.1 Responsibilities
 
-1. Parse and bulk-import Microsoft accounts (`email|password|refresh_token|client_id[|proxy_url|balance_usd|funding_rate]` and `email|password|totp_secret[...]`), serializing credentials as JSON and encrypting with Fernet (`src/core/crypto.py`) inside `MSAccount.encrypted_totp_secret`.
+1. Parse and bulk-import Microsoft accounts (`email|password|refresh_token|client_id[|proxy_url|balance_usd|funding_rate]` and `email|password|totp_secret[...]`), plus `manual` mode (`encode_manual_secret()` when 2FA/OAuth is skipped and `direct://{email}` when proxy is skipped in `/add_acc`), serializing credentials as JSON and encrypting with Fernet (`src/core/crypto.py`) inside `MSAccount.encrypted_totp_secret`.
 2. Authenticate to Outlook via OAuth2 (`POST https://login.microsoftonline.com/consumers/oauth2/v2.0/token`) and read recent emails (last 15 minutes) via IMAP `XOAUTH2` (`outlook.office365.com:993`) or Microsoft Graph `/me/messages` fallback.
 3. Extract normalized 25-character Xbox gift redemption keys (`^[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}$`) and 4–8 digit Microsoft login security OTPs without Playwright browser automation.
 4. Dispatch assisted fulfillment orders by selecting the safest `MSAccount` via `select_best_ms_account()` and sending an interactive Admin Fulfillment Card to Telegram (`TELEGRAM_ADMIN_ID`) with tap-to-copy credentials, direct Xbox Store URL, and inline controls (`pull_code`, `manual_code`, `get_otp`, `switch_acc`).
