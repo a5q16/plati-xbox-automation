@@ -48,6 +48,8 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="listings", description="Show active listings, floors & net profits"),
     BotCommand(command="sync_listings", description="List live Plati products and tracking status"),
     BotCommand(command="auto_sync", description="Auto-sync active Plati listings with Xbox US Store"),
+    BotCommand(command="unignore", description="Remove listing ID(s) from /auto_sync ignore list"),
+    BotCommand(command="ignore_partner", description="Bulk-ignore partner listing IDs and deactivate"),
     BotCommand(command="reprice", description="Run immediate competitive auto-repricing"),
     BotCommand(command="panic_stop", description="Emergency halt & pause active listings"),
     BotCommand(command="resume", description="Clear PANIC_STOP (run /scan afterwards)"),

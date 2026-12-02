@@ -88,7 +88,7 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 DEFAULT_LOCAL_MAX_GAMES = 100
 DEFAULT_LOCAL_MIN_LIST_PRICE_USD = Decimal("14.99")
-DEFAULT_LOCAL_SEARCH_ROWS = 500
+DEFAULT_LOCAL_SEARCH_ROWS = 80
 DEFAULT_LOCAL_MAX_ITEMS_PER_LIST = 200
 DEFAULT_LOCAL_CATALOG_MAX_ITEMS = 400
 DEFAULT_LOCAL_LEASE_SECONDS = 600
@@ -218,10 +218,11 @@ async def run_local_scan(
             plati_analyzer = PlatiAnalyzer(
                 client_http,
                 search_rows=search_rows,
-                max_detail_fetches=10,
+                max_detail_fetches=12,
+                early_exit_target=5,
                 top_n=5,
-                max_concurrency=8,
-                min_delay_s=0.05,
+                max_concurrency=3,
+                min_delay_s=0.25,
                 max_retries=2,
                 timeout_s=15.0,
             )

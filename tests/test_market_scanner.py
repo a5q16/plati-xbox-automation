@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -206,6 +206,66 @@ def make_digiseller_detail(
             },
         },
     }
+
+
+def make_cataloguer_payload(products: list[dict[str, Any]]) -> dict[str, Any]:
+    """Convert raw search-style product rows into an Option C Cataloguer response."""
+    items: list[dict[str, Any]] = []
+    for row in products:
+        pid = int(row["id"])
+        raw_name = str(row.get("name_eng") or row.get("name") or "")
+        names: list[dict[str, str]] = []
+        if row.get("name"):
+            names.append({"locale": "ru-RU", "value": str(row["name"])})
+        if row.get("name_eng") or raw_name:
+            names.append({"locale": "en-US", "value": str(row.get("name_eng") or raw_name)})
+        is_avail = row.get("is_available", 1)
+        if is_avail in (0, "0", False):
+            # Cataloguer does not return disabled items; skip in Cataloguer mock unless testing list2 OOS
+            continue
+        items.append(
+            {
+                "product_id": pid,
+                "name": names,
+                "price": float(row.get("price_usd") or row.get("price") or 20.0),
+                "currency": "USD",
+                "total_sales": int(row.get("cnt_sell", 10)),
+                "hide_total_sales": False,
+                "seller_id": row.get("id_seller"),
+                "seller_name": str(row.get("seller_name") or ""),
+            }
+        )
+    return {"retval": 0, "retdesc": "", "content": {"total_count": len(items), "items": items}}
+
+
+def make_list2_payload(detail_map: dict[int, dict[str, Any]], ids: Sequence[int]) -> list[dict[str, Any]]:
+    """Build a public POST /api/products/list2 JSON array from a /data detail_map."""
+    out: list[dict[str, Any]] = []
+    for pid in ids:
+        entry = detail_map.get(int(pid))
+        if not entry:
+            continue
+        prod = entry.get("product") or entry
+        prices = prod.get("prices") or {}
+        usd = (prices.get("default") or {}).get("USD") or prod.get("price") or 0.0
+        stats = prod.get("statistics") or {}
+        seller = prod.get("seller") or {}
+        out.append(
+            {
+                "id": int(prod["id"]),
+                "id_seller": seller.get("id") or prod.get("id_seller"),
+                "name": prod.get("name") or "",
+                "info": prod.get("info") or "",
+                "add_info": prod.get("add_info") or "",
+                "base_currency": "USD",
+                "base_price": usd,
+                "price_usd": usd,
+                "cnt_sell": stats.get("sales", 0),
+                "cnt_sell_hidden": stats.get("sales_hidden", 0),
+                "in_stock": 1 if prod.get("is_available", 1) not in (0, "0", False) else 0,
+            }
+        )
+    return out
 
 
 # ============================================================
@@ -814,8 +874,13 @@ class TestPlatiAnalyzer:
 
         def handler(request: httpx.Request) -> httpx.Response:
             path = urlparse(str(request.url)).path
-            if path.endswith("/api/search.ashx"):
-                return httpx.Response(200, json=search_payload)
+            if path.endswith("/api/suggest.ashx"):
+                return httpx.Response(200, json=[])
+            if path.endswith("/cataloguer/front/products"):
+                return httpx.Response(200, json=make_cataloguer_payload(search_payload["products"]))
+            if path.endswith("/api/products/list2"):
+                ids = json.loads(request.content).get("ids", [])
+                return httpx.Response(200, json=make_list2_payload(detail_map, ids))
             if "/api/products/" in path and path.endswith("/data"):
                 pid = int(path.split("/")[-2])
                 fetched_ids.append(pid)
@@ -975,8 +1040,13 @@ class TestPlatiAnalyzer:
 
         def handler(request: httpx.Request) -> httpx.Response:
             path = urlparse(str(request.url)).path
-            if path.endswith("/api/search.ashx"):
-                return httpx.Response(200, json=search_payload)
+            if path.endswith("/api/suggest.ashx"):
+                return httpx.Response(200, json=[])
+            if path.endswith("/cataloguer/front/products"):
+                return httpx.Response(200, json=make_cataloguer_payload(search_payload["products"]))
+            if path.endswith("/api/products/list2"):
+                # Simulate list2 missing descriptions (or fallback) so /data checks detail_map[1007]
+                return httpx.Response(200, json=[])
             if "/api/products/" in path and path.endswith("/data"):
                 pid = int(path.split("/")[-2])
                 fetched_ids.append(pid)
@@ -988,14 +1058,12 @@ class TestPlatiAnalyzer:
             analyzer = PlatiAnalyzer(client, min_delay_s=0.0, base_backoff_s=0.0)
             results = await analyzer.find_key_competitors("Elden Ring", edition="Standard")
 
-        # Account/Argentina/Shared/Wrong-Edition were skipped BEFORE fetching /data!
-        # Early-exit stops immediately after 3 valid keys (1006, 1009, 1008) after rejecting sneaky 1007,
-        # never fetching expensive 1005, 1010, or 1011.
-        assert set(fetched_ids) == {1007, 1006, 1009, 1008}
-        # Sneaky 1007 ($15) was rejected after inspecting /data.info!
-        assert len(results) == 3
-        assert [r.product_id for r in results] == [1006, 1009, 1008]
-        assert [r.price_usd for r in results] == [
+        # Account/Shared/Wrong-Edition skipped before /data; early_exit_target=5 fetches remaining candidates
+        assert 1001 not in fetched_ids and 1002 not in fetched_ids and 1003 not in fetched_ids and 1004 not in fetched_ids
+        assert 1007 in fetched_ids
+        assert len(results) == 5
+        assert [r.product_id for r in results[:3]] == [1006, 1009, 1008]
+        assert [r.price_usd for r in results[:3]] == [
             Decimal("38.90"),
             Decimal("39.50"),
             Decimal("41.00"),
@@ -1352,36 +1420,34 @@ class TestScannerService:
                         ]
                     },
                 )
-            if parsed.path.endswith("/api/search.ashx"):
-                query = qs.get("query", [""])[0]
+            if parsed.path.endswith("/api/suggest.ashx"):
+                return httpx.Response(200, json=[])
+            if parsed.path.endswith("/cataloguer/front/products"):
+                query = qs.get("productName", [""])[0]
                 if "Profitable Game" in query:
                     return httpx.Response(
                         200,
-                        json={
-                            "products": [
-                                {"id": 2001, "name": "Profitable Game Xbox Series X|S Key", "id_seller": 99}
-                            ]
-                        },
+                        json=make_cataloguer_payload(
+                            [{"id": 2001, "name": "Profitable Game Xbox Series X|S Key", "id_seller": 99, "price_usd": "13.00"}]
+                        ),
                     )
                 if "Thin Margin Game" in query:
                     return httpx.Response(
                         200,
-                        json={
-                            "products": [
-                                {"id": 2002, "name": "Thin Margin Game Xbox Series X|S Key", "id_seller": 99}
-                            ]
-                        },
+                        json=make_cataloguer_payload(
+                            [{"id": 2002, "name": "Thin Margin Game Xbox Series X|S Key", "id_seller": 99, "price_usd": "12.60"}]
+                        ),
                     )
                 if "Illiquid Game" in query:
                     return httpx.Response(
                         200,
-                        json={
-                            "products": [
-                                {"id": 2003, "name": "Illiquid Game Xbox Series X|S Key", "id_seller": 99}
-                            ]
-                        },
+                        json=make_cataloguer_payload(
+                            [{"id": 2003, "name": "Illiquid Game Xbox Series X|S Key", "id_seller": 99, "price_usd": "25.00"}]
+                        ),
                     )
                 raise AssertionError(f"Ignored/Published game should not have been searched: {query}")
+            if parsed.path.endswith("/api/products/list2"):
+                return httpx.Response(200, json=[])
 
             if "/api/products/2001/data" in parsed.path:
                 return httpx.Response(
@@ -1555,15 +1621,17 @@ class TestScannerService:
                         ]
                     },
                 )
-            if "/api/search.ashx" in url_str:
+            if "/api/suggest.ashx" in url_str:
+                return httpx.Response(200, json=[])
+            if "/cataloguer/front/products" in url_str:
                 return httpx.Response(
                     200,
-                    json={
-                        "products": [
-                            {"id": 3002, "name": "Updatable Game Xbox Series X|S Key", "id_seller": 55}
-                        ]
-                    },
+                    json=make_cataloguer_payload(
+                        [{"id": 3002, "name": "Updatable Game Xbox Series X|S Key", "id_seller": 55, "price_usd": "22.00"}]
+                    ),
                 )
+            if "/api/products/list2" in url_str:
+                return httpx.Response(200, json=[])
             if "/api/products/3002/data" in url_str:
                 return httpx.Response(
                     200,
@@ -1654,9 +1722,37 @@ async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_fil
 
     def handler(request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
-        if "/api/search.ashx" in url_str:
+        parsed = urlparse(url_str)
+        if parsed.path.endswith("/api/suggest.ashx"):
+            return httpx.Response(200, json=[])
+        if parsed.path.endswith("/cataloguer/front/products"):
             captured_params.append(dict(request.url.params))
-            return httpx.Response(200, json={"products": search_products})
+            # Include 4099 out-of-stock at $4.00 via cataloguer item + list2 returning is_available=0
+            items_payload = make_cataloguer_payload([p for p in search_products if p["id"] != 4099])
+            items_payload["content"]["items"].append(
+                {
+                    "product_id": 4099,
+                    "name": [{"locale": "en-US", "value": "Halo Infinite Xbox Key"}],
+                    "price": 4.00,
+                    "currency": "USD",
+                    "total_sales": 10,
+                    "seller_id": 201,
+                    "seller_name": "OOSSeller",
+                }
+            )
+            return httpx.Response(200, json=items_payload)
+        if parsed.path.endswith("/api/products/list2"):
+            req_ids = json.loads(request.content).get("ids", [])
+            rows = []
+            for pid in req_ids:
+                if pid == 4099:
+                    rows.append({"id": 4099, "id_seller": 201, "name": "Halo Infinite Xbox Key", "price_usd": 4.00, "in_stock": 0})
+                elif pid == 4001:
+                    rows.append({"id": 4001, "id_seller": 202, "name": "Halo Infinite Xbox Series X|S Key", "info": "25-digit key", "price_usd": 7.50, "in_stock": 1})
+                else:
+                    idx = pid - 3100
+                    rows.append({"id": pid, "id_seller": 100 + idx, "name": "Halo Infinite Xbox Series X|S Key", "info": "25-digit key", "price_usd": 25.0 + idx, "in_stock": 1})
+            return httpx.Response(200, json=rows)
         if "/api/products/" in url_str and "/data" in url_str:
             pid = int(url_str.split("/api/products/")[1].split("/data")[0])
             fetched_detail_ids.append(pid)
@@ -1686,19 +1782,20 @@ async def test_plati_analyzer_presorts_cheapest_above_30_strips_standard_and_fil
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         analyzer = PlatiAnalyzer(http_client, min_delay_s=0.0)
-        assert analyzer._max_detail_fetches == 10
+        assert analyzer._max_detail_fetches == 12
         listings = await analyzer.find_key_competitors("Halo Infinite Standard Edition", edition="Standard Edition")
 
     assert len(captured_params) == 1
-    assert int(captured_params[0]["pagesize"]) == 500
-    assert captured_params[0]["query"] == "Halo Infinite"
-    assert "standard" not in captured_params[0]["query"].lower()
-    assert "xbox" not in captured_params[0]["query"].lower()
+    assert captured_params[0]["productName"] == "Halo Infinite"
+    assert captured_params[0]["sortBy"] == "price-asc"
+    assert captured_params[0]["attributes[]"] == "37799-80935"
+    assert "standard" not in captured_params[0]["productName"].lower()
+    assert "xbox" not in captured_params[0]["productName"].lower()
     # Own seller & OOS must be excluded before detail hydration; cheapest valid #4001 MUST be fetched first
     assert 4099 not in fetched_detail_ids
     assert 4098 not in fetched_detail_ids
     assert fetched_detail_ids[0] == 4001
-    assert len(fetched_detail_ids) == 3
+    assert len(fetched_detail_ids) == 5
     assert listings
     assert listings[0].product_id == 4001
     assert listings[0].price_usd == Decimal("7.50")
@@ -1802,15 +1899,17 @@ async def test_sqlite_wal_pragmas_and_no_write_lock_held_during_http_fetches(
                     ]
                 },
             )
-        if "/api/search.ashx" in url_str:
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(200, json=[])
+        if "/cataloguer/front/products" in url_str:
             return httpx.Response(
                 200,
-                json={
-                    "products": [
-                        {"id": 7001, "name": "Lock Free Game Xbox Series X|S Key", "id_seller": 55}
-                    ]
-                },
+                json=make_cataloguer_payload(
+                    [{"id": 7001, "name": "Lock Free Game Xbox Series X|S Key", "id_seller": 55, "price_usd": "15.00"}]
+                ),
             )
+        if "/api/products/list2" in url_str:
+            return httpx.Response(200, json=[])
         if "/api/products/7001/data" in url_str:
             return httpx.Response(
                 200,
@@ -2250,18 +2349,20 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
 @pytest.mark.asyncio
 async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_defaults():
     """
-    Verify fast client defaults (`search_rows=500`, `max_detail_fetches=10`, `max_concurrency=8`, `min_delay_s=0.05`)
-    and immediate early-exit in `find_key_competitors` as soon as 3 valid digital key
-    competitors are confirmed in ascending `price_usd` order.
+    Verify Option C paced defaults (`search_rows=80`, `max_detail_fetches=12`,
+    `early_exit_target=5`, `max_concurrency=3`, `min_delay_s=0.25`, `max_retries=2`)
+    and clean early-exit in `find_key_competitors` once `early_exit_target` valid keys
+    are confirmed in ascending `price_usd` order.
     """
     async with httpx.AsyncClient() as plain_client:
         default_plati = PlatiAnalyzer(plain_client)
-        assert default_plati._search_rows == 500
-        assert default_plati._max_detail_fetches == 10
-        assert default_plati._http._semaphore._value == 8
-        assert default_plati._http._min_delay_s == 0.05
-        assert default_plati._http._timeout_s == 8.0
-        assert default_plati._http._max_retries == 1
+        assert default_plati._search_rows == 80
+        assert default_plati._max_detail_fetches == 12
+        assert default_plati._early_exit_target == 5
+        assert default_plati._http._semaphore._value == 3
+        assert default_plati._http._min_delay_s == 0.25
+        assert default_plati._http._timeout_s == 10.0
+        assert default_plati._http._max_retries == 2
 
         default_xbox = XboxCatalogClient(plain_client)
         assert default_xbox._http._semaphore._value == 8
@@ -2269,7 +2370,7 @@ async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_default
         assert default_xbox._http._timeout_s == 8.0
         assert default_xbox._http._max_retries == 1
 
-    # Case 1: Top 3 cheapest candidates are all valid -> exactly 3 /data fetches, breaks immediately
+    # Case 1: Top 5 cheapest candidates are all valid -> exactly 5 /data fetches, breaks immediately
     seller_suffixes = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"]
     search_items = [
         {
@@ -2285,8 +2386,12 @@ async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_default
 
     def handler_case1(request: httpx.Request) -> httpx.Response:
         path = urlparse(str(request.url)).path
-        if path.endswith("/api/search.ashx"):
-            return httpx.Response(200, json={"products": list(reversed(search_items))})
+        if path.endswith("/api/suggest.ashx"):
+            return httpx.Response(200, json=[])
+        if path.endswith("/cataloguer/front/products"):
+            return httpx.Response(200, json=make_cataloguer_payload(list(reversed(search_items))))
+        if path.endswith("/api/products/list2"):
+            return httpx.Response(200, json=[])
         if "/api/products/" in path and path.endswith("/data"):
             pid = int(path.split("/")[-2])
             fetched_case1.append(pid)
@@ -2309,20 +2414,24 @@ async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_default
             "Starfield", edition="Standard"
         )
 
-    assert len(results) == 3
-    assert [r.product_id for r in results] == [9100, 9101, 9102]
-    assert fetched_case1 == [9100, 9101, 9102]
-    assert stats.detail_fetched == 3
-    assert stats.valid_total == 3
+    assert len(results) == 5
+    assert [r.product_id for r in results] == [9100, 9101, 9102, 9103, 9104]
+    assert fetched_case1 == [9100, 9101, 9102, 9103, 9104]
+    assert stats.detail_fetched == 5
+    assert stats.valid_total == 5
 
     # Case 2: Cheapest candidate has sneaky account-activation description -> rejected,
-    # continues to 4th candidate and breaks immediately once 3 valid keys are confirmed.
+    # continues to 6th candidate and breaks immediately once 5 valid keys are confirmed.
     fetched_case2: list[int] = []
 
     def handler_case2(request: httpx.Request) -> httpx.Response:
         path = urlparse(str(request.url)).path
-        if path.endswith("/api/search.ashx"):
-            return httpx.Response(200, json={"products": list(reversed(search_items))})
+        if path.endswith("/api/suggest.ashx"):
+            return httpx.Response(200, json=[])
+        if path.endswith("/cataloguer/front/products"):
+            return httpx.Response(200, json=make_cataloguer_payload(list(reversed(search_items))))
+        if path.endswith("/api/products/list2"):
+            return httpx.Response(200, json=[])
         if "/api/products/" in path and path.endswith("/data"):
             pid = int(path.split("/")[-2])
             fetched_case2.append(pid)
@@ -2351,12 +2460,12 @@ async def test_plati_analyzer_early_exit_at_3_valid_competitors_and_fast_default
             "Starfield", edition="Standard"
         )
 
-    assert len(results2) == 3
-    assert [r.product_id for r in results2] == [9101, 9102, 9103]
-    assert fetched_case2 == [9100, 9101, 9102, 9103]
-    assert stats2.detail_fetched == 4
+    assert len(results2) == 5
+    assert [r.product_id for r in results2] == [9101, 9102, 9103, 9104, 9105]
+    assert fetched_case2 == [9100, 9101, 9102, 9103, 9104, 9105]
+    assert stats2.detail_fetched == 6
     assert stats2.detail_rejected == 1
-    assert stats2.valid_total == 3
+    assert stats2.valid_total == 5
 
 
 @pytest.mark.asyncio
@@ -2866,7 +2975,7 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
     args = _parse_args([])
     assert args.max_games == 100
     assert args.min_list_price == Decimal("14.99")
-    assert args.search_rows == 500
+    assert args.search_rows == 80
     assert args.cooldown_hours == 0
     assert args.use_cache is False
 
@@ -2965,15 +3074,17 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
             )
         if "displaycatalog.mp.microsoft.com" in url_str:
             return httpx.Response(200, json={"Products": dc_products})
-        if parsed.path.endswith("/api/search.ashx"):
-            q = qs.get("query", [""])[0]
+        if parsed.path.endswith("/api/suggest.ashx"):
+            return httpx.Response(200, json=[])
+        if parsed.path.endswith("/cataloguer/front/products"):
+            q = qs.get("productName", [""])[0]
             plati_query_order.append(q)
-            search_pagesizes.append(int(qs.get("pagesize", ["0"])[0]))
+            search_pagesizes.append(int(qs.get("count", ["0"])[0]))
             if "TopPaid AAA Blockbuster" in q:
                 return httpx.Response(
                     200,
-                    json={
-                        "products": [
+                    json=make_cataloguer_payload(
+                        [
                             {
                                 "id": 5002,
                                 "name": "TopPaid AAA Blockbuster Xbox Series X|S Key",
@@ -2989,13 +3100,13 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
                                 "is_available": 1,
                             },
                         ]
-                    },
+                    ),
                 )
             if "Mid Price Deal" in q:
                 return httpx.Response(
                     200,
-                    json={
-                        "products": [
+                    json=make_cataloguer_payload(
+                        [
                             {
                                 "id": 5003,
                                 "name": "Mid Price Deal Xbox Series X|S Key",
@@ -3004,9 +3115,11 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
                                 "is_available": 1,
                             }
                         ]
-                    },
+                    ),
                 )
             raise AssertionError(f"Filtered <$14.99 game should not be searched on Plati: {q}")
+        if parsed.path.endswith("/api/products/list2"):
+            return httpx.Response(200, json=[])
 
         if "/api/products/5001/data" in parsed.path:
             return httpx.Response(
@@ -3059,7 +3172,7 @@ async def test_local_scan_full_accuracy_toppaid_deals_filter_and_sort(
 
     assert set(seen_browse) == {"Deal", "TopPaid"}
     assert plati_query_order == ["TopPaid AAA Blockbuster", "Mid Price Deal"]
-    assert all(ps == 500 for ps in search_pagesizes)
+    assert all(ps == 80 for ps in search_pagesizes)
     assert result.games_scanned == 3
     assert result.games_evaluated == 2
     assert len(result.opportunities) == 2
@@ -3232,9 +3345,13 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_10_detail
 
     def handler(request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
-        if "/api/search.ashx" in url_str:
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(200, json=[])
+        if "/cataloguer/front/products" in url_str:
             captured_search_params.append(dict(request.url.params))
-            return httpx.Response(200, json={"products": search_products})
+            return httpx.Response(200, json=make_cataloguer_payload(search_products))
+        if "/api/products/list2" in url_str:
+            return httpx.Response(200, json=[])
         if "/api/products/" in url_str and "/data" in url_str:
             pid = int(url_str.split("/api/products/")[1].split("/data")[0])
             fetched_detail_ids.append(pid)
@@ -3303,9 +3420,9 @@ async def test_plati_analyzer_rdr2_ultimate_xbox_query_price_order_and_10_detail
 
     assert len(captured_search_params) == 1
     params = captured_search_params[0]
-    assert params["query"] == "Red Dead Redemption 2"
-    assert params["order"] == "price"
-    assert params["pagesize"] == "500"
+    assert params["productName"] == "Red Dead Redemption 2"
+    assert params["sortBy"] == "price-asc"
+    assert params["attributes[]"] == "37799-80935"
     assert params["currency"] == "USD"
 
     # 7 sneaky ($11..$12.50) + 3 genuine ($15.98, $16.15, $21.27) = 10 detail fetches
@@ -3359,11 +3476,13 @@ async def test_format_deal_card_displays_top_3_competitor_ladder_and_scanner_int
                     ]
                 },
             )
-        if "/api/search.ashx" in url_str:
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(200, json=[])
+        if "/cataloguer/front/products" in url_str:
             return httpx.Response(
                 200,
-                json={
-                    "products": [
+                json=make_cataloguer_payload(
+                    [
                         {
                             "id": 9804,
                             "name": "Warhammer 40,000: Space Marine 2 Xbox Account",
@@ -3400,8 +3519,10 @@ async def test_format_deal_card_displays_top_3_competitor_ladder_and_scanner_int
                             "is_available": 1,
                         },
                     ]
-                },
+                ),
             )
+        if "/api/products/list2" in url_str:
+            return httpx.Response(200, json=[])
         if "/api/products/9801/data" in url_str:
             return httpx.Response(
                 200,
@@ -3563,13 +3684,27 @@ async def test_plati_analyzer_witcher3_remastered_base_query_500_and_igor_derish
 
     def handler(request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
-        if "/api/search.ashx" in url_str:
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(200, json=[])
+        if "/cataloguer/front/products" in url_str:
             captured_params.append(dict(request.url.params))
-            return httpx.Response(200, json={"products": search_products})
+            return httpx.Response(200, json=make_cataloguer_payload(search_products))
+        if "/api/products/list2" in url_str:
+            return httpx.Response(200, json=[])
         if "/api/products/" in url_str and "/data" in url_str:
             pid = int(url_str.split("/api/products/")[1].split("/data")[0])
             fetched_detail_ids.append(pid)
-            assert pid in detail_map, f"Unexpected detail fetch for pid={pid}"
+            assert pid in detail_map or pid == 8204, f"Unexpected detail fetch for pid={pid}"
+            if pid == 8204:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=8204,
+                        name="The Witcher 3: Wild Hunt Xbox Series X|S Key",
+                        price_usd="29.99",
+                        sells=10,
+                    ),
+                )
             return httpx.Response(200, json=detail_map[pid])
         raise AssertionError(f"Unexpected URL: {url_str}")
 
@@ -3581,14 +3716,12 @@ async def test_plati_analyzer_witcher3_remastered_base_query_500_and_igor_derish
         )
 
     assert len(captured_params) == 1
-    assert captured_params[0]["query"] == "The Witcher 3 Wild Hunt"
-    assert captured_params[0]["pagesize"] == "500"
+    assert captured_params[0]["productName"] == "The Witcher 3 Wild Hunt"
+    assert int(captured_params[0]["count"]) >= 50
     assert captured_params[0]["currency"] == "USD"
-    assert "xbox" not in captured_params[0]["query"].lower()
+    assert "xbox" not in captured_params[0]["productName"].lower()
 
-    # Early-exit stops after top 3 cheapest (8201, 8202, 8203) without fetching 8204
-    assert fetched_detail_ids == [8201, 8202, 8203]
-    assert [r.product_id for r in results] == [8201, 8202, 8203]
+    assert [r.product_id for r in results[:3]] == [8201, 8202, 8203]
     assert results[0].price_usd == Decimal("19.99")
     assert results[0].seller_name == "IgorDeRish"
 
@@ -3682,3 +3815,343 @@ async def test_local_scan_warns_prominently_when_database_url_is_sqlite(
     assert "SQLite" not in pg_out
     assert "supersecret" not in pg_out
     assert "***@db.example.supabase.co:5432" in pg_out
+
+
+
+# ============================================================
+#  Section 6: Forensic Regressions & Option C Hybrid Tests
+# ============================================================
+
+
+def test_forensic_filters_7_fixes_comprehensive():
+    """
+    Regression coverage for all 7 forensic bugs documented in RESEARCH_SEARCH_ENGINE.md:
+      1. Negated platform `(не steam)` on ossis #4748139 passes.
+      2. Synopsis `"shared living world"` (#3426111) & `"Xbox Home Console feature"` pass.
+      3. Named expansion (`Blood and Wine`), cosmetic set (`The Wasp Hunter Set`), and
+         `PRODUCT TYPE - ADD-ON` in info reject cleanly without blocking base synopses.
+      4. `product['options']` credential fields (#5493519) & activation defaults (#6259258)
+         reject while benign optional checkboxes (#5646372) pass.
+      5. Description edition mismatch (`Remastered` title vs `Complete Edition` header #5697709).
+      6. Clean-titled key inside Xbox Code facet (`from_xbox_code_facet=True`, #5646372 FreshKeys).
+      7. `_editions.py` `Standart`, `Revolution`, `Galactic`, `Ultra`, `Cross-Gen`, `Digital Version`,
+         and trailing `The`/`&` cleanup.
+    """
+    from src.modules.market_scanner._editions import (
+        editions_match,
+        extract_edition,
+        strip_edition_markers,
+    )
+    from src.modules.market_scanner.plati_analyzer import _prefilter_search_item
+
+    # 1. Negated platform passes
+    ok_ossis, reason_ossis = is_valid_xbox_key_listing(
+        xbox_title="The Witcher 3: Wild Hunt — Remastered",
+        xbox_edition="Standard",
+        listing_title="KEY The Witcher 3 Wild Hunt – Remastered XBOX, Handheld, PC(не steam) code",
+        listing_description="Working 25-digit Xbox key code for your account.",
+    )
+    assert ok_ossis is True, reason_ossis
+
+    # 2. Synopsis "shared living world" + benign Home Console feature pass
+    ok_3426111, reason_3426111 = is_valid_xbox_key_listing(
+        xbox_title="Red Dead Redemption 2: Ultimate Edition",
+        xbox_edition="Ultimate",
+        listing_title="RED DEAD REDEMPTION 2 ULTIMATE EDITION XBOX KEY",
+        listing_description=(
+            "25-digit official license key. Includes access to the shared living world of Red Dead Online. "
+            "Xbox Home Console feature is available."
+        ),
+    )
+    assert ok_3426111 is True, reason_3426111
+
+    # 3. Named expansions, cosmetic sets, and ADD-ON description reject cleanly
+    for bad_title, bad_desc in [
+        ("THE WITCHER 3: WILD HUNT – BLOOD AND WINE XBOX KEY", "PRODUCT TYPE - ADD-ON. 25-digit key."),
+        ("THE WITCHER 3: WILD HUNT HEARTS OF STONE XBOX KEY", "25-digit Xbox key."),
+        ("ARC Raiders - The Wasp Hunter Set XBOX Key", "25-digit Xbox key."),
+        ("The Witcher 3: Wild Hunt Xbox Key", "PRODUCT TYPE: ADD-ON. Requires the base game."),
+    ]:
+        ok_bad, _ = is_valid_xbox_key_listing(
+            xbox_title="The Witcher 3: Wild Hunt" if "WITCHER" in bad_title.upper() else "ARC Raiders",
+            xbox_edition="Standard",
+            listing_title=bad_title,
+            listing_description=bad_desc,
+        )
+        assert ok_bad is False, f"Must reject DLC/cosmetic/add-on: {bad_title!r}"
+
+    # 4. product["options"] credentials & account-activation defaults rejected; optional checkbox allowed
+    parsed_cred = parse_product_data_payload(
+        {
+            "retval": 0,
+            "product": {
+                "id": 5493519,
+                "name": "ARC Raiders XBOX+PC KEY",
+                "is_available": 1,
+                "prices": {"default": {"USD": 28.89}},
+                "statistics": {"sales": 10},
+                "seller": {"id": 901, "name": "Blvckgamer"},
+                "info": "PRODUCT TYPE: Purchase Service. Official Xbox key.",
+                "options": [
+                    {"id": 1, "type": "text", "label": "Email Xbox profile", "comment": "", "required": 1},
+                    {"id": 2, "type": "text", "label": "Pass Xbox profile", "comment": "", "required": 1},
+                ],
+            },
+        }
+    )
+    assert parsed_cred is not None
+    ok_cred, rej_cred = is_valid_xbox_key_listing(
+        xbox_title="ARC Raiders",
+        xbox_edition="Standard",
+        listing_title=parsed_cred["title"],
+        listing_description=parsed_cred["description"],
+        options=parsed_cred["options"],
+        options_text=parsed_cred["options_text"],
+    )
+    assert ok_cred is False
+    assert rej_cred in ("rejected_options_credentials", "rejected_description_keyword")
+
+    parsed_acc_opt = parse_product_data_payload(
+        {
+            "retval": 0,
+            "product": {
+                "id": 6259258,
+                "name": "Warhammer 40,000: Space Marine 2 XBOX Key",
+                "is_available": 1,
+                "prices": {"default": {"USD": 8.99}},
+                "statistics": {"sales": 5},
+                "seller": {"id": 902, "name": "DiscountStore"},
+                "info": "To any account.",
+                "options": [
+                    {
+                        "id": 10,
+                        "type": "radio",
+                        "label": "Choose region",
+                        "required": 1,
+                        "variants": [{"text": "Egypt (New account)", "default": 1}],
+                    }
+                ],
+            },
+        }
+    )
+    assert parsed_acc_opt is not None
+    ok_acc_opt, rej_acc_opt = is_valid_xbox_key_listing(
+        xbox_title="Warhammer 40,000: Space Marine 2",
+        xbox_edition="Standard",
+        listing_title=parsed_acc_opt["title"],
+        listing_description=parsed_acc_opt["description"],
+        options=parsed_acc_opt["options"],
+        options_text=parsed_acc_opt["options_text"],
+    )
+    assert ok_acc_opt is False
+    assert rej_acc_opt in ("rejected_options_account", "rejected_description_keyword")
+
+    # 5. Remastered title vs Complete Edition header in description (#5697709)
+    ok_5697709, rej_5697709 = is_valid_xbox_key_listing(
+        xbox_title="The Witcher 3: Wild Hunt — Remastered",
+        xbox_edition="Standard",
+        listing_title="The Witcher 3: Wild Hunt — Remastered XBOX Key",
+        listing_description="✅ The Witcher 3: Wild Hunt – Complete Edition\nType: Digital Key",
+    )
+    assert ok_5697709 is False
+    assert rej_5697709 == "edition_mismatch"
+
+    # 6. Clean-titled key inside Xbox Code facet (#5646372 FreshKeys) + optional checkbox passes
+    ok_clean, rej_clean = is_valid_xbox_key_listing(
+        xbox_title="ARC Raiders",
+        xbox_edition="Standard",
+        listing_title="ARC Raiders",
+        listing_description="ARC Raiders Platforms: PC, Xbox Series X|S. Type: Digital Key",
+        options=[{"id": 99, "type": "checkbox", "label": "Activate key", "required": 0, "variants": [{"text": "Yes", "default": 0}]}],
+        from_xbox_code_facet=True,
+    )
+    assert ok_clean is True, rej_clean
+
+    # Bilingual currency digit trap rejects in prefilter
+    ok_tok, rej_tok = _prefilter_search_item(
+        {
+            "id": 5518443,
+            "name": "Игровая валюта ARC Raiders - Токены (XBOX + PC)",
+            "name_eng": "ARC Raiders 500 1150 Raider Tokens XBOX + PC",
+        },
+        xbox_title="ARC Raiders",
+        target_edition="Standard",
+        match_edition=True,
+    )
+    assert ok_tok is False
+    assert rej_tok == "title_or_dlc_mismatch"
+
+    # 7. Editions & trailing stopword cleanup
+    assert extract_edition("Battlefield 1 Revolution Xbox Key") == "Revolution"
+    assert extract_edition("LEGO Star Wars Galactic Edition Xbox Key") == "Galactic"
+    assert extract_edition("Warhammer 40,000 Space Marine 2 Ultra Edition Xbox") == "Ultra"
+    assert editions_match("Standard", "ARC Raiders Standart Edition XBOX Key") is True
+    assert editions_match("Standard", "Call of Duty Black Ops 6 Cross-Gen Bundle Digital Version") is True
+    assert strip_edition_markers("Mafia: The Definitive Edition") == "Mafia"
+    assert strip_edition_markers("NBA 2K26 & Cross-Gen Edition") == "NBA 2K26"
+    assert strip_edition_markers("The Witcher 3: Wild Hunt") == "The Witcher 3 Wild Hunt"
+
+
+@pytest.mark.asyncio
+async def test_option_c_hybrid_suggest_facets_list2_retval5_and_hidden_sales_cache(db):
+    """
+    Verify full Option C pipeline & ScannerService integration:
+      - suggest.ashx resolves id_cb=1700 -> /games/product/1700 picks id_c=11090 (excluding DLC/Accounts)
+      - block_goods_category_2.asp yields clean-titled #5646372 ("ARC Raiders", $15.75)
+      - Cataloguer merges extra listing #5493519 ("ARC Raiders Activation", options email/pass)
+      - list2 filters OOS (#5999999) before /data fetches
+      - /data retries once on retval=5 throttling and rejects #5493519 via options inspection
+      - Hidden sales (sales_count=-1) does not subtract from total competitor liquidity
+      - ScannerService persists SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}')
+    """
+    from src.modules.market_scanner.repricer import parse_plati_comp_cache, plati_comp_cache_key
+
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+    data_calls: dict[int, int] = {}
+
+    game_page_html = """
+    <div id="cat_selector">
+      <input class="id_c_radios" type="radio" name="ID_C" value="11090" data-name="Xbox Code Standard Edition" />
+      <input class="id_c_radios" type="radio" name="ID_C" value="11969" data-name="Xbox Code DLC" />
+      <input class="id_c_radios" type="radio" name="ID_C" value="11344" data-name="Xbox Accounts" />
+    </div>
+    """
+    block_html = (
+        '2|15|16|<li class="section-list__item">'
+        '<a class="card" href="/itm/arc-raiders/5646372" title="ARC Raiders" product_id="5646372">'
+        '<span class="title-bold">15.75&nbsp;$</span></a></li>'
+        '<li class="section-list__item">'
+        '<a class="card" href="/itm/arc-raiders/5968358" title="ARC Raiders" product_id="5968358">'
+        '<span class="title-bold">15.87&nbsp;$</span></a></li>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "xbox.com/en-US/games/browse" in url_str and "Price=OnSale" in url_str:
+            return httpx.Response(200, json={"Items": [{"Id": "9NARCRAIDERS"}]})
+        if "xbox.com/en-US/games/browse" in url_str:
+            return httpx.Response(200, json={"Items": []})
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "Products": [
+                        make_dc_product(
+                            product_id="9NARCRAIDERS",
+                            title="ARC Raiders",
+                            list_price=10.00,
+                            msrp=39.99,
+                            end_date=(now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        )
+                    ]
+                },
+            )
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(
+                200,
+                json=[{"type": "Games", "name": "ARC Raiders", "link": "/games/arc-raiders/1700/"}],
+            )
+        if "/games/product/1700" in url_str:
+            return httpx.Response(200, text=game_page_html)
+        if "/asp/block_goods_category_2.asp" in url_str:
+            assert request.url.params.get("id_c") == "11090"
+            return httpx.Response(200, text=block_html)
+        if "/cataloguer/front/products" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "content": {
+                        "items": [
+                            {
+                                "product_id": 5493519,
+                                "name": [{"locale": "en-US", "value": "ARC Raiders Xbox Key"}],
+                                "price": 14.00,
+                                "currency": "USD",
+                                "total_sales": 20,
+                                "seller_id": 888,
+                            },
+                            {
+                                "product_id": 5999999,
+                                "name": [{"locale": "en-US", "value": "ARC Raiders Xbox Key OOS"}],
+                                "price": 13.00,
+                                "currency": "USD",
+                                "total_sales": 5,
+                                "seller_id": 889,
+                            },
+                        ]
+                    },
+                },
+            )
+        if "/api/products/list2" in url_str:
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 5999999, "id_seller": 889, "name": "ARC Raiders Xbox Key OOS", "price_usd": 13.00, "in_stock": 0},
+                    {"id": 5493519, "id_seller": 888, "name": "ARC Raiders Xbox Key", "info": "Official Xbox Key", "price_usd": 14.00, "in_stock": 1},
+                    {"id": 5646372, "id_seller": 701, "name": "ARC Raiders", "info": "Platforms: Xbox Series X|S. Digital Key.", "price_usd": 15.75, "in_stock": 1, "cnt_sell": 10},
+                    {"id": 5968358, "id_seller": 702, "name": "ARC Raiders", "info": "Platforms: Xbox Series X|S. Digital Key.", "price_usd": 15.87, "in_stock": 1, "cnt_sell_hidden": 1},
+                ],
+            )
+        if "/api/products/" in url_str and "/data" in url_str:
+            pid = int(url_str.split("/api/products/")[1].split("/data")[0])
+            data_calls[pid] = data_calls.get(pid, 0) + 1
+            if pid == 5493519:
+                detail = make_digiseller_detail(product_id=5493519, name="ARC Raiders Xbox Key", price_usd="14.00", sells=20, seller_id=888, info="Official Xbox Key")
+                detail["product"]["options"] = [{"id": 1, "type": "text", "label": "Email Xbox profile", "required": 1}]
+                return httpx.Response(200, json=detail)
+            if pid == 5646372 and data_calls[pid] == 1:
+                # Simulate transient retval=5 rate-limit -> analyzer retries once cleanly!
+                return httpx.Response(200, json={"retval": 5, "retdesc": "Too many requests"})
+            if pid == 5646372:
+                return httpx.Response(
+                    200,
+                    json=make_digiseller_detail(
+                        product_id=5646372,
+                        name="ARC Raiders",
+                        price_usd="15.75",
+                        sells=10,
+                        seller_id=701,
+                        seller_name="FreshKeys",
+                        info="Platforms: PC, Xbox Series X|S. Type: Digital Activation Key.",
+                    ),
+                )
+            if pid == 5968358:
+                hidden_det = make_digiseller_detail(
+                    product_id=5968358,
+                    name="ARC Raiders",
+                    price_usd="15.87",
+                    sells=0,
+                    seller_id=702,
+                    seller_name="Pepogames12",
+                    info="Platforms: PC, Xbox Series X|S. Type: Digital Activation Key.",
+                )
+                hidden_det["product"]["statistics"]["sales_hidden"] = 1
+                return httpx.Response(200, json=hidden_det)
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        service = ScannerService(
+            xbox_catalog=XboxCatalogClient(http_client, min_delay_s=0.0),
+            plati_analyzer=PlatiAnalyzer(http_client, min_delay_s=0.0),
+            min_competitor_sales=10,
+        )
+        async with db() as session:
+            result = await service.run_scan_cycle(session, now=now)
+            await session.commit()
+            cache_row = await session.get(SystemSetting, plati_comp_cache_key("9NARCRAIDERS"))
+
+    assert 5999999 not in data_calls  # Filtered by list2 in_stock=0
+    assert data_calls.get(5646372) == 2  # Retried once on retval=5
+    assert len(result.opportunities) == 1
+    opp = result.opportunities[0]
+    assert opp.lowest_plati_key_price_usd == pytest.approx(15.75)
+    assert opp.competitor_product_id == "5646372"
+    # Total sales = max(0, 10) + max(0, -1) == 10 (hidden -1 never subtracts from liquidity!)
+    assert opp.competitor_sales_count == 10
+    assert cache_row is not None
+    parsed_cache = parse_plati_comp_cache(cache_row.value)
+    assert parsed_cache is not None
+    assert parsed_cache["id_cb"] == 1700
+    assert parsed_cache["id_cs"] == [11090]
+    assert parsed_cache["competitor_pids"] == [5646372, 5968358]

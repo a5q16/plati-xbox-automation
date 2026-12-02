@@ -1225,7 +1225,7 @@ class ScannerService:
             game_status = "no_competitors"
 
             if competitors:
-                total_competitor_sales = sum(c.sales_count for c in competitors)
+                total_competitor_sales = sum(max(0, c.sales_count) for c in competitors)
                 if total_competitor_sales < self._min_competitor_sales:
                     game_status = "illiquid"
                     logger.debug(
@@ -1294,6 +1294,19 @@ class ScannerService:
                         setattr(staged_opp, "_top_competitors", top3)
 
             active_progress.start_step(f"committing_game:{game.title}")
+            get_meta = getattr(self._plati_analyzer, "get_last_discovery_meta", None)
+            last_meta = get_meta(game.title, game.edition) if callable(get_meta) else None
+            if isinstance(last_meta, dict) or competitors:
+                from src.modules.market_scanner.repricer import save_plati_comp_cache
+
+                await save_plati_comp_cache(
+                    session,
+                    game.product_id,
+                    last_meta if isinstance(last_meta, dict) else None,
+                    competitors=competitors,
+                    game_title=game.title,
+                    edition=game.edition,
+                )
             db_game = await session.get(XboxGame, game.product_id)
             if db_game is not None:
                 db_game.last_checked_at = now_utc

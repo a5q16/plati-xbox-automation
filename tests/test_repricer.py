@@ -361,34 +361,54 @@ async def test_repricer_excludes_own_seller_and_oos_competitors_via_real_plati_a
     # 2. Out-of-stock competitor (is_available=0) at $21.00 -> MUST be excluded
     # 3. Active valid competitor at $32.50 -> target should bounce up to $32.48!
     def http_handler(request: httpx.Request) -> httpx.Response:
-        if "search.ashx" in str(request.url):
+        url_str = str(request.url)
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(200, json=[])
+        if "/cataloguer/front/products" in url_str:
             return httpx.Response(
                 200,
                 json={
-                    "products": [
-                        {
-                            "id": 99001,
-                            "name": "Elden Ring Xbox US 25-Digit Key",
-                            "price_usd": "19.00",
-                            "id_seller": 1460977,
-                        },
-                        {
-                            "id": 99002,
-                            "name": "Elden Ring Xbox US 25-Digit Key",
-                            "price_usd": "21.00",
-                            "id_seller": 222222,
-                            "is_available": 0,
-                        },
-                        {
-                            "id": 99003,
-                            "name": "Elden Ring Xbox US 25-Digit Key",
-                            "price_usd": "32.50",
-                            "id_seller": 333333,
-                        },
-                    ]
+                    "retval": 0,
+                    "content": {
+                        "total_count": 3,
+                        "items": [
+                            {
+                                "product_id": 99001,
+                                "name": [{"locale": "en-US", "value": "Elden Ring Xbox US 25-Digit Key"}],
+                                "price": 19.00,
+                                "currency": "USD",
+                                "seller_id": 1460977,
+                                "total_sales": 5,
+                            },
+                            {
+                                "product_id": 99002,
+                                "name": [{"locale": "en-US", "value": "Elden Ring Xbox US 25-Digit Key"}],
+                                "price": 21.00,
+                                "currency": "USD",
+                                "seller_id": 222222,
+                                "total_sales": 5,
+                            },
+                            {
+                                "product_id": 99003,
+                                "name": [{"locale": "en-US", "value": "Elden Ring Xbox US 25-Digit Key"}],
+                                "price": 32.50,
+                                "currency": "USD",
+                                "seller_id": 333333,
+                                "total_sales": 15,
+                            },
+                        ],
+                    },
                 },
             )
-        if "/api/products/99003/data" in str(request.url):
+        if "/api/products/list2" in url_str:
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 99002, "id_seller": 222222, "name": "Elden Ring Xbox US 25-Digit Key", "price_usd": 21.00, "in_stock": 0},
+                    {"id": 99003, "id_seller": 333333, "name": "Elden Ring Xbox US 25-Digit Key", "info": "25-digit key", "price_usd": 32.50, "in_stock": 1},
+                ],
+            )
+        if "/api/products/99003/data" in url_str:
             return httpx.Response(
                 200,
                 json={
@@ -1597,3 +1617,406 @@ async def test_session_engine_supports_sqlite_and_postgresql_asyncpg(tmp_path):
         assert event.contains(pg_engine.sync_engine, "connect", _sqlite_pragmas) is False
     finally:
         await pg_engine.dispose()
+
+
+
+# ============================================================
+#  7. Russian Title Matching, /auto_sync Undo, Bulk Ignore,
+#     Manual Link & Option C Repricer Fast-Path Tests
+# ============================================================
+
+
+async def test_russian_edition_title_cleaning_and_autosuggest_match():
+    """
+    Verify Task 2 Russian-to-English title normalization (`Стандартное` -> `Standard`,
+    `Ультимативное` -> `Ultimate`, `Делюкс` -> `Deluxe`, `&`/Cyrillic cleanup) and
+    parenthetical alias matching (`GTA 6`) in `_clean_autosuggest_query` &
+    `search_xbox_product_by_title`.
+    """
+    from src.modules.market_scanner.xbox_catalog import (
+        _clean_autosuggest_query,
+        search_xbox_product_by_title,
+    )
+    from tests.test_market_scanner import make_dc_product
+
+    assert (
+        _clean_autosuggest_query(
+            "Ключ Ultimate Edition Grand Theft Auto VI (GTA 6) для Xbox Series X|S"
+        )
+        == "Ultimate Edition Grand Theft Auto VI (GTA 6)"
+    )
+    assert (
+        _clean_autosuggest_query(
+            "EA SPORTS FC 27 Стандартное издание XBOX One & XBOX Series X|S"
+        )
+        == "EA SPORTS FC 27 Standard Edition"
+    )
+    assert (
+        _clean_autosuggest_query("Alan Wake 2 Делюкс издание для XBOX")
+        == "Alan Wake 2 Deluxe Edition"
+    )
+    assert (
+        _clean_autosuggest_query("Red Dead Redemption 2 Ультимативное издание Xbox")
+        == "Red Dead Redemption 2 Ultimate Edition"
+    )
+
+    seen_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "productFamilies/autosuggest" in url_str:
+            q = request.url.params.get("query") or ""
+            seen_queries.append(q)
+            if "Grand Theft Auto VI" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Results": [
+                            {
+                                "ProductFamilyName": "Games",
+                                "Products": [
+                                    {"ProductId": "9NGTA6ULTIM8", "Title": "Grand Theft Auto VI: Ultimate Edition"},
+                                    {"ProductId": "9NGTA6STANDR", "Title": "Grand Theft Auto VI"},
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if "EA SPORTS FC 27" in q:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Results": [
+                            {
+                                "ProductFamilyName": "Games",
+                                "Products": [{"ProductId": "9NEASPORTS27", "Title": "EA SPORTS FC™ 27"}],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"Results": []})
+        if "displaycatalog.mp.microsoft.com" in url_str:
+            big_ids = set((request.url.params.get("bigIds") or "").split(","))
+            prods = []
+            if "9NGTA6ULTIM8" in big_ids:
+                prods.append(make_dc_product(product_id="9NGTA6ULTIM8", title="Grand Theft Auto VI: Ultimate Edition", list_price=99.99, msrp=99.99))
+            if "9NGTA6STANDR" in big_ids:
+                prods.append(make_dc_product(product_id="9NGTA6STANDR", title="Grand Theft Auto VI", list_price=69.99, msrp=69.99))
+            if "9NEASPORTS27" in big_ids:
+                prods.append(make_dc_product(product_id="9NEASPORTS27", title="EA SPORTS FC™ 27", list_price=69.99, msrp=69.99))
+            return httpx.Response(200, json={"Products": prods})
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        gta6 = await search_xbox_product_by_title(
+            "Ключ Ultimate Edition Grand Theft Auto VI (GTA 6) для Xbox Series X|S",
+            httpx_client=http,
+        )
+        fc27 = await search_xbox_product_by_title(
+            "EA SPORTS FC 27 Стандартное издание XBOX One & XBOX Series X|S",
+            httpx_client=http,
+        )
+
+    assert gta6 is not None
+    assert gta6.product_id == "9NGTA6ULTIM8"
+    assert gta6.edition == "Ultimate"
+    assert fc27 is not None
+    assert fc27.product_id == "9NEASPORTS27"
+    assert fc27.edition == "Standard"
+    assert any("Grand Theft Auto VI" in q for q in seen_queries)
+    assert any("EA SPORTS FC 27" in q for q in seen_queries)
+
+
+async def test_autosync_undo_unignore_ignore_partner_and_manual_link_flow(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify all Task 2 Telegram admin additions:
+      1. `autosync_ignore:{pid}` includes inline `[↩️ تراجع عن التجاهل / Undo]` (`autosync_unignore:{pid}`).
+      2. Clicking Undo removes `AUTO_SYNC_IGNORED:{pid}`.
+      3. `/unignore <id>` deletes `AUTO_SYNC_IGNORED:{id}`.
+      4. `/ignore_partner <id1> <id2>` ignores multiple partner listings AND sets `is_active=False`
+         if any were tracked in `digiseller_listings`.
+      5. Unmatched items expose `[🔗 ربط يدوي بـ Xbox ID]` (`autosync_manual:{pid}`), allowing US
+         cost entry (`69.99 Grand Theft Auto VI Ultimate`) to link & immediately trigger `-$0.02` Repricer.
+    """
+    from sqlalchemy import select
+    from tests.test_market_scanner import make_dc_product
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="manual@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://manual@outlook.com",
+                balance_usd=500.0,
+                funding_rate=0.80,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add(
+            XboxGame(
+                product_id="9NPARTNER001",
+                title="Partner Tracked Game",
+                edition="Standard",
+                us_list_price_usd=30.0,
+                us_sale_price_usd=20.0,
+                is_on_sale=True,
+            )
+        )
+        await session.flush()
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=6400788,
+                xbox_product_id="9NPARTNER001",
+                current_price_usd=29.99,
+                is_active=True,
+            )
+        )
+        await session.commit()
+
+    updated_price_payloads: list[dict[int, Decimal]] = []
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.get_seller_goods = AsyncMock(
+        return_value=[
+            {
+                "id": 6420751,
+                "name": "Ключ Ultimate Edition Grand Theft Auto VI (GTA 6) для Xbox Series X|S",
+                "price_usd": "89.99",
+                "is_available": 1,
+            }
+        ]
+    )
+    mock_digi.get_product_data = AsyncMock(
+        return_value={
+            "retval": 0,
+            "product": {
+                "id": 6420751,
+                "name": "Ключ Ultimate Edition Grand Theft Auto VI (GTA 6) для Xbox Series X|S",
+                "prices": {"default": {"USD": 89.99}},
+            },
+        }
+    )
+
+    async def fake_bulk_update(price_map: dict[int, Decimal]) -> dict[str, Any]:
+        updated_price_payloads.append(dict(price_map))
+        return {"retval": 0}
+
+    mock_digi.update_prices_bulk = AsyncMock(side_effect=fake_bulk_update)
+
+    mock_xbox = MagicMock()
+    mock_xbox.search_xbox_product_by_title = AsyncMock(return_value=None)  # Unmatched pre-order
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        return_value=make_dc_product(
+            product_id="9NGTA6PREORD",
+            title="Grand Theft Auto VI: Ultimate Edition",
+            list_price=99.99,
+            msrp=99.99,
+        )
+    )
+
+    mock_plati = MagicMock()
+    # Competitor at $95.00; cost=$69.99 * 0.80 = $55.992, floor ~$62.62, target = $94.98
+    mock_plati.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=9888001,
+                title="Grand Theft Auto VI Ultimate Edition Xbox Key",
+                price_usd=Decimal("95.00"),
+                sales_count=20,
+                seller_name="RivalKey",
+                seller_id=999,
+            )
+        ]
+    )
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        xbox_catalog=mock_xbox,
+        plati_analyzer=mock_plati,
+        enable_scheduler=False,
+    )
+
+    # 1. Ignore #6420751 -> confirmation includes inline Undo button
+    await dp.feed_update(bot, make_callback_update("autosync_ignore:6420751", update_id=101))  # type: ignore[arg-type]
+    _, ignore_text, ignore_markup = bot.sent_payloads[-1]
+    assert "AUTO_SYNC_IGNORED:6420751=true" in ignore_text
+    assert ignore_markup is not None
+    undo_btn = ignore_markup.inline_keyboard[0][0]
+    assert undo_btn.callback_data == "autosync_unignore:6420751"
+
+    # 2. Click Undo -> restores #6420751
+    await dp.feed_update(bot, make_callback_update("autosync_unignore:6420751", update_id=102))  # type: ignore[arg-type]
+    assert "Undo complete" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6420751") is None
+
+    # 3. Ignore again, then restore via /unignore command
+    await dp.feed_update(bot, make_callback_update("autosync_ignore:6420751", update_id=103))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("/unignore 6420751", update_id=104))  # type: ignore[arg-type]
+    assert "#6420751" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6420751") is None
+
+    # 4. /ignore_partner bulk ignores both #6400788 (deactivating tracked row!) and #6389571
+    await dp.feed_update(bot, make_message_update("/ignore_partner 6400788 6389571", update_id=105))  # type: ignore[arg-type]
+    ignore_bulk_msg = bot.sent_messages[-1]
+    assert "#6400788" in ignore_bulk_msg and "#6389571" in ignore_bulk_msg
+    async with db_setup() as session:
+        assert (await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6400788")).value == "true"  # type: ignore[union-attr]
+        assert (await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6389571")).value == "true"  # type: ignore[union-attr]
+        partner_listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6400788)
+        )
+        assert partner_listing is not None and partner_listing.is_active is False
+
+    # 5. Run /auto_sync -> #6420751 is unmatched and renders [🔗 ربط يدوي بـ Xbox ID]
+    await dp.feed_update(bot, make_message_update("/auto_sync", update_id=106))  # type: ignore[arg-type]
+    _, unmatched_text, unmatched_markup = bot.sent_payloads[-1]
+    assert "#6420751" in unmatched_text
+    assert unmatched_markup is not None
+    unmatched_btns = {b.text: b.callback_data for row in unmatched_markup.inline_keyboard for b in row}
+    assert unmatched_btns["🔗 ربط يدوي بـ Xbox ID"] == "autosync_manual:6420751"
+
+    # 6. Click Manual Link button & send direct US cost USD for pre-order
+    await dp.feed_update(bot, make_callback_update("autosync_manual:6420751", update_id=107))  # type: ignore[arg-type]
+    assert "Manual Link for Plati Listing #6420751" in bot.sent_messages[-1]
+    await dp.feed_update(
+        bot,
+        make_message_update("69.99 Grand Theft Auto VI Ultimate", update_id=108),  # type: ignore[arg-type]
+    )
+    confirm_msg = bot.sent_messages[-1]
+    assert "Tracking Enabled" in confirm_msg
+    assert "#6420751" in confirm_msg
+    assert "$94.98" in confirm_msg
+    assert updated_price_payloads == [{6420751: Decimal("94.98")}]
+
+    async with db_setup() as session:
+        gta_listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6420751)
+        )
+        assert gta_listing is not None
+        assert gta_listing.is_active is True
+        assert gta_listing.current_price_usd == pytest.approx(94.98)
+        assert len(gta_listing.xbox_product_id) <= 12
+
+
+async def test_repricer_fast_path_uses_plati_comp_cache_and_shared_list2(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify Option C Phase 3 fast Repricer path:
+      - Reads PLATI_COMP_CACHE:{xbox_product_id} from SystemSetting.
+      - Runs ONE shared POST /api/products/list2 call across cached competitor PIDs.
+      - Runs lightweight cached block_goods_category_2.asp check WITHOUT calling
+        suggest.ashx or /games/product/.
+      - Detects a brand-new cheaper competitor and undercuts by -$0.02 above stop-loss.
+    """
+    from src.modules.market_scanner.repricer import parse_plati_comp_cache, save_plati_comp_cache
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        digi_pid=500001,
+        current_price=32.00,
+    )
+    async with db_setup() as session:
+        await save_plati_comp_cache(
+            session,
+            "9NREPR000001",
+            {
+                "id_cb": 999,
+                "id_cs": [1234],
+                "cataloguer_q": "Elden Ring",
+                "edition": "Standard",
+                "competitor_pids": [77001],
+            },
+        )
+        await session.commit()
+
+    suggest_calls = 0
+    list2_calls = 0
+    block_calls = 0
+    data_calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal suggest_calls, list2_calls, block_calls
+        url_str = str(request.url)
+        if "/api/suggest.ashx" in url_str:
+            suggest_calls += 1
+            raise AssertionError("Fast path should NOT call suggest.ashx when cache exists")
+        if "/api/products/list2" in url_str:
+            list2_calls += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 77001,
+                        "id_seller": 222,
+                        "name": "Elden Ring Xbox Series X|S Key",
+                        "info": "25-digit official Xbox key.",
+                        "price_usd": 31.50,
+                        "in_stock": 1,
+                        "cnt_sell": 20,
+                    }
+                ],
+            )
+        if "/asp/block_goods_category_2.asp" in url_str:
+            block_calls += 1
+            html_payload = (
+                '2|29|31|<li class="section-list__item">'
+                '<a class="card" href="/itm/elden-ring/77002" title="Elden Ring Xbox Key" product_id="77002">'
+                '<span class="title-bold">29.00&nbsp;$</span></a></li>'
+                '<li class="section-list__item">'
+                '<a class="card" href="/itm/elden-ring/77001" title="Elden Ring Xbox Key" product_id="77001">'
+                '<span class="title-bold">31.50&nbsp;$</span></a></li>'
+            )
+            return httpx.Response(200, text=html_payload)
+        if "/api/products/77002/data" in url_str:
+            data_calls.append(77002)
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "product": {
+                        "id": 77002,
+                        "name": "Elden Ring Xbox Key",
+                        "is_available": 1,
+                        "prices": {"default": {"USD": 29.00}},
+                        "statistics": {"sales": 30, "good_reviews": 29},
+                        "seller": {"id": 333, "name": "FastUndercut"},
+                        "info": "25-digit official Xbox key.",
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected HTTP call: {url_str}")
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    bot = RecordingBot()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0)
+        async with db_setup() as session:
+            result = await RepricerService().run_reprice_cycle(session, analyzer, mock_digi, bot)
+            await session.commit()
+            updated_row = await session.get(SystemSetting, "PLATI_COMP_CACHE:9NREPR000001")
+
+    assert suggest_calls == 0
+    assert list2_calls == 1
+    assert block_calls == 1
+    assert data_calls == [77002]
+    assert result.updated_count == 1
+    assert result.outcomes[0].decision.target_price_usd == Decimal("28.98")
+    mock_digi.update_prices_bulk.assert_awaited_once_with({500001: Decimal("28.98")})
+    assert updated_row is not None
+    parsed = parse_plati_comp_cache(updated_row.value)
+    assert parsed is not None
+    assert parsed["competitor_pids"] == [77002, 77001]

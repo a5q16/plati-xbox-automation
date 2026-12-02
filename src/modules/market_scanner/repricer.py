@@ -18,6 +18,8 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -41,15 +43,101 @@ from src.db.models import (
     XboxGame,
 )
 from src.modules.digiseller_client.client import DigisellerClient
-from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer, _build_search_query
 from src.modules.market_scanner.scanner_service import (
     compute_effective_funding_rate,
     is_panic_stopped,
 )
 
 _TWO_DP = Decimal("0.01")
+PLATI_COMP_CACHE_PREFIX = "PLATI_COMP_CACHE:"
 
 RepriceAction = Literal["undercut", "recover_up", "hold", "stop_loss"]
+
+
+def plati_comp_cache_key(xbox_product_id: str) -> str:
+    """Return the SystemSetting key storing Option C competitor cache for ``xbox_product_id``."""
+    return f"{PLATI_COMP_CACHE_PREFIX}{xbox_product_id.strip().upper()}"
+
+
+def parse_plati_comp_cache(raw_json: Optional[str]) -> Optional[dict[str, Any]]:
+    """Safely deserialize stored ``PLATI_COMP_CACHE:{xbox_product_id}`` JSON payload."""
+    if not raw_json or not isinstance(raw_json, str):
+        return None
+    try:
+        data = json.loads(raw_json)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def save_plati_comp_cache(
+    session: AsyncSession,
+    xbox_product_id: str,
+    cache_payload: Optional[dict[str, Any]] = None,
+    *,
+    competitors: Sequence[CompetitorListing] = (),
+    game_title: Optional[str] = None,
+    edition: Optional[str] = None,
+) -> None:
+    """
+    Persist Option C Plati discovery metadata & top competitor IDs into
+    ``SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}')`` without altering locked DB models.
+    """
+    pid_clean = (xbox_product_id or "").strip().upper()
+    if not pid_clean:
+        return
+
+    payload: dict[str, Any] = {}
+    if isinstance(cache_payload, dict):
+        raw_cb = cache_payload.get("id_cb")
+        id_cb = int(raw_cb) if isinstance(raw_cb, int) and not isinstance(raw_cb, bool) and raw_cb > 0 else None
+        raw_id_cs = cache_payload.get("id_cs")
+        id_cs = (
+            [int(x) for x in raw_id_cs if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+            if isinstance(raw_id_cs, list)
+            else []
+        )
+        raw_q = cache_payload.get("cataloguer_q")
+        cataloguer_q = str(raw_q).strip() if isinstance(raw_q, str) and raw_q.strip() else None
+        raw_ed = cache_payload.get("edition")
+        ed_str = str(raw_ed).strip() if isinstance(raw_ed, str) and raw_ed.strip() else None
+        raw_pids = cache_payload.get("competitor_pids")
+        comp_pids = (
+            [int(x) for x in raw_pids if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+            if isinstance(raw_pids, list)
+            else []
+        )
+        payload = {
+            "id_cb": id_cb,
+            "id_cs": id_cs[:6],
+            "cataloguer_q": cataloguer_q,
+            "edition": ed_str,
+            "competitor_pids": comp_pids[:8],
+        }
+
+    if not payload.get("competitor_pids") and competitors:
+        payload["competitor_pids"] = [
+            int(c.product_id)
+            for c in competitors[:8]
+            if isinstance(getattr(c, "product_id", None), int) and c.product_id > 0
+        ]
+    if not payload.get("cataloguer_q") and game_title:
+        payload["cataloguer_q"] = _build_search_query(game_title)
+    if not payload.get("edition") and edition:
+        payload["edition"] = str(edition).strip()
+
+    if not payload.get("competitor_pids") and not payload.get("id_cb") and not payload.get("cataloguer_q"):
+        return
+
+    payload["ts"] = datetime.now(tz=timezone.utc).isoformat()
+    key = plati_comp_cache_key(pid_clean)
+    serialized = json.dumps(payload, separators=(",", ":"))
+    existing = await session.get(SystemSetting, key)
+    if existing is None:
+        session.add(SystemSetting(key=key, value=serialized))
+    else:
+        existing.value = serialized
 
 
 def _d(value: int | float | str | Decimal) -> Decimal:
@@ -448,6 +536,87 @@ class RepricerService:
         listing_by_digi_pid: dict[int, DigisellerListing] = {}
         outcome_by_digi_pid: dict[int, RepriceListingOutcome] = {}
 
+        # Batch-load PLATI_COMP_CACHE:{xbox_product_id} entries for active listings
+        cache_keys = [plati_comp_cache_key(game.product_id) for _, game in active_rows]
+        cache_rows = (
+            await session.scalars(
+                select(SystemSetting).where(SystemSetting.key.in_(cache_keys))
+            )
+        ).all()
+        cached_by_xbox_pid: dict[str, dict[str, Any]] = {}
+        for row in cache_rows:
+            parsed_cache = parse_plati_comp_cache(row.value)
+            if parsed_cache is not None and row.key.startswith(PLATI_COMP_CACHE_PREFIX):
+                cached_by_xbox_pid[row.key[len(PLATI_COMP_CACHE_PREFIX) :]] = parsed_cache
+
+        use_fast_hybrid = (
+            type(plati_analyzer) is PlatiAnalyzer
+            and "find_key_competitors" not in getattr(plati_analyzer, "__dict__", {})
+        )
+
+        competitors_by_digi_pid: dict[int, list[CompetitorListing]] = {}
+        updated_caches: dict[str, dict[str, Any]] = {}
+        errors_by_digi_pid: dict[int, Exception] = {}
+
+        if use_fast_hybrid:
+            all_cached_pids: list[int] = []
+            for _, game in active_rows:
+                cache_entry = cached_by_xbox_pid.get(game.product_id.upper())
+                if cache_entry:
+                    for cpid in cache_entry.get("competitor_pids") or []:
+                        if isinstance(cpid, int) and cpid > 0:
+                            all_cached_pids.append(cpid)
+
+            prefetched_list2: dict[int, dict[str, Any]] = {}
+            if all_cached_pids:
+                try:
+                    prefetched_list2 = await plati_analyzer.fetch_products_list2(all_cached_pids)
+                except Exception as exc:
+                    logger.warning("Repricer shared list2 batch failed: {}", exc)
+
+            conc_sem = asyncio.Semaphore(5)
+
+            async def _fetch_row_fast(listing: DigisellerListing, game: XboxGame) -> None:
+                async with conc_sem:
+                    cache_entry = cached_by_xbox_pid.get(game.product_id.upper())
+                    try:
+                        if cache_entry is not None:
+                            comps, new_cache = await plati_analyzer.refresh_cached_competitors(
+                                game.title,
+                                edition=game.edition,
+                                cache_payload=cache_entry,
+                                prefetched_list2=prefetched_list2,
+                            )
+                        else:
+                            comps = await plati_analyzer.find_key_competitors(
+                                game.title,
+                                edition=game.edition,
+                            )
+                            new_cache = plati_analyzer.get_last_discovery_meta(
+                                game.title,
+                                game.edition,
+                            )
+                        competitors_by_digi_pid[listing.digiseller_product_id] = comps
+                        if new_cache:
+                            updated_caches[game.product_id] = new_cache
+                    except Exception as exc:
+                        errors_by_digi_pid[listing.digiseller_product_id] = exc
+
+            await asyncio.gather(
+                *(_fetch_row_fast(listing, game) for listing, game in active_rows)
+            )
+        else:
+            for listing, game in active_rows:
+                try:
+                    comps = await plati_analyzer.find_key_competitors(
+                        game.title,
+                        edition=game.edition,
+                    )
+                    competitors_by_digi_pid[listing.digiseller_product_id] = comps
+                except Exception as exc:
+                    errors_by_digi_pid[listing.digiseller_product_id] = exc
+
+        cache_dirty = False
         for listing, game in active_rows:
             xbox_cost = _resolve_xbox_cost(game)
             eff_rate = compute_effective_funding_rate(
@@ -458,22 +627,20 @@ class RepricerService:
                 default_rate=default_rate,
             )
 
-            try:
-                raw_competitors = await plati_analyzer.find_key_competitors(
-                    game.title,
-                    edition=game.edition,
-                )
-            except Exception as exc:
+            fetch_err = errors_by_digi_pid.get(listing.digiseller_product_id)
+            if fetch_err is not None:
                 logger.error(
                     "Repricer failed fetching competitors for listing #{} ({}): {}",
                     listing.digiseller_product_id,
                     game.title,
-                    exc,
+                    fetch_err,
                 )
                 result.errors.append(
-                    f"#{listing.digiseller_product_id} ({game.title}): {exc}"
+                    f"#{listing.digiseller_product_id} ({game.title}): {fetch_err}"
                 )
                 continue
+
+            raw_competitors = competitors_by_digi_pid.get(listing.digiseller_product_id, [])
 
             filtered = [
                 comp
@@ -485,6 +652,19 @@ class RepricerService:
                 )
             ]
             filtered.sort(key=lambda c: c.price_usd)
+            if use_fast_hybrid:
+                new_cache_payload = updated_caches.get(game.product_id)
+                if new_cache_payload is not None or filtered:
+                    await save_plati_comp_cache(
+                        session,
+                        game.product_id,
+                        new_cache_payload,
+                        competitors=filtered,
+                        game_title=game.title,
+                        edition=game.edition,
+                    )
+                    cache_dirty = True
+
             cheapest = filtered[0] if filtered else None
 
             decision = compute_reprice_decision(
@@ -549,6 +729,8 @@ class RepricerService:
                         listing_by_digi_pid[pid].current_price_usd = float(target_price)
                 if not settings.DRY_RUN:
                     await session.flush()
+        elif cache_dirty:
+            await session.flush()
 
         target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
         should_notify = (

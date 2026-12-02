@@ -64,16 +64,60 @@ _SELLER_PHRASE_NOISE_RE = re.compile(
     r"\bxbox\s+one\b|"
     r"\bseries\s+x\s*[/|&]?\s*s\b|"
     r"\bseries\s+xs\b|"
-    r"\bx\s*\|\s*s\b|"
+    r"\bx\s*[/|]\s*s\b|"
     r"\bxsx\b|\bxss\b|\bxbox\b|"
     r"\b25[\s\-]*(?:digit\w*|char\w*|знач\w*|знак\w*|символ\w*)\b|"
     r"\bdigital\s+keys?\b|\bkey\s+now\b|\bkeys?\b|"
     r"(?:digital|xbox|redeem|activation|gift)\s+codes?|\bredeem\b|"
     r"\binstant\s+delivery\b|\bauto\s+delivery\b|\bregion\s+free\b|\bglobal\b|\busa\b|"
-    r"ключ\w*|цифров\w*|активац\w*|иксбокс|хбокс|сша|глобал|моментальн\w*|автовыдача|"
-    r"\bкод\b|\bдля\b"
+    r"ключ\w*|цифров\w*|активац\w*|иксбокс|хбокс|сша|глобал|моментальн\w*|автовыдача|подарок|лицензион\w*|"
+    r"\bкод\b|\bдля\b|\bиздани\w*\b"
     r")",
     re.IGNORECASE,
+)
+_RUSSIAN_EDITION_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bультимативн\w*(?:\s+издани\w*)?\b|\bультимейт(?:\s+издани\w*)?\b", re.IGNORECASE),
+        "Ultimate Edition",
+    ),
+    (
+        re.compile(r"\b(?:диджитал\s+)?делюкс\w*(?:\s+издани\w*)?\b", re.IGNORECASE),
+        "Deluxe Edition",
+    ),
+    (
+        re.compile(r"\bстандарт\w*(?:\s+издани\w*)?\b|\bбазов\w*\s+издани\w*\b", re.IGNORECASE),
+        "Standard Edition",
+    ),
+    (
+        re.compile(r"\bпремиум(?:\s+издани\w*)?\b", re.IGNORECASE),
+        "Premium Edition",
+    ),
+    (
+        re.compile(r"\bголд(?:\s+издани\w*)?\b|\bзолот\w*\s+издани\w*\b", re.IGNORECASE),
+        "Gold Edition",
+    ),
+    (
+        re.compile(r"\bполн\w*\s+издани\w*\b", re.IGNORECASE),
+        "Complete Edition",
+    ),
+    (
+        re.compile(r"\bлегендарн\w*\s+издани\w*\b", re.IGNORECASE),
+        "Legendary Edition",
+    ),
+    (
+        re.compile(r"\bюбилейн\w*(?:\s+издани\w*)?\b", re.IGNORECASE),
+        "Anniversary Edition",
+    ),
+    (
+        re.compile(r"\bспециальн\w*\s+издани\w*\b", re.IGNORECASE),
+        "Special Edition",
+    ),
+)
+_PARENS_ALIAS_RE = re.compile(r"[\(\[][^\]\)]+[\)\]]")
+_FRANCHISE_SHORTHAND_RE: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bgta\s*(?:6|vi)\b", re.IGNORECASE), "Grand Theft Auto VI"),
+    (re.compile(r"\bgta\s*(?:5|v)\b", re.IGNORECASE), "Grand Theft Auto V"),
+    (re.compile(r"\brdr\s*2\b", re.IGNORECASE), "Red Dead Redemption 2"),
 )
 _UPPERCASE_US_NOISE_RE = re.compile(r"(?<![A-Za-z])(?:U\.S\.A?\.|US)(?![A-Za-z])")
 _PREORDER_RE = re.compile(r"\bpre[\s\-]?order\b", re.IGNORECASE)
@@ -424,15 +468,23 @@ def parse_displaycatalog_product(product: dict[str, Any]) -> Optional[XboxGameDa
 
 
 def _clean_autosuggest_query(title: str) -> str:
-    """Strip Plati/Digiseller platform, key, and region noise from a game title."""
+    """
+    Normalize Russian edition hints (``Стандартное`` -> ``Standard``,
+    ``Ультимативное`` -> ``Ultimate``, ``Делюкс`` -> ``Deluxe``) and strip
+    Plati/Digiseller platform, key, region, and Cyrillic noise for en-US autosuggest.
+    """
     cleaned = title.replace("™", "").replace("®", "").replace("©", "")
+    for pat, english_edition in _RUSSIAN_EDITION_HINTS:
+        cleaned = pat.sub(f" {english_edition} ", cleaned)
     cleaned = _SELLER_BRACKET_NOISE_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[|•/]+", " ", cleaned)
     cleaned = _SELLER_PHRASE_NOISE_RE.sub(" ", cleaned)
     cleaned = _UPPERCASE_US_NOISE_RE.sub(" ", cleaned)
     # Strip leftover Cyrillic words (typically Russian marketing suffixes)
     cleaned = re.sub(r"[\u0400-\u04FF]+", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" :-–—|/,.")
+    cleaned = re.sub(r"\bedition\s+edition\b", "Edition", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:^|\s)&(?=\s|$)", lambda m: " " if m.group(0).startswith(" ") else "", cleaned) if re.search(r"^\s*&|&\s*$", cleaned) else cleaned
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" :-–—|/,&.")
     return cleaned or re.sub(r"\s+", " ", title).strip()
 
 
@@ -491,39 +543,58 @@ def _score_xbox_match(
 ) -> Optional[tuple[int, int, int, float, int]]:
     """
     Score a hydrated ``XboxGameData`` candidate against ``query_title`` and ``target_edition``.
-    Returns ``None`` if the candidate fails title/digit/edition alignment.
+    Also evaluates parenthetical alias-stripped forms (e.g. ``Grand Theft Auto VI (GTA 6)``)
+    and common franchise shorthands while enforcing digit & edition alignment.
     """
     if not editions_match(target_edition, candidate.title):
         return None
 
-    q_tokens = _normalized_base_tokens(query_title)
     c_tokens = _normalized_base_tokens(candidate.title)
-    if not q_tokens or not c_tokens:
+    if not c_tokens:
         return None
+    c_set = set(c_tokens)
+    c_digits = _digit_signature(c_tokens)
 
-    if _digit_signature(q_tokens) != _digit_signature(c_tokens):
-        return None
+    query_variants: list[str] = [query_title]
+    no_paren = re.sub(r"\s+", " ", _PARENS_ALIAS_RE.sub(" ", query_title)).strip(" :-–—|/,&.")
+    if no_paren and no_paren not in query_variants:
+        query_variants.append(no_paren)
+    for pat, expanded in _FRANCHISE_SHORTHAND_RE:
+        if pat.search(query_title) and expanded not in query_variants:
+            query_variants.append(expanded)
 
     if _PREORDER_RE.search(candidate.title) and not _PREORDER_RE.search(query_title):
         return None
 
-    q_set = set(q_tokens)
-    c_set = set(c_tokens)
-    overlap = len(q_set & c_set)
-    if overlap == 0:
-        return None
-
-    recall = overlap / len(q_set)
-    precision = overlap / len(c_set)
-    if recall < 0.75 or precision < 0.5:
-        return None
-
-    f1 = (2.0 * overlap) / (len(q_set) + len(c_set))
     cand_edition = (candidate.edition or extract_edition(candidate.title)).strip()
     exact_edition = 1 if cand_edition.lower() == target_edition.lower() else 0
-    exact_base = 1 if q_set == c_set else 0
-    ordered_bonus = 1 if q_tokens == c_tokens else 0
-    return (exact_base, exact_edition, ordered_bonus, round(f1, 6), -len(c_tokens))
+
+    best: Optional[tuple[int, int, int, float, int]] = None
+    for variant in query_variants:
+        q_tokens = _normalized_base_tokens(variant)
+        if not q_tokens:
+            continue
+        if _digit_signature(q_tokens) != c_digits:
+            continue
+
+        q_set = set(q_tokens)
+        overlap = len(q_set & c_set)
+        if overlap == 0:
+            continue
+
+        recall = overlap / len(q_set)
+        precision = overlap / len(c_set)
+        if recall < 0.75 or precision < 0.5:
+            continue
+
+        f1 = (2.0 * overlap) / (len(q_set) + len(c_set))
+        exact_base = 1 if q_set == c_set else 0
+        ordered_bonus = 1 if q_tokens == c_tokens else 0
+        score = (exact_base, exact_edition, ordered_bonus, round(f1, 6), -len(c_tokens))
+        if best is None or score > best:
+            best = score
+
+    return best
 
 
 class XboxCatalogClient:
@@ -779,6 +850,84 @@ class XboxCatalogClient:
         )
         return _extract_autosuggest_product_ids(response.json())
 
+    async def fetch_product_metadata_relaxed(
+        self,
+        product_id: str,
+    ) -> Optional[XboxGameData]:
+        """
+        Fetch DisplayCatalog metadata for a manually linked 12-char Xbox Product ID,
+        falling back gracefully to pre-order / non-giftable US price metadata if the
+        strict giftable filter excludes an upcoming release.
+        """
+        pid = product_id.strip().upper()
+        if not pid:
+            return None
+
+        response = await self._http.get(
+            DISPLAYCATALOG_URL,
+            params={
+                "bigIds": pid,
+                "market": "US",
+                "languages": "en-US",
+                "MS-CV": DEFAULT_MS_CV,
+            },
+        )
+        payload = response.json()
+        products = payload.get("Products") or []
+        if not products or not isinstance(products[0], dict):
+            return None
+
+        raw_prod = products[0]
+        strict = parse_displaycatalog_product(raw_prod)
+        if strict is not None:
+            return strict
+
+        title = _extract_title(raw_prod)
+        if not title:
+            return None
+        cover_url = _extract_cover_image(raw_prod)
+        list_price = Decimal("0.00")
+        sale_price: Optional[Decimal] = None
+        is_on_sale = False
+        sale_end_at: Optional[datetime] = None
+
+        for entry in raw_prod.get("DisplaySkuAvailabilities") or []:
+            if not isinstance(entry, dict):
+                continue
+            for av in entry.get("Availabilities") or []:
+                if not isinstance(av, dict):
+                    continue
+                price_obj = ((av.get("OrderManagementData") or {}).get("Price")) or {}
+                if str(price_obj.get("CurrencyCode") or "USD").upper() != "USD":
+                    continue
+                lp = _to_decimal_2dp(price_obj.get("ListPrice"))
+                msrp = _to_decimal_2dp(price_obj.get("MSRP"))
+                if lp <= Decimal("0.00") and msrp <= Decimal("0.00"):
+                    continue
+                reg = msrp if msrp > Decimal("0.00") else lp
+                if lp > Decimal("0.00") and lp < reg:
+                    list_price = reg
+                    sale_price = lp
+                    is_on_sale = True
+                    sale_end_at = parse_iso_utc((av.get("Conditions") or {}).get("EndDate"))
+                else:
+                    list_price = reg
+                break
+            if list_price > Decimal("0.00"):
+                break
+
+        return XboxGameData(
+            product_id=pid,
+            title=title,
+            edition=extract_edition(title),
+            us_list_price_usd=list_price,
+            us_sale_price_usd=sale_price,
+            is_on_sale=is_on_sale,
+            sale_end_at=sale_end_at,
+            cover_image_url=cover_url,
+            is_giftable=False,
+        )
+
     async def search_xbox_product_by_title(
         self,
         title: str,
@@ -796,17 +945,29 @@ class XboxCatalogClient:
         target_edition = (edition or "").strip() or extract_edition(raw_title)
         clean_full = _clean_autosuggest_query(raw_title)
         clean_base = strip_edition_markers(clean_full) or clean_full
+        no_paren_base = (
+            re.sub(r"\s+", " ", _PARENS_ALIAS_RE.sub(" ", clean_base)).strip(" :-–—|/,&.")
+            or clean_base
+        )
 
         queries: list[str] = []
+
+        def _add_query(q_val: str) -> None:
+            q_clean = re.sub(r"\s+", " ", q_val).strip(" :-–—|/,&.")
+            if q_clean and q_clean not in queries:
+                queries.append(q_clean)
+
         if target_edition.lower() != "standard":
-            with_edition = (
-                clean_full
-                if target_edition.lower() in clean_full.lower()
-                else f"{clean_base} {target_edition}"
-            ).strip()
-            queries.append(with_edition)
-        if clean_base and clean_base not in queries:
-            queries.append(clean_base)
+            _add_query(f"{no_paren_base} {target_edition}")
+            if target_edition.lower() in clean_full.lower():
+                _add_query(clean_full)
+        _add_query(no_paren_base)
+        _add_query(clean_base)
+        for pat, expanded in _FRANCHISE_SHORTHAND_RE:
+            if pat.search(clean_base):
+                if target_edition.lower() != "standard":
+                    _add_query(f"{expanded} {target_edition}")
+                _add_query(expanded)
 
         best_candidate: Optional[XboxGameData] = None
         best_score: Optional[tuple[int, int, int, float, int]] = None

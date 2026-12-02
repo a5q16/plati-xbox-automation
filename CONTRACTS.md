@@ -11,7 +11,7 @@
 > - **Local Windows PC (`scripts/local_scan.py`)**: Runs heavy Xbox US + Plati.market scanning without 60s serverless timeouts and pushes Telegram Deal Cards directly without Bot polling (`/scan` on `VERCEL=1` redirects to `scripts/local_scan.py`).
 >
 > **LOCKED CORE MODULES:** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED — DO NOT MODIFY**.
-> **ACTIVE PENDING DESIGN REVIEW:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) documents the forensic 4-game Plati search audit and the proposed Option C architecture + `SystemSetting("PLATI_COMP_CACHE:{xbox_product_id}")` caching for Vercel's Repricer.
+> **IMPLEMENTED SEARCH ENGINE:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) (`Status: IMPLEMENTED`) documents the Option C Hybrid search architecture (`suggest.ashx` + `/games/product/{id_cb}` + `block_goods_category_2.asp` + Cataloguer `37799-80935` + `list2` + paced `/data`) and `SystemSetting("PLATI_COMP_CACHE:{xbox_product_id}")` caching powering Vercel's fast Repricer.
 
 ---
 
@@ -254,8 +254,8 @@ class GiftTaskResult(BaseModel):
 ### 3.1 Responsibilities
 
 1. Poll **Xbox US Store Browse + Emerald API** (`https://www.xbox.com/en-US/games/browse` + `https://emerald.xboxservices.com/xboxcomfd/browse?locale=en-US`) and **Xbox US DisplayCatalog v7.0** (`bigIds=...&market=US&languages=en-US`), plus on-demand `search_xbox_product_by_title()` via Xbox US autosuggest, filtering out virtual currency packs, F2P titles, PC-only items, trials, and non-giftable SKUs. Also caches catalog refresh freshness via `SystemSetting('XBOX_CATALOG_REFRESHED_AT')`.
-2. Search and hydrate competitor listings on Plati.market via **Plati Search API + Digiseller public API** (`GET https://plati.io/api/search.ashx` + `GET https://api.digiseller.ru/api/products/{id}/data?currency=USD&lang=en-US`), keeping 25-digit Xbox digital keys (including region/VPN keys) matching the target game & edition. *(Pending Option C upgrade per `RESEARCH_SEARCH_ENGINE.md`.)*
-3. Evaluate deals (`DealScore`) using `calculate_net_profit` (`src/core/pricing.py`) and active `MSAccount` funding rates, check expiry/margin on active listings (`check_expiry_and_profit_guard`), and run competitive repricing via `RepricerService`.
+2. Search and hydrate competitor listings on Plati.market via **Option C Hybrid Pipeline** (`plati.market/api/suggest.ashx` + `/games/product/{ID_CB}` `#cat_selector` `Xbox Code` facets + `/asp/block_goods_category_2.asp` + parallel `api.digiseller.com/api/cataloguer/front/products` `37799-80935`, batch pre-hydrated via `POST /api/products/list2` and pace-verified via `GET /api/products/{id}/data` with `options` inspection), keeping genuine 25-digit Xbox digital keys (including region/VPN keys) matching target game & edition.
+3. Evaluate deals (`DealScore`) using `calculate_net_profit` (`src/core/pricing.py`), `max(0, sales_count)` hidden-sales liquidity normalization, and active `MSAccount` funding rates; persist `SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}')`, check expiry/margin (`check_expiry_and_profit_guard`), and run fast competitive repricing via `RepricerService`.
 4. Coordinate multi-environment execution via self-healing DB lease `SystemSetting('SCAN_LOCK_UNTIL')`: full catalog scans run on Local Windows PC (`scripts/local_scan.py`), while Vercel `/api/cron/fast` runs `RepricerService` + expiry guard in `< 15s`.
 5. Respect `SystemSetting(key='PANIC_STOP')`.
 
@@ -320,14 +320,16 @@ class PlatiAnalyzer:
         self,
         httpx_client: httpx.AsyncClient,
         *,
-        search_rows: int = 500,
-        max_detail_fetches: int = 10,
+        search_rows: int = 80,
+        max_detail_fetches: int = 12,
+        early_exit_target: int = 5,
+        prehydrate_limit: int = 24,
         top_n: int = 5,
-        early_exit_target: int = 3,
-        max_concurrency: int = 4,
-        min_delay_s: float = 0.2,
-        max_retries: int = 3,
+        max_concurrency: int = 3,
+        min_delay_s: float = 0.25,
+        max_retries: int = 2,
         base_backoff_s: float = 0.5,
+        timeout_s: float = 10.0,
     ) -> None: ...
 
     async def find_key_competitors(
@@ -337,23 +339,31 @@ class PlatiAnalyzer:
         edition: Optional[str] = None,
         category_id: Optional[int] = None,
         limit: Optional[int] = None,
+        match_edition: bool = True,
     ) -> list[CompetitorListing]:
         """
-        Current live implementation (pending Option C upgrade per RESEARCH_SEARCH_ENGINE.md):
-        Search Plati/Digiseller via:
-            GET https://plati.io/api/search.ashx?query=...&currency=USD&pagesize=500&order=price&pagenum=1&response=json
-        Hydrate top candidates via:
-            GET https://api.digiseller.ru/api/products/{product_id}/data?currency=USD&lang=en-US
-
-        Filters:
-          - Keep genuine 25-digit Xbox digital keys matching target game & edition (region/VPN keys currently allowed)
-          - Reject account activation/login, rent, shared, home, offline, P1/P2/P3, DLC/subscriptions, wrong editions, own seller_id
-        Returns top N sorted by price_usd ASC.
-
-        Note: See RESEARCH_SEARCH_ENGINE.md for documented gaps (pagesize/sort behavior,
-        _STRICT_DESC_REJECT_RE '\\bshared\\b', options-only account traps, and early_exit_target=3)
-        and the Option C migration blueprint.
+        Option C Hybrid discovery & verification (RESEARCH_SEARCH_ENGINE.md):
+          1. GET https://plati.market/api/suggest.ashx -> /games/product/{id_cb} ->
+             GET /asp/block_goods_category_2.asp?sort=price&curr=USD (Xbox Code facets)
+          2. Parallel GET https://api.digiseller.com/api/cataloguer/front/products
+             (attributes[]=37799-80935, sortBy=price-asc)
+          3. Batch pre-hydrate via 1 POST https://api.digiseller.ru/api/products/list2
+          4. Pace-hydrate survivors via GET /api/products/{id}/data (retval=5 retry)
+             inspecting options, negation-safe platforms, DLC/add-on markers, and prices.default.USD.
+        Returns top N sorted by (price_usd, -max(0, sales_count)).
         """
+        ...
+
+    async def refresh_cached_competitors(
+        self,
+        game_title: str,
+        *,
+        edition: Optional[str],
+        cache_payload: dict[str, Any],
+        prefetched_list2: Optional[dict[int, dict[str, Any]]] = None,
+        limit: int = 5,
+    ) -> tuple[list[CompetitorListing], dict[str, Any]]:
+        """Fast Vercel Repricer path reusing shared list2 batch + lightweight cached facet/cataloguer check."""
         ...
 
 
@@ -460,16 +470,16 @@ class RepricerService:
         """
         Run competitive repricing for tracked active DigisellerListing rows.
         Executed every ~5m on Vercel (/api/cron/fast) or locally via /reprice.
-        Planned optimization in RESEARCH_SEARCH_ENGINE.md: consume
-        SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}') populated by Local PC
-        scripts/local_scan.py to keep Vercel cycle latency < 15s.
+        Reads SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}') populated by
+        scripts/local_scan.py / /check / /auto_sync, runs ONE shared POST /api/products/list2
+        call + lightweight cached facet undercut checks in < 10s, and refreshes the cache.
         """
         ...
 
 # scripts/local_scan.py — Local Windows PC CLI runner
 # Runs full-catalog Xbox US scan (default max_games=100, min_list_price=$14.99,
-# TopPaid+Deals up to 400 items) against Supabase PostgreSQL and pushes
-# Deal Cards directly to Telegram without starting a polling bot.
+# search_rows=80, TopPaid+Deals up to 400 items) against Supabase PostgreSQL, populates
+# PLATI_COMP_CACHE:{xbox_product_id}, and pushes Deal Cards directly without bot polling.
 ```
 
 ### 3.3 DB Interactions (Module A)
@@ -695,10 +705,10 @@ class DigisellerClient:
 
 ### 5.1 Responsibilities
 
-1. Expose 20 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
+1. Expose 22 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
 2. Send rich Deal Cards (`deal_cards.py`) with Top-3 Plati competitor ladder (`format_competitor_ladder`), 2-step Draft Preview & Edit workflow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`), and listing pause controls (`pause_listings_from_alerts`).
 3. Manage MS accounts (`/add_acc` with manual/skip 2FA & direct proxy callbacks `add_acc_skip:totp_secret|proxy_url`, `/import_accs`, `/accounts`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`).
-4. Control scanning, diagnostics, repricing, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/sync_listings`, `/auto_sync`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`).
+4. Control scanning, diagnostics, repricing, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/sync_listings`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`).
 5. Dispatch Assisted Manual Fulfillment Cards and reprice/stop-loss alerts to `TELEGRAM_ADMIN_ID`.
 
 ### 5.2 Command Contracts (`ADMIN_COMMANDS` — `aiogram` 3.x)
@@ -713,9 +723,10 @@ All commands and callbacks are gated to `settings.TELEGRAM_ADMIN_ID`:
 | `/refill_plan`, `/retire_acc` | Gift-card top-up recommendations & safe account retirement |
 | `/add_steam_keys` | Bulk import bonus Steam keys into `SteamBonusKey` |
 | `/scan` | Acquires `SCAN_LOCK_UNTIL` DB lease. When `VERCEL=1`, blocks heavy scan to avoid 60s timeout and instructs admin to run `python scripts/local_scan.py` locally |
-| `/check <game>` | On-demand single-game lookup via `search_xbox_product_by_title()` + Plati competitor check & profitability breakdown |
+| `/check <game>` | On-demand single-game lookup via `search_xbox_product_by_title()` (with Russian edition normalization) + Plati Option C competitor check, `PLATI_COMP_CACHE` update & profitability breakdown |
 | `/listings`, `/sync_listings`, `/reprice` | View tracked `DigisellerListing` rows, sync from Digiseller seller goods, trigger immediate `RepricerService.run_reprice_cycle()` |
-| `/auto_sync` | Partner-safe opt-in sync: scans unlisted Digiseller seller goods (excluding `AUTO_SYNC_IGNORED:{pid}`) with `[Track & Reprice]` (`autosync_track`), `[Ignore]` (`autosync_ignore`), `[Review]` (`autosync_review`) inline callbacks |
+| `/auto_sync` | Partner-safe opt-in sync: scans unlisted Digiseller seller goods (excluding `AUTO_SYNC_IGNORED:{pid}`) with `[Track & Reprice]` (`autosync_track`), `[Ignore]` (`autosync_ignore` + inline `[↩️ Undo]` `autosync_unignore:`), `[Review]` (`autosync_review`), and `[🔗 ربط يدوي بـ Xbox ID]` (`autosync_manual:` FSM pre-order / US cost linking) |
+| `/unignore <id...>`, `/ignore_partner <id...>` | Remove `AUTO_SYNC_IGNORED:{id}` rows or bulk-ignore partner listing IDs (also setting `DigisellerListing.is_active=False` if previously tracked) |
 | `/panic_stop`, `/resume`, `/cancel` | Toggle `SystemSetting(key='PANIC_STOP')` (`true`/`false`), cancel active FSM dialog |
 
 ### 5.3 Deal Cards & Draft Preview Flow (`deal_cards.py`)
