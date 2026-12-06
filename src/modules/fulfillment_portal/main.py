@@ -1,7 +1,7 @@
 """
 src/modules/fulfillment_portal/main.py
 ======================================
-FastAPI app factory for Module D (Buyer Fulfillment & Review-Bonus Portal).
+FastAPI app factory for Module D (Buyer Fulfillment & Complimentary Bonus Portal).
 """
 
 from __future__ import annotations

@@ -63,6 +63,7 @@ from src.modules.market_scanner.repricer import (
     LISTING_FLOOR_PREFIX,
     RepricerService,
     build_reprice_alert_keyboard,
+    calculate_breakeven_sell_price,
     format_reprice_summary,
     listing_floor_key,
     parse_listing_floor,
@@ -2444,6 +2445,11 @@ async def cmd_listings(
             min_profit_usd=min_profit,
             total_fee_pct=total_fee,
         )
+        breakeven_floor = calculate_breakeven_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            total_fee_pct=total_fee,
+        )
         custom_floor = custom_floors.get(listing.digiseller_product_id)
         net_profit = calculate_net_profit(
             sell_price_usd=curr_price,
@@ -2452,9 +2458,16 @@ async def cmd_listings(
             total_fee_pct=total_fee,
         )
         if custom_floor is not None:
-            floor_display = f"${custom_floor:.2f} (Custom; Auto: ${auto_floor:.2f})"
-            if curr_price < custom_floor:
-                status_label = f"🛑 BELOW CUSTOM FLOOR (<${custom_floor:.2f})"
+            effective_floor = max(custom_floor, breakeven_floor)
+            if custom_floor < breakeven_floor:
+                floor_display = (
+                    f"${effective_floor:.2f} (Breakeven Guard over ${custom_floor:.2f}; "
+                    f"Auto: ${auto_floor:.2f})"
+                )
+            else:
+                floor_display = f"${custom_floor:.2f} (Custom; Auto: ${auto_floor:.2f})"
+            if curr_price < effective_floor:
+                status_label = f"🛑 BELOW CUSTOM FLOOR (<${effective_floor:.2f})"
             elif net_profit < min_profit:
                 status_label = f"🟢 OK (Custom Floor; profit ${net_profit:.2f})"
             else:
@@ -2567,7 +2580,11 @@ async def cmd_set_floor(
         ).all()
 
         auto_floor: Optional[Decimal] = None
+        breakeven_floor: Optional[Decimal] = None
         expected_profit: Optional[Decimal] = None
+        net_cost_usd: Optional[Decimal] = None
+        eff_rate_used: Optional[Decimal] = None
+        xbox_cost_usd: Optional[Decimal] = None
         game_label = f"#{digi_pid}"
         if row is not None:
             _listing, game = row
@@ -2577,21 +2594,29 @@ async def cmd_set_floor(
                 if game.is_on_sale and game.us_sale_price_usd is not None
                 else game.us_list_price_usd
             )
-            xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            eff_rate = compute_effective_funding_rate(
-                accounts, xbox_cost, default_rate=default_rate
+            xbox_cost_usd = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            eff_rate_used = compute_effective_funding_rate(
+                accounts, xbox_cost_usd, default_rate=default_rate
+            )
+            net_cost_usd = (xbox_cost_usd * eff_rate_used).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            breakeven_floor = calculate_breakeven_sell_price(
+                xbox_us_price_usd=xbox_cost_usd,
+                funding_rate=eff_rate_used,
+                total_fee_pct=settings.total_fee_decimal,
             )
             auto_floor = calculate_min_sell_price(
-                xbox_us_price_usd=xbox_cost,
-                funding_rate=eff_rate,
+                xbox_us_price_usd=xbox_cost_usd,
+                funding_rate=eff_rate_used,
                 min_profit_usd=settings.min_net_profit_decimal,
                 total_fee_pct=settings.total_fee_decimal,
             )
             if custom_floor is not None:
                 expected_profit = calculate_net_profit(
                     sell_price_usd=custom_floor,
-                    xbox_us_price_usd=xbox_cost,
-                    funding_rate=eff_rate,
+                    xbox_us_price_usd=xbox_cost_usd,
+                    funding_rate=eff_rate_used,
                     total_fee_pct=settings.total_fee_decimal,
                 )
 
@@ -2619,6 +2644,29 @@ async def cmd_set_floor(
             await message.answer("\n".join(lines))
             return
 
+        if row is None or breakeven_floor is None:
+            await message.answer(
+                f"❌ Listing #{digi_pid} is not tracked in DigisellerListing.\n"
+                "Cannot verify Xbox US cost / mathematical breakeven floor without a linked game.\n"
+                "Run /auto_sync or /sync_listings first.\n"
+                f"الإعلان #{digi_pid} غير مربوط حالياً — لا يمكن التحقق من سعر التعادل."
+            )
+            return
+
+        if custom_floor < breakeven_floor:
+            rate_str = f"{eff_rate_used:.4f}".rstrip("0").rstrip(".") if eff_rate_used is not None else "?"
+            await message.answer(
+                f"🛑 Rejected: Custom floor ${custom_floor:.2f} is below mathematical breakeven!\n"
+                f"تم الرفض: الحد المطلوب (${custom_floor:.2f}) أقل من سعر التعادل (${breakeven_floor:.2f}).\n\n"
+                f"• Listing: {game_label}\n"
+                f"• Xbox US Cost: ${xbox_cost_usd:.2f} × Rate {rate_str} = Net Cost ${net_cost_usd:.2f}\n"
+                f"• Mathematical Breakeven Floor: ${breakeven_floor:.2f}\n"
+                f"• Auto Floor (${settings.min_net_profit_decimal:.2f} min profit): ${auto_floor:.2f}\n"
+                f"• Expected Profit at ${custom_floor:.2f}: ${expected_profit:.2f}\n"
+                f"👉 Set a floor >= ${breakeven_floor:.2f} or reset with /set_floor {digi_pid} auto."
+            )
+            return
+
         await upsert_system_setting(session, key, f"{custom_floor:.2f}")
         await session.flush()
 
@@ -2626,19 +2674,12 @@ async def cmd_set_floor(
         "🛡️ Custom Stop-Loss Floor Updated | تم تحديث حد الخسارة المخصص",
         f"• Listing: {game_label}",
         f"• Custom Hard Floor: ${custom_floor:.2f} (SystemSetting['{key}'] = {custom_floor:.2f})",
+        f"• Mathematical Breakeven Floor: ${breakeven_floor:.2f}",
     ]
     if auto_floor is not None:
         lines.append(f"• Overridden Auto Floor: ${auto_floor:.2f}")
     if expected_profit is not None:
         lines.append(f"• Expected Net Profit at Floor: ${expected_profit:.2f}")
-        if expected_profit < Decimal("0.00"):
-            lines.append(
-                "⚠️ Warning: Selling at this custom floor yields negative net profit!"
-            )
-    if row is None:
-        lines.append(
-            f"• ⚠️ Note: Listing #{digi_pid} is not currently tracked in DigisellerListing."
-        )
     lines.append("• Run /reprice or wait for the next cron cycle to apply.")
     await message.answer("\n".join(lines))
 

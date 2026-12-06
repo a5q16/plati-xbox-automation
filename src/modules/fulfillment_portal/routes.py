@@ -1,7 +1,7 @@
 """
 src/modules/fulfillment_portal/routes.py
 ========================================
-FastAPI routes for Module D (Buyer Fulfillment & Review-Bonus Portal).
+FastAPI routes for Module D (Buyer Fulfillment & Complimentary Bonus Portal).
 
 Endpoints:
   - GET  /health
@@ -9,7 +9,7 @@ Endpoints:
   - GET  /bonus                  (redirects or renders the same bilingual portal view)
   - GET  /api/order-status       (verifies unique_code, idempotent Order creation,
                                   dispatches assisted fulfillment or returns delivered key)
-  - POST /api/claim-bonus        (verifies positive Digiseller review & assigns 1 Steam key)
+  - POST /api/claim-bonus        (idempotently assigns 1 complimentary Steam bonus key)
   - POST /api/telegram/webhook   (Telegram Bot webhook protected by CRON_SECRET)
   - GET  /api/setup-webhook      (Registers Telegram webhook URL on bot)
   - GET  /api/cron/fast          (Expiry Guard + Repricer + ChatRedirect + 24h Quota Reset + Low-Balance Guard)
@@ -349,7 +349,7 @@ async def bonus_page(
     request: Request,
     uniquecode: Optional[str] = Query(default=None, max_length=128),
 ) -> HTMLResponse:
-    """Serve the bilingual portal page for review-bonus claims."""
+    """Serve the bilingual portal page for complimentary bonus claims."""
     return await redeem_page(request=request, uniquecode=uniquecode)
 
 
@@ -492,8 +492,9 @@ async def claim_bonus(
     body: ClaimBonusRequest,
 ) -> JSONResponse:
     """
-    Verify positive buyer review and idempotently assign one ``SteamBonusKey``.
-    Strict 1-key-per-order guarantee enforced via DB lock + FK.
+    Idempotently assign one complimentary ``SteamBonusKey`` for a delivered order.
+    Strict 1-key-per-order guarantee enforced via DB lock + FK, with zero
+    review-gating or rating conditions.
     """
     code = body.uniquecode.strip()
     if not code:
@@ -532,7 +533,7 @@ async def claim_bonus(
                     "status": "order_not_delivered",
                     "detail": f"Order status is '{order.status}'; must be 'delivered' before claiming bonus.",
                     "message_ru": "Бонус доступен только после выдачи основного ключа Xbox.",
-                    "message_en": "The review bonus can only be claimed after your Xbox key is delivered.",
+                    "message_en": "The bonus gift can only be claimed after your Xbox key is delivered.",
                 },
             )
 
@@ -551,71 +552,6 @@ async def claim_bonus(
                     },
                 )
 
-        invoice_id = order.invoice_id
-        digiseller_pid = order.digiseller_product_id
-        already_verified = bool(order.review_verified)
-
-    if not already_verified:
-        async with _resolve_digiseller_client(request, sf) as client:
-            try:
-                is_positive = await client.check_positive_review(
-                    invoice_id=invoice_id,
-                    product_id=digiseller_pid,
-                )
-            except DigisellerAPIError as exc:
-                logger.error("check_positive_review failed for invoice={}: {}", invoice_id, exc)
-                return JSONResponse(
-                    status_code=502,
-                    content={
-                        "status": "upstream_error",
-                        "detail": str(exc),
-                        "message_ru": "Не удалось проверить отзыв на Digiseller. Попробуйте чуть позже.",
-                        "message_en": "Unable to verify review with Digiseller right now. Please try again shortly.",
-                    },
-                )
-
-        if not is_positive:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "review_required",
-                    "verified": False,
-                    "message_ru": (
-                        "Положительный отзыв по вашему заказу пока не обнаружен. "
-                        "Пожалуйста, оставьте положительный отзыв на Oplata.info / Plati.market "
-                        "и нажмите кнопку проверки снова."
-                    ),
-                    "message_en": (
-                        "No positive review detected for this order yet. "
-                        "Please leave a positive review on Oplata.info / Plati.market first, "
-                        "then click Verify & Claim again."
-                    ),
-                },
-            )
-
-    async with sf() as session:
-        order = await session.scalar(
-            select(Order).where(Order.unique_code == code).with_for_update()
-        )
-        if order is None:
-            return JSONResponse(status_code=404, content={"status": "order_not_found"})
-
-        # Double-check inside lock in case of concurrent claim requests
-        if order.bonus_steam_key_id is not None:
-            existing_bonus = await session.get(SteamBonusKey, order.bonus_steam_key_id)
-            if existing_bonus is not None:
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "status": "claimed",
-                        "already_claimed": True,
-                        "bonus_key": existing_bonus.key_value,
-                        "message_ru": "Бонусный Steam-ключ уже выдан для этого заказа:",
-                        "message_en": "Bonus Steam key already claimed for this order:",
-                    },
-                )
-
-        order.review_verified = True
         bonus_key = await session.scalar(
             select(SteamBonusKey)
             .where(SteamBonusKey.is_used.is_(False))
@@ -630,8 +566,8 @@ async def claim_bonus(
                 status_code=503,
                 content={
                     "status": "out_of_stock",
-                    "message_ru": "Отзыв подтверждён, но бонусные Steam-ключи временно закончились. Напишите нам в чат заказа!",
-                    "message_en": "Review verified, but bonus Steam keys are temporarily out of stock. Please message us in order chat!",
+                    "message_ru": "Бонусные Steam-ключи временно закончились. Напишите нам в чат заказа!",
+                    "message_en": "Bonus Steam keys are temporarily out of stock. Please message us in order chat!",
                 },
             )
 
@@ -646,8 +582,8 @@ async def claim_bonus(
                 "status": "claimed",
                 "already_claimed": False,
                 "bonus_key": bonus_key.key_value,
-                "message_ru": "Спасибо за положительный отзыв! Ваш бонусный Steam-ключ:",
-                "message_en": "Thank you for your positive review! Your bonus Steam key:",
+                "message_ru": "Спасибо за покупку! Будем рады вашему честному отзыву. Ваш бонусный Steam-ключ:",
+                "message_en": "Thank you for your purchase! We appreciate your honest review. Your bonus Steam key:",
             },
         )
 
@@ -849,6 +785,7 @@ async def cron_fast(
                 "checked_count": rep.checked_count,
                 "updated_count": rep.updated_count,
                 "stop_loss_count": rep.stop_loss_count,
+                "notification_suppressed": rep.notification_suppressed,
                 "errors": list(rep.errors),
             }
         except Exception as exc:

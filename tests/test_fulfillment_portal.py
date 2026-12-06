@@ -252,6 +252,9 @@ async def test_redeem_html_bilingual_and_never_leaks_key_in_source(
         assert "Русский" in html_body and "English" in html_body
         assert "/api/order-status" in html_body
         assert "/api/claim-bonus" in html_body
+        assert "положительный отзыв" not in html_body.lower()
+        assert "positive review" not in html_body.lower()
+        assert "honest review" in html_body.lower()
         assert secret_xbox_key not in html_body
         assert secret_bonus_key not in html_body
 
@@ -369,11 +372,11 @@ async def test_api_order_status_dry_run_returns_simulated_delivered_state(
 
 
 # ------------------------------------------------------------------ #
-#  3. /api/claim-bonus Strict 1-Key-Per-Order & Review Verification    #
+#  3. /api/claim-bonus Strict 1-Key-Per-Order (No Review Gating)      #
 # ------------------------------------------------------------------ #
 
 
-async def test_claim_bonus_requires_positive_review_and_is_idempotent(
+async def test_claim_bonus_without_review_gating_and_is_idempotent(
     db_setup, configured_settings: bytes
 ):
     await _seed_catalog_and_account(db_setup, configured_settings)
@@ -381,6 +384,14 @@ async def test_claim_bonus_requires_positive_review_and_is_idempotent(
     async with db_setup() as session:
         session.add_all(
             [
+                Order(
+                    invoice_id="INV-BON-UNPAID",
+                    unique_code="UNDELIVEREDCODE1",
+                    digiseller_product_id=777001,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    status=OrderStatus.processing.value,
+                ),
                 Order(
                     invoice_id="INV-BON-1",
                     unique_code="BONUSTESTCODE123",
@@ -395,48 +406,47 @@ async def test_claim_bonus_requires_positive_review_and_is_idempotent(
             ]
         )
 
-    review_state = {"positive": False}
     digiseller = MagicMock()
     digiseller.check_positive_review = AsyncMock(
-        side_effect=lambda **_kw: review_state["positive"]
+        side_effect=AssertionError("check_positive_review must not be called")
     )
 
     app = create_app(session_factory=db_setup, digiseller_client=digiseller)
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app), base_url="http://testserver"
     ) as client:
-        # 1. Unreviewed order rejected with RU/EN instructions, no Steam key consumed
-        r1 = await client.post("/api/claim-bonus", json={"uniquecode": "BONUSTESTCODE123"})
-        assert r1.status_code == 409
-        d1 = r1.json()
-        assert d1["status"] == "review_required"
-        assert "Oplata.info" in d1["message_ru"] and "Oplata.info" in d1["message_en"]
+        # 1. Undelivered order cannot claim a bonus key yet
+        r0 = await client.post("/api/claim-bonus", json={"uniquecode": "UNDELIVEREDCODE1"})
+        assert r0.status_code == 409
+        assert r0.json()["status"] == "order_not_delivered"
 
-        # 2. Once positive review exists, assigns exactly 1 unused SteamBonusKey
-        review_state["positive"] = True
+        # 2. Delivered order immediately claims exactly 1 unused SteamBonusKey with NO review gating
+        r1 = await client.post("/api/claim-bonus", json={"uniquecode": "BONUSTESTCODE123"})
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["status"] == "claimed"
+        assert d1["already_claimed"] is False
+        assert d1["bonus_key"] == "STEAM-11111-AAAAA"
+        assert "honest review" in d1["message_en"].lower()
+        assert "positive review" not in d1["message_en"].lower()
+        assert "положительный отзыв" not in d1["message_ru"].lower()
+
+        # 3. Repeat request returns the exact same Steam key idempotently
         r2 = await client.post("/api/claim-bonus", json={"uniquecode": "BONUSTESTCODE123"})
         assert r2.status_code == 200
         d2 = r2.json()
         assert d2["status"] == "claimed"
-        assert d2["already_claimed"] is False
+        assert d2["already_claimed"] is True
         assert d2["bonus_key"] == "STEAM-11111-AAAAA"
 
-        # 3. Repeat request returns the exact same Steam key idempotently
-        r3 = await client.post("/api/claim-bonus", json={"uniquecode": "BONUSTESTCODE123"})
-        assert r3.status_code == 200
-        d3 = r3.json()
-        assert d3["status"] == "claimed"
-        assert d3["already_claimed"] is True
-        assert d3["bonus_key"] == "STEAM-11111-AAAAA"
-
-    assert digiseller.check_positive_review.await_count == 2  # skipped on repeat claim
+    digiseller.check_positive_review.assert_not_awaited()
 
     async with db_setup() as session:
         keys = (
             await session.scalars(select(SteamBonusKey).order_by(SteamBonusKey.id.asc()))
         ).all()
         assert keys[0].is_used is True
-        assert keys[0].assigned_order_id == 1
+        assert keys[0].assigned_order_id == 2
         assert keys[1].is_used is False
         assert keys[1].assigned_order_id is None
 

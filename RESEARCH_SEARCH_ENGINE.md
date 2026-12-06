@@ -1,9 +1,9 @@
 # RESEARCH_SEARCH_ENGINE.md — Plati.market Search Forensics & Architecture Blueprint
 
-> **Status:** `IMPLEMENTED` (Option C Phases 1–3, Russian Title Matching & `/auto_sync` Undo/Manual Link implemented; verified with `214 passed` pytest suite + 4/4 live reference game & fast-cache benchmarks; `src/core/pricing.py` & `src/db/models.py` untouched)  
-> **Date:** 2026-12-02  
+> **Status:** `IMPLEMENTED` (Option C Phases 1–3, Russian Title Matching, `/auto_sync` Undo/Manual Link, Repricer Deduplication & `/set_floor` Safe Breakeven Guard implemented; verified with `220 passed` pytest suite + 4/4 live reference game & fast-cache benchmarks; `src/core/pricing.py` & `src/db/models.py` untouched)  
+> **Date:** 2026-12-06  
 > **Scope:** Module A (`src/modules/market_scanner/plati_analyzer.py`, `_editions.py`, `xbox_catalog.py`, `scanner_service.py`, `repricer.py`, `scripts/local_scan.py`) & Module C (`src/modules/telegram_bot/handlers.py`, `bot.py`)  
-> **Hard Constraints:** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED** (zero DB schema migration). Heavy Market Scanner runs exclusively on the owner's local Windows PC; Telegram Webhook, Fulfillment Portal, and `/api/cron/fast` Repricer run on **Vercel + Supabase PostgreSQL**.
+> **Hard Constraints & Roadmap:** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED** during Phase 1 (`Operational Baseline & Compliance Cleanup`). Heavy Market Scanner runs on the owner's local Windows PC; Telegram Webhook, Fulfillment Portal, and `/api/cron/fast` Repricer run on **Vercel + Supabase PostgreSQL**. Phase 1 `--probe-plati-api` findings (`api.digiseller.com/api/cataloguer/front/products?sortBy=popular`, `plati.market/feed_games.yml`, `api.digiseller.ru/api/reviews`, `api.digiseller.ru/api/seller-goods`) extend this Option C architecture directly into the Phase 3 Winner Finder (see [PROGRESS.md](PROGRESS.md)).
 
 ---
 

@@ -319,9 +319,9 @@
     </section>
 
     <section id="bonus-card" class="card bonus-card hidden">
-      <h2 id="bonus-title" style="margin: 0 0 8px; font-size: 1.18rem;">🎁 Бонус за положительный отзыв</h2>
+      <h2 id="bonus-title" style="margin: 0 0 8px; font-size: 1.18rem;">🎁 Подарок к заказу — бонусный ключ Steam</h2>
       <p id="bonus-desc" class="subtitle" style="margin-bottom: 14px;">
-        Оставьте положительный отзыв о покупке на Oplata.info / Plati.market и получите бесплатный бонусный ключ Steam!
+        В благодарность за покупку получите бесплатный бонусный ключ Steam! Будем рады вашему честному отзыву на Oplata.info / Plati.market.
       </p>
       <button id="btn-claim-bonus" class="btn btn-primary" type="button" onclick="claimBonus()">
         Получить бонус Steam
@@ -361,10 +361,10 @@
         ],
         copy: "Копировать",
         copied: "Скопировано!",
-        bonusTitle: "🎁 Бонус за положительный отзыв",
-        bonusDesc: "Оставьте положительный отзыв на Oplata.info / Plati.market, затем нажмите кнопку ниже для мгновенного получения бонусного Steam-ключа.",
-        bonusBtn: "Проверить отзыв и получить Steam-ключ",
-        bonusSuccess: "Спасибо за отзыв! Ваш бонусный Steam-ключ:"
+        bonusTitle: "🎁 Подарок к заказу — бонусный Steam-ключ",
+        bonusDesc: "В благодарность за покупку вы можете получить бесплатный бонусный Steam-ключ. Будем рады вашему честному отзыву на Oplata.info / Plati.market!",
+        bonusBtn: "Получить бонусный Steam-ключ",
+        bonusSuccess: "Спасибо за покупку! Ваш бонусный Steam-ключ:"
       },
       en: {
         pageTitle: "Xbox (US) Digital Key Fulfillment Portal",
@@ -383,10 +383,10 @@
         ],
         copy: "Copy",
         copied: "Copied!",
-        bonusTitle: "🎁 Free Steam Key for Positive Review",
-        bonusDesc: "Leave a positive review on Oplata.info / Plati.market, then click below to verify and claim your free bonus Steam key.",
-        bonusBtn: "Verify Review & Claim Steam Key",
-        bonusSuccess: "Thank you for your positive review! Your bonus Steam key:"
+        bonusTitle: "🎁 Complimentary Bonus Steam Key",
+        bonusDesc: "As a thank-you for your purchase, claim a free bonus Steam key below. We would appreciate your honest review on Oplata.info / Plati.market!",
+        bonusBtn: "Claim Bonus Steam Key",
+        bonusSuccess: "Thank you for your purchase! Your bonus Steam key:"
       }
     };
 
@@ -537,8 +537,8 @@
         } else {
           fb.className = "status-box status-processing";
           fb.textContent = currentLang === "ru"
-            ? (data.message_ru || data.detail || "Отзыв пока не подтверждён.")
-            : (data.message_en || data.detail || "Review not verified yet.");
+            ? (data.message_ru || data.detail || "Не удалось выдать бонусный ключ.")
+            : (data.message_en || data.detail || "Unable to claim bonus key.");
           fb.classList.remove("hidden");
         }
       } catch (_err) {

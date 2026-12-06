@@ -2,7 +2,7 @@
 src/main.py
 ===========
 Unified async platform runner launching:
-  1. FastAPI Fulfillment & Review-Bonus Portal (uvicorn)
+  1. FastAPI Fulfillment & Complimentary Bonus Portal (uvicorn)
   2. aiogram Telegram Admin Bot (long polling)
   3. BotScheduler (30m scan & expiry guard, hourly quota/balance guard,
      and 2m Digiseller sales chat redirect worker)

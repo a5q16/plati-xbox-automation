@@ -31,9 +31,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from scripts.verify_system import (
     check_crypto_roundtrip,
     check_database_counts,
+    check_database_dialect,
     check_digiseller_auth_and_perms,
+    check_dry_run_mutation_guard,
     check_env_keys,
     check_portal_health,
+    detect_database_dialect,
+    fetch_database_snapshot,
+    get_git_baseline,
+    probe_plati_api_endpoints,
 )
 from src.core.config import settings
 from src.core.crypto import encrypt
@@ -779,6 +785,161 @@ async def test_verify_system_diagnostic_checks(tmp_path, db_setup, configured_se
         )
         assert health_res.passed is True
         assert "200 OK" in health_res.detail
+
+
+async def test_verify_system_baseline_report_dialect_guard_and_plati_probe(
+    tmp_path, configured_settings, monkeypatch
+):
+    # 1. Git baseline check returns non-empty commit hash & branch
+    git_info = get_git_baseline()
+    assert git_info["branch"]
+    assert git_info["commit_hash"]
+
+    # 2. Dialect check FAILS on sqlite with Supabase remediation & PASSES on postgres (masking password)
+    assert detect_database_dialect("sqlite+aiosqlite:///./plati.db") == "sqlite"
+    assert detect_database_dialect("postgresql://user:pass@host:6543/postgres") == "postgresql"
+
+    sqlite_env = tmp_path / ".sqlite.env"
+    sqlite_env.write_text(
+        "DATABASE_URL=sqlite+aiosqlite:///./plati_arbitrage.db\n",
+        encoding="utf-8",
+    )
+    sqlite_res = check_database_dialect(dotenv_path=sqlite_env)
+    assert sqlite_res.passed is False
+    assert "sqlite" in sqlite_res.detail
+    assert "Supabase PostgreSQL" in sqlite_res.detail
+
+    pg_res = check_database_dialect(
+        database_url="postgresql://postgres.ref:SuperSecretPass123@aws-0-eu.pooler.supabase.com:6543/postgres"
+    )
+    assert pg_res.passed is True
+    assert "postgresql" in pg_res.detail
+    assert "SuperSecretPass123" not in pg_res.detail
+
+    # 3. DRY_RUN mutation guard verification blocks Digiseller mutations (even if DRY_RUN=False initially)
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    guard_res = await check_dry_run_mutation_guard()
+    assert guard_res.passed is True
+    assert "0 HTTP calls" in guard_res.detail
+    assert settings.DRY_RUN is False  # Restored cleanly!
+
+    # 4. Snapshot reads active MSAccount min/max funding rates, active listings, ignored partners & PANIC_STOP
+    db_file = tmp_path / "snap.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    async with maker() as session:
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NSNAP000001",
+                    title="Snap Game",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=29.99,
+                    is_on_sale=True,
+                ),
+                MSAccount(
+                    email="a1@outlook.com",
+                    encrypted_password=encrypt("pw1", configured_settings),
+                    encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                    proxy_url="direct://a1@outlook.com",
+                    balance_usd=100.0,
+                    funding_rate=0.78,
+                    status="active",
+                ),
+                MSAccount(
+                    email="a2@outlook.com",
+                    encrypted_password=encrypt("pw2", configured_settings),
+                    encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                    proxy_url="direct://a2@outlook.com",
+                    balance_usd=100.0,
+                    funding_rate=0.84,
+                    status="active",
+                ),
+                MSAccount(
+                    email="a3@outlook.com",
+                    encrypted_password=encrypt("pw3", configured_settings),
+                    encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                    proxy_url="direct://a3@outlook.com",
+                    balance_usd=0.0,
+                    funding_rate=0.90,
+                    status="disabled",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=111001,
+                    xbox_product_id="9NSNAP000001",
+                    current_price_usd=39.99,
+                    is_active=True,
+                ),
+                SystemSetting(key="AUTO_SYNC_IGNORED:999001", value="true"),
+                SystemSetting(key="AUTO_SYNC_IGNORED:999002", value="true"),
+                SystemSetting(key="PANIC_STOP", value="true"),
+            ]
+        )
+        await session.commit()
+    await engine.dispose()
+
+    snap = await fetch_database_snapshot(db_url)
+    assert snap["ms_total"] == 3
+    assert snap["ms_active"] == 2
+    assert snap["min_rate"] == pytest.approx(0.78)
+    assert snap["max_rate"] == pytest.approx(0.84)
+    assert snap["listings_total"] == 1
+    assert snap["listings_active"] == 1
+    assert snap["ignored_partners"] == 2
+    assert snap["panic_stop"] is True
+
+    # 5. --probe-plati-api mock transport distinguishes usable JSON/XML vs guid_agent-gated XML
+    def probe_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/?lang=en-US" in url_str:
+            return httpx.Response(200, text="<html><title>API</title></html>")
+        if "sections.asp" in url_str or "/goods.asp" in url_str or "responses.asp" in url_str or "seller_info.asp" in url_str:
+            return httpx.Response(
+                200,
+                text='<?xml version="1.0" encoding="utf-8"?><digiseller.response><retval>-1</retval><retdesc>guid_agent required</retdesc></digiseller.response>',
+            )
+        if "seller_goods.asp" in url_str:
+            return httpx.Response(
+                200,
+                text='<?xml version="1.0" encoding="utf-8"?><digiseller.response><retval>0</retval><cnt_goods>9</cnt_goods></digiseller.response>',
+            )
+        if "suggest.ashx" in url_str:
+            return httpx.Response(200, json=[{"name": "Elden Ring"}])
+        if "search.ashx" in url_str:
+            return httpx.Response(200, json={"Pagenum": 1, "items": [{"id": 1}]})
+        if "cataloguer/front/categories" in url_str:
+            return httpx.Response(200, json={"retval": 0, "content": [{"category_id": 33177}]})
+        if "cataloguer/front/products" in url_str:
+            return httpx.Response(200, json={"retval": 0, "content": {"total_count": 27315, "items": []}})
+        if "/api/reviews" in url_str:
+            return httpx.Response(200, json={"retval": 0, "totalItems": 137, "review": []})
+        if "feed_games.yml" in url_str:
+            return httpx.Response(200, text='<?xml version="1.0"?><yml_catalog></yml_catalog>')
+        if "/api/apilogin" in url_str:
+            return httpx.Response(200, json={"retval": 0, "token": "PROBE_TOK"})
+        if "/api/seller-goods" in url_str:
+            return httpx.Response(200, json={"retval": 0, "cnt_goods": 11, "rows": []})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(probe_handler)) as http:
+        probes = await probe_plati_api_endpoints(
+            http_client=http,
+            seller_id=1460977,
+            api_key="SECRETKEY",
+            digiseller_base_url="https://api.digiseller.ru",
+        )
+
+    by_name = {p.name: p for p in probes}
+    assert by_name["plati_xml_seller_items"].usable is True
+    assert by_name["plati_xml_categories"].usable is False
+    assert "guid_agent" in by_name["plati_xml_categories"].detail
+    assert by_name["digiseller_cataloguer_pop"].usable is True
+    assert by_name["digiseller_reviews_json"].usable is True
+    assert by_name["plati_yml_games_feed"].usable is True
+    assert by_name["digiseller_seller_goods_json"].usable is True
 
 
 # ------------------------------------------------------------------ #
@@ -2149,11 +2310,18 @@ async def test_set_floor_command_overrides_stop_loss_and_displays_in_listings(
     db_setup, configured_settings, monkeypatch
 ):
     """
-    Verify Live Issue #4 (/set_floor <pid> <price|auto>):
-      - /set_floor 6420751 83.50 persists SystemSetting('LISTING_FLOOR:6420751')='83.50'.
-      - RepricerService uses 83.50 as the hard stop-loss floor (overriding the higher
-        automatic $3.50-profit floor), allowing undercutting xboxigri @ $84.83 -> $84.81,
-        and pinning to $83.50 when a competitor dumps below $83.50.
+    Verify Live Issue #4 (/set_floor <pid> <price|auto>) + Phase 1 Breakeven Guard:
+      - Mathematical breakeven for $99.99 @ 0.85 (5% fee) = ceil((84.9915)/0.95) = $89.47;
+        Auto floor ($3.50 min profit) = $93.15.
+      - Hard safety guard REJECTS any custom floor below mathematical breakeven
+        (e.g. $83.50 or $89.46) and rejects untracked product IDs without saving to DB.
+      - /set_floor 6420751 90.00 (>= breakeven $89.47) persists
+        SystemSetting('LISTING_FLOOR:6420751')='90.00'.
+      - RepricerService uses 90.00 as the hard stop-loss floor (overriding the higher
+        automatic $93.15 floor), allowing undercutting xboxigri @ $91.50 -> $91.48,
+        and pinning to $90.00 when a competitor dumps below $90.00.
+      - Even if a stale DB LISTING_FLOOR sits below breakeven, compute_reprice_decision
+        clamps the floor up to breakeven ($89.47).
       - /listings displays the active custom floor alongside the auto floor.
       - /set_floor 6420751 auto removes the custom floor and restores the automatic floor.
     """
@@ -2161,7 +2329,7 @@ async def test_set_floor_command_overrides_stop_loss_and_displays_in_listings(
 
     monkeypatch.setattr(settings, "DRY_RUN", False)
 
-    # Seed GTA VI Ultimate: Xbox US $99.99 @ 0.85 -> auto floor = (84.9915 + 3.50) / 0.95 = $93.15
+    # Seed GTA VI Ultimate: Xbox US $99.99 @ 0.85 -> breakeven = $89.47, auto floor = $93.15
     await _seed_listing(
         db_setup,
         configured_settings,
@@ -2169,11 +2337,11 @@ async def test_set_floor_command_overrides_stop_loss_and_displays_in_listings(
         title="Grand Theft Auto VI: Ultimate Edition",
         xbox_sale_price=99.99,
         digi_pid=6420751,
-        current_price=86.84,
+        current_price=94.50,
     )
 
     mock_analyzer = MagicMock(spec=PlatiAnalyzer)
-    comp_price = Decimal("84.83")
+    comp_price = Decimal("91.50")
     mock_analyzer.find_key_competitors = AsyncMock(
         side_effect=lambda *a, **kw: [
             CompetitorListing(
@@ -2203,7 +2371,7 @@ async def test_set_floor_command_overrides_stop_loss_and_displays_in_listings(
 
     await dp.feed_update(
         bot,  # type: ignore[arg-type]
-        make_msg_user("/set_floor 6420751 83.50", user_id=NON_ADMIN_ID, update_id=60),
+        make_msg_user("/set_floor 6420751 90.00", user_id=NON_ADMIN_ID, update_id=60),
     )
     assert bot.sent_messages == []
 
@@ -2211,41 +2379,70 @@ async def test_set_floor_command_overrides_stop_loss_and_displays_in_listings(
     await dp.feed_update(bot, make_message_update("/set_floor 6420751", update_id=61))  # type: ignore[arg-type]
     assert "Usage" in bot.sent_messages[-1]
 
-    # 1. Set custom floor $83.50 for #6420751
-    await dp.feed_update(bot, make_message_update("/set_floor 6420751 83.50", update_id=62))  # type: ignore[arg-type]
+    # Untracked product ID rejected before saving
+    await dp.feed_update(bot, make_message_update("/set_floor 9999999 50.00", update_id=610))  # type: ignore[arg-type]
+    assert "not tracked" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, listing_floor_key(9999999)) is None
+
+    # Loss-making floors below mathematical breakeven ($89.47) MUST be rejected
+    for bad_floor in ("83.50", "89.46"):
+        await dp.feed_update(bot, make_message_update(f"/set_floor 6420751 {bad_floor}", update_id=611))  # type: ignore[arg-type]
+        reject_msg = bot.sent_messages[-1]
+        assert "Rejected" in reject_msg
+        assert "$89.47" in reject_msg
+        async with db_setup() as session:
+            assert await session.get(SystemSetting, listing_floor_key(6420751)) is None
+
+    # 1. Set safe custom floor $90.00 (>= breakeven $89.47) for #6420751
+    await dp.feed_update(bot, make_message_update("/set_floor 6420751 90.00", update_id=62))  # type: ignore[arg-type]
     set_msg = bot.sent_messages[-1]
     assert "Custom Stop-Loss Floor Updated" in set_msg
-    assert "$83.50" in set_msg
+    assert "$90.00" in set_msg
+    assert "$89.47" in set_msg
     assert "$93.15" in set_msg
 
     async with db_setup() as session:
         setting = await session.get(SystemSetting, listing_floor_key(6420751))
         assert setting is not None
-        assert setting.value == "83.50"
+        assert setting.value == "90.00"
 
     # 2. /listings shows custom floor alongside auto floor
     await dp.feed_update(bot, make_message_update("/listings", update_id=63))  # type: ignore[arg-type]
     listings_msg = bot.sent_messages[-1]
     assert "#6420751" in listings_msg
-    assert "Floor: $83.50 (Custom; Auto: $93.15)" in listings_msg
+    assert "Floor: $90.00 (Custom; Auto: $93.15)" in listings_msg
 
-    # 3. /reprice undercuts xboxigri $84.83 -> $84.81 instead of pushing above $93.15
+    # 3. /reprice undercuts xboxigri $91.50 -> $91.48 instead of pinning at $93.15
     await dp.feed_update(bot, make_message_update("/reprice", update_id=64))  # type: ignore[arg-type]
     reprice_msg = bot.sent_messages[-1]
-    assert "$86.84 → $84.81" in reprice_msg
-    assert "Hard Stop-Loss Floor: $83.50 [Custom]" in reprice_msg
-    mock_digi.update_prices_bulk.assert_awaited_with({6420751: Decimal("84.81")})
+    assert "$94.50 → $91.48" in reprice_msg
+    assert "Hard Stop-Loss Floor: $90.00 [Custom]" in reprice_msg
+    mock_digi.update_prices_bulk.assert_awaited_with({6420751: Decimal("91.48")})
 
-    # 4. Competitor dumps below $83.50 -> pins to custom floor $83.50 (not $93.15)
-    comp_price = Decimal("80.00")
+    # 4. Competitor dumps below $90.00 -> pins to custom floor $90.00 (not $93.15)
+    comp_price = Decimal("85.00")
     async with db_setup() as session:
         res_dump = await RepricerService().run_reprice_cycle(
             session, mock_analyzer, mock_digi, bot
         )
-    assert res_dump.outcomes[0].decision.floor_price_usd == Decimal("83.50")
-    assert res_dump.outcomes[0].decision.target_price_usd == Decimal("83.50")
+    assert res_dump.outcomes[0].decision.floor_price_usd == Decimal("90.00")
+    assert res_dump.outcomes[0].decision.target_price_usd == Decimal("90.00")
     assert res_dump.outcomes[0].decision.stop_loss_hit is True
     assert res_dump.outcomes[0].custom_floor_active is True
+
+    # Defense-in-depth: even if a legacy DB row has floor < breakeven ($80.00), Repricer clamps to $89.47
+    async with db_setup() as session:
+        row = await session.get(SystemSetting, listing_floor_key(6420751))
+        assert row is not None
+        row.value = "80.00"
+        await session.flush()
+        res_clamped = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot
+        )
+    assert res_clamped.outcomes[0].decision.floor_price_usd == Decimal("89.47")
+    assert res_clamped.outcomes[0].decision.target_price_usd == Decimal("89.47")
+    assert res_clamped.outcomes[0].decision.expected_net_profit_usd >= Decimal("0.00")
 
     # 5. /set_floor 6420751 auto clears override & restores $93.15 auto floor
     await dp.feed_update(bot, make_message_update("/set_floor 6420751 auto", update_id=65))  # type: ignore[arg-type]
@@ -2321,9 +2518,11 @@ async def test_cron_fast_suppresses_duplicate_reprice_telegram_notifications(
         resp1 = await client.get("/api/cron/fast?secret=cron-dedup-secret")
         assert resp1.status_code == 200
         assert resp1.json()["reprice"]["updated_count"] == 1
+        assert resp1.json()["reprice"]["notification_suppressed"] is False
         assert len(bot.sent_messages) == 1
 
         resp2 = await client.get("/api/cron/fast?secret=cron-dedup-secret")
         assert resp2.status_code == 200
         assert resp2.json()["reprice"]["updated_count"] == 1
+        assert resp2.json()["reprice"]["notification_suppressed"] is True
         assert len(bot.sent_messages) == 1  # Suppressed identical spam!

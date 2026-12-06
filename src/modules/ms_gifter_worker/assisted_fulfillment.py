@@ -14,8 +14,8 @@ Replaces full Playwright auto-purchasing with a safer, ban-free workflow:
        - Fetch the latest Microsoft login security OTP via Outlook OAuth2
        - Switch to the next eligible MSAccount and refresh the card
   3. ``complete_order_delivery`` atomically persists the delivered key, updates
-     MSAccount balance & 24h/14d quotas, posts the key + bilingual RU/EN review
-     bonus invitation to Digiseller order chat, and confirms to admin.
+     MSAccount balance & 24h/14d quotas, posts the key + bilingual RU/EN bonus
+     gift & honest-review invite to Digiseller order chat, and confirms to admin.
 """
 
 from __future__ import annotations
@@ -314,22 +314,24 @@ def format_digiseller_delivery_message(
     game_title: Optional[str] = None,
     include_steam_bonus: bool = True,
 ) -> str:
-    """Build bilingual RU/EN order-chat message containing the Xbox key & review prompt."""
+    """Build bilingual RU/EN order-chat message containing the Xbox key & honest-review prompt."""
     title_line = f" ({game_title})" if game_title else ""
     if include_steam_bonus:
         review_block = (
-            "🎁 Бонус за отзыв! / Review Bonus!\n"
-            "Оставьте положительный отзыв о покупке и получите бесплатный бонусный Steam-ключ "
+            "🎁 Подарок к заказу! / Complimentary Bonus Gift!\n"
+            "В благодарность за покупку вы можете получить бесплатный бонусный Steam-ключ "
             "через страницу выдачи по вашему уникальному коду (/bonus).\n"
-            "Leave a positive review on your purchase to receive a free bonus Steam key "
-            "via the delivery portal using your unique_code (/bonus)!"
+            "Если всё прошло успешно, будем очень благодарны за ваш честный отзыв!\n"
+            "As a thank-you for your purchase, you can claim a free bonus Steam key "
+            "via the delivery portal using your unique_code (/bonus).\n"
+            "If everything went well, we would truly appreciate your honest review!"
         )
     else:
         review_block = (
-            "⭐ Будем благодарны за ваш отзыв! / We would appreciate your review!\n"
-            "Если всё прошло успешно, пожалуйста, оставьте положительный отзыв о покупке — "
+            "⭐ Будем благодарны за ваш честный отзыв! / We would appreciate your honest review!\n"
+            "Если всё прошло успешно, пожалуйста, оставьте честный отзыв о покупке — "
             "это очень помогает нашему магазину!\n"
-            "If everything worked smoothly, please leave a positive review for your purchase — "
+            "If everything worked smoothly, please leave an honest review for your purchase — "
             "it really helps our store!"
         )
 
@@ -667,8 +669,8 @@ async def complete_order_delivery(
          ``balance_usd``, increment ``gifts_sent_24h`` / ``gifts_sent_14d``,
          and update ``last_gift_at``.
       4. Set ``Order.delivered_xbox_key`` and ``Order.status = 'delivered'``.
-      5. Post key + bilingual RU/EN review bonus invite to Digiseller order chat
-         via ``digiseller_client.reply_to_chat(invoice_id, ...)``.
+      5. Post key + bilingual RU/EN bonus gift / honest-review invite to Digiseller
+         order chat via ``digiseller_client.reply_to_chat(invoice_id, ...)``.
       6. Confirm delivery to admin on Telegram.
 
     Returns:
@@ -793,9 +795,9 @@ async def complete_order_delivery(
 
     if chat_delivery_ok:
         chat_note = (
-            f"Key + RU/EN review bonus invite posted 💬 (Steam keys left: {available_steam_keys})"
+            f"Key + RU/EN bonus gift & honest review invite posted 💬 (Steam keys left: {available_steam_keys})"
             if has_steam_bonus
-            else "Key + RU/EN positive review request posted 💬 (Steam bonus stock: 0)"
+            else "Key + RU/EN honest review request posted 💬 (Steam bonus stock: 0)"
         )
         confirm_text = (
             f"✅ <b>Order #{order.id} Delivered{dry_note} | تم تسليم الطلب بنجاح</b>\n\n"

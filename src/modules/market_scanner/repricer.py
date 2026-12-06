@@ -275,6 +275,24 @@ async def save_reprice_signatures(
     await session.flush()
 
 
+def calculate_breakeven_sell_price(
+    xbox_us_price_usd: int | float | str | Decimal,
+    funding_rate: int | float | str | Decimal,
+    total_fee_pct: int | float | str | Decimal,
+) -> Decimal:
+    """
+    Compute the mathematical breakeven sell price ``net_cost / (1 - platform_fee_rate)``
+    (rounded UP to 2dp) by delegating to ``calculate_min_sell_price(..., min_profit_usd=0)``
+    in ``src/core/pricing.py``.
+    """
+    return calculate_min_sell_price(
+        xbox_us_price_usd=xbox_us_price_usd,
+        funding_rate=funding_rate,
+        min_profit_usd=Decimal("0.00"),
+        total_fee_pct=total_fee_pct,
+    )
+
+
 def compute_reprice_decision(
     current_price_usd: int | float | str | Decimal,
     xbox_us_price_usd: int | float | str | Decimal,
@@ -308,13 +326,18 @@ def compute_reprice_decision(
     if min_change < Decimal("0"):
         raise ValueError(f"min_change_usd must be >= 0, got {min_change}")
 
+    breakeven_floor = calculate_breakeven_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=rate,
+        total_fee_pct=fee_pct,
+    )
     if custom_floor_price_usd is not None:
         custom_floor = _round2(_d(custom_floor_price_usd))
         if custom_floor <= Decimal("0.00"):
             raise ValueError(
                 f"custom_floor_price_usd must be > 0, got {custom_floor}"
             )
-        floor_price = custom_floor
+        floor_price = max(custom_floor, breakeven_floor)
     else:
         floor_price = calculate_min_sell_price(
             xbox_us_price_usd=xbox_cost,

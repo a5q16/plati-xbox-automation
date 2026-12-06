@@ -804,7 +804,10 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
     call_invoice, call_message = digiseller.reply_to_chat.await_args.args
     assert call_invoice == "INV-DELIV-1"
     assert "ABC12-DEF34-GHI56-JKL78-MNO90" in call_message
-    assert "Бонус за отзыв" in call_message and "Review Bonus" in call_message
+    assert "Подарок к заказу" in call_message and "Complimentary Bonus Gift" in call_message
+    assert "честный отзыв" in call_message and "honest review" in call_message
+    assert "положительный отзыв" not in call_message.lower()
+    assert "positive review" not in call_message.lower()
     assert "/bonus" in call_message
 
     assert len(bot.sent_messages) == 1
@@ -895,8 +898,10 @@ async def test_complete_order_delivery_omits_steam_bonus_when_stock_is_zero(
     call_invoice, call_message = digiseller.reply_to_chat.await_args.args
     assert call_invoice == "INV-NOSTEAM-1"
     assert "ZZZZZ-YYYYY-XXXXX-WWWWW-VVVVV" in call_message
-    assert "положительный отзыв" in call_message
-    assert "positive review" in call_message
+    assert "честный отзыв" in call_message
+    assert "honest review" in call_message
+    assert "положительный отзыв" not in call_message.lower()
+    assert "positive review" not in call_message.lower()
     assert "Steam" not in call_message
     assert "Бонус" not in call_message
     assert "Bonus" not in call_message
