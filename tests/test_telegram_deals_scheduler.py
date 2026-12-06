@@ -203,6 +203,7 @@ def configured_settings(monkeypatch):
     monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
     monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
     return key_bytes
 
 

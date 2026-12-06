@@ -1,8 +1,8 @@
 # PROGRESS.md — Plati Arbitrage Platform Implementation Tracker
 
-> **Handoff Status:** Phase 1 of 4 (**Operational Baseline & Compliance Cleanup**) complete on top of Hybrid Production Architecture + Option C Search Engine (`220 passed` pytest suite; prior baseline commit `2c75782` — run `python scripts/verify_system.py` for live `HEAD` commit hash).
+> **Handoff Status:** Phase 2 of 4 (**Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config**) complete on top of Hybrid Production Architecture + Option C Search Engine (run `python scripts/verify_system.py` for live `HEAD` commit hash).
 > **Architecture Reference:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) (`Status: IMPLEMENTED`) documents the Option C Hybrid search pipeline, 7 forensic fixes, and `PLATI_COMP_CACHE:{xbox_product_id}` Repricer fast path.
-> **HARD LOCK REMINDER:** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED — DO NOT MODIFY** throughout Phase 1 (unlocked in Phase 2 Schema Migration).
+> **HARD LOCK REMINDER:** `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**. (`src/db/models.py` was unlocked in Phase 2 for additive schema only; `handlers.py` refactoring into sub-routers remains intentionally deferred until post-Pilot.)
 
 ---
 
@@ -14,8 +14,13 @@
    - Hardened `/set_floor <pid> <min_sell_price_usd|auto>` (`handlers.py`, `repricer.py`, `bot.py`) with a **hard mathematical breakeven safety guard** (`calculate_breakeven_sell_price` -> `calculate_min_sell_price(..., min_profit_usd=0)` from `src/core/pricing.py`), rejecting any loss-making floor and clamping stale DB floors while keeping global `MIN_NET_PROFIT_USD` ($3.50) intact.
    - Upgraded `scripts/verify_system.py` into a Single Source-of-Truth Baseline Report (git branch/commit, `DATABASE_URL` dialect check failing on `sqlite` with Supabase remediation, live `MSAccount`/`DigisellerListing`/ignored partner counts & rate bounds, `DRY_RUN`/`PANIC_STOP` + mutation guard verification, and `--probe-plati-api` live endpoint discovery).
    - Synchronized `PROGRESS.md`, `PROJECT_SNAPSHOT.md`, `CONTRACTS.md`, and `RESEARCH_SEARCH_ENGINE.md` (`220 passed` pytest suite).
-2. **Phase 2 — Schema Migration & Supply-Agnostic Core (Next):**
-   - Unlock `src/db/models.py` and `src/core/pricing.py`; introduce Alembic migrations on Supabase PostgreSQL to support multiple supply channels (Xbox US Gifting, wholesale key pools, Digiseller/Plati supplier feeds), and refactor `handlers.py` into clean sub-routers.
+2. **Phase 2 — Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config (COMPLETED):**
+   - Unlocked `src/db/models.py` for minimal, zero-breakage additive schema (keeping `src/core/pricing.py` **LOCKED** and deferring `handlers.py` sub-router refactoring until post-Pilot): added `InventoryLot` (`inventory_lots`), `CompetitorPriceHistory` (`competitor_price_history` with `(plati_product_id, observed_at)` & `(xbox_product_id, observed_at)` indexes), and 7 additive columns on `DigisellerListing` (`fulfillment_mode`, `cost_basis_usd`, `inventory_lot_id`, `pinned_competitor_ids`, `excluded_competitor_ids`, `pinned_plati_id_cb`, `pinned_plati_id_c`).
+   - Created idempotent PostgreSQL DDL (`migrations/002_phase2_inventory_and_history.sql`) and dual-dialect migration runner (`scripts/migrate_phase2.py` with `--dry-run`, before/after row-count zero-data-loss checks, repeated-run no-op safety, and `SystemSetting("SCHEMA_VERSION") = "2"`).
+   - Protected `stocked` listings in `check_expiry_and_profit_guard()` (`scanner_service.py`), `RepricerService`, `/listings`, `/set_floor`, and `BotScheduler` low-balance guard so `stocked` listings never trigger `sale_expiring_soon`/`sale_expired` and evaluate margin strictly against `cost_basis_usd` (falling back to `InventoryLot.unit_cost_usd`).
+   - Added `/set_stock <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]` (`handlers.py`, `bot.py` `ADMIN_COMMANDS`) and `[STOCKED qty@cost]` vs `[ON-DEMAND]` badges in `/listings`.
+   - Configured OpenAI-compatible Groq LLM settings (`LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL=openai/gpt-oss-120b`) in `src/core/config.py` and `.env.example`, plus `--probe-llm` JSON-mode check in `scripts/verify_system.py`.
+   - Synchronized `PROGRESS.md`, `CONTRACTS.md`, and `PROJECT_SNAPSHOT.md` (`225 passed` pytest suite across 10 test modules).
 3. **Phase 3 — Winner Finder & Demand Intelligence Engine:**
    - Build Winner Finder using Phase 1 `--probe-plati-api` verified endpoints (`api.digiseller.com/api/cataloguer/front/products?sortBy=popular`, `cataloguer/front/categories`, `plati.market/feed_games.yml`, `plati.market/api/suggest.ashx`, `api.digiseller.ru/api/reviews`, `api.digiseller.ru/api/seller-goods`).
 4. **Phase 4 — Multi-Supplier Automation, Observability & Live Cutover:**
@@ -26,7 +31,7 @@
 ## Hybrid Production Topology
 
 - **Vercel Serverless (`src/main.py`, `vercel.json` `maxDuration=60`)**:
-  - **Telegram Webhook (`POST /api/telegram/webhook`, `GET /api/setup-webhook`)**: Handles all 23 admin commands (including `/set_floor`) and inline callbacks without polling.
+  - **Telegram Webhook (`POST /api/telegram/webhook`, `GET /api/setup-webhook`)**: Handles all 24 admin commands (including `/set_floor` and `/set_stock`) and inline callbacks without polling.
   - **Fulfillment Portal (`src/modules/fulfillment_portal/routes.py`)**: `/redeem`, `/bonus`, `/api/order-status`, `/api/claim-bonus`.
   - **Fast Cron (`GET /api/cron/fast`, Bearer `CRON_SECRET`)**: Runs 5-minute `RepricerService` (using `PLATI_COMP_CACHE:{xbox_product_id}` + 1 shared `POST /api/products/list2` batch + lightweight `block_goods_category_2.asp` undercut check in `< 10s`) + `check_expiry_and_profit_guard()`.
   - **Guarded Scan Cron (`GET /api/cron/scan`)**: Lightweight 3-game fallback on `VERCEL=1`; Telegram `/scan` intentionally instructs the admin to run the full scanner locally when `VERCEL=1`.
@@ -37,13 +42,14 @@
 
 ## Core Foundation
 
-- [x] `src/core/config.py` — `Settings` via `pydantic-settings` (`DRY_RUN=True`, `PAYOUT_CURRENCY="WMT"`, `REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, business & safety limits)
-- [x] `.env.example` — Documented environment configuration template (`REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`)
+- [x] `src/core/config.py` — `Settings` via `pydantic-settings` (`DRY_RUN=True`, `PAYOUT_CURRENCY="WMT"`, `REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, business & safety limits)
+- [x] `.env.example` — Documented environment configuration template (`REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`)
 - [x] `requirements.txt` & `vercel.json` — Clean Vercel serverless Python dependency manifest (`asyncpg>=0.29`, FastAPI, aiogram, SQLAlchemy) and `src/main.py` `maxDuration=60` configuration
 - [x] `src/core/pricing.py` — Pure `Decimal` financial engine (`calculate_net_profit`, `calculate_min_sell_price`, `select_best_ms_account`) — **LOCKED, DO NOT MODIFY**
 - [x] `src/core/schemas.py` — Shared Pydantic v2 schemas (`CONTRACTS.md` §2)
 - [x] `src/core/exceptions.py` — Platform exception hierarchy (`CONTRACTS.md` §9)
-- [x] `src/db/models.py` — SQLAlchemy 2.0 ORM models (`MSAccount`, `XboxGame`, `MarketOpportunity`, `DigisellerListing`, `Order`, `SteamBonusKey`, `SystemSetting`) — **LOCKED, DO NOT MODIFY**
+- [x] `src/db/models.py` — SQLAlchemy 2.0 ORM models (`MSAccount`, `XboxGame`, `MarketOpportunity`, `InventoryLot`, `CompetitorPriceHistory`, `DigisellerListing` with Phase 2 stocked/pinned columns, `Order`, `SteamBonusKey`, `SystemSetting`)
+- [x] `migrations/002_phase2_inventory_and_history.sql` & `scripts/migrate_phase2.py` — Idempotent Phase 2 schema migration (`SCHEMA_VERSION=2`, zero-data-loss row-count verification, `--dry-run`, PostgreSQL + SQLite support)
 - [x] `src/db/session.py` — Async SQLAlchemy engine (`normalize_database_url` for `postgres://`/`postgresql://` -> `postgresql+asyncpg://`, stripping `sslmode`/`pgbouncer`/`channel_binding`, `connect_args={"ssl": "require"}`, `pool_pre_ping=True`, and SQLite WAL/`busy_timeout` for SQLite only) + `get_session()`
 - [x] `scripts/inspect_competitors.py` — Public Digiseller product inspector (`5957900.json`, `5997931.json`)
 - [x] `CONTRACTS.md` — Authoritative module contracts synced with real Digiseller v1 & MS DisplayCatalog APIs
@@ -96,10 +102,10 @@
 - [x] `src/modules/telegram_bot/__init__.py` — Module public exports
 - [x] `src/modules/telegram_bot/_helpers.py` — Shared async DB/client/Telegram messaging helpers
 - [x] `src/modules/telegram_bot/guards.py` — `AdminGuardMiddleware` & `AdminOnlyFilter` strictly gated by `TELEGRAM_ADMIN_ID`
-- [x] `src/modules/telegram_bot/handlers.py` — Admin commands (`/start`, `/help`, `/status`, `/accounts`, `/add_acc` with manual/skip 2FA & direct proxy mode, `/import_accs`, `/add_steam_keys`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`, `/scan` with `SCAN_LOCK_UNTIL` DB lease & `VERCEL=1` redirect to `scripts/local_scan.py`, `/check <game>` saving `PLATI_COMP_CACHE`, `/listings` displaying custom/breakeven-guarded floors, `/set_floor <id> <price|auto>` per-listing hard floor override with mathematical breakeven rejection guard, `/sync_listings`, `/auto_sync` partner-safe opt-in with `[Track & Reprice]` / `[Ignore]` (`[↩️ Undo]` button `autosync_unignore:`) / `[Review]` / `[🔗 ربط يدوي بـ Xbox ID]` `ManualLinkStates`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) + inline `[⏸️ إيقاف الإعلان مؤقتاً]` callbacks
+- [x] `src/modules/telegram_bot/handlers.py` — Admin commands (`/start`, `/help`, `/status`, `/accounts`, `/add_acc` with manual/skip 2FA & direct proxy mode, `/import_accs`, `/add_steam_keys`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`, `/scan` with `SCAN_LOCK_UNTIL` DB lease & `VERCEL=1` redirect to `scripts/local_scan.py`, `/check <game>` saving `PLATI_COMP_CACHE`, `/listings` displaying `[STOCKED qty@cost]` / `[ON-DEMAND]` badges & custom/breakeven-guarded floors, `/set_floor <id> <price|auto>` per-listing hard floor override with mathematical breakeven rejection guard, `/set_stock <id> <qty> <unit_cost_usd> [on_demand]` stock lot assignment, `/sync_listings`, `/auto_sync` partner-safe opt-in with `[Track & Reprice]` / `[Ignore]` (`[↩️ Undo]` button `autosync_unignore:`) / `[Review]` / `[🔗 ربط يدوي بـ Xbox ID]` `ManualLinkStates`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) + inline `[⏸️ إيقاف الإعلان مؤقتاً]` callbacks *(sub-router refactoring intentionally deferred until post-Pilot)*
 - [x] `src/modules/telegram_bot/deal_cards.py` — `format_deal_card` (Xbox/Plati inspection links), `send_deal_card`, 2-step Draft Preview & Edit flow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`), strict `settings.PORTAL_BASE_URL` wiring + `example.com` warning, RU/EN + Pillow cover publishing via `listing_generator` & `DigisellerClient`, `DRY_RUN` preview summaries
-- [x] `src/modules/telegram_bot/scheduler.py` — `BotScheduler` (`AsyncIOScheduler`): 30m Market Scan & Expiry Guard + hourly 24h quota reset & Low-Balance Guard + 2m Digiseller Sales Chat Redirect Worker + 5m Competitive Auto-Repricer (`REPRICER_INTERVAL_MINUTES`)
-- [x] `src/modules/telegram_bot/bot.py` — `create_bot_and_dispatcher()` & `main()` registering 23 `ADMIN_COMMANDS`, routers & scheduler lifecycle hooks
+- [x] `src/modules/telegram_bot/scheduler.py` — `BotScheduler` (`AsyncIOScheduler`): 30m Market Scan & Expiry Guard + hourly 24h quota reset & Low-Balance Guard (skipping `stocked` listings) + 2m Digiseller Sales Chat Redirect Worker + 5m Competitive Auto-Repricer (`REPRICER_INTERVAL_MINUTES`)
+- [x] `src/modules/telegram_bot/bot.py` — `create_bot_and_dispatcher()` & `main()` registering 24 `ADMIN_COMMANDS`, routers & scheduler lifecycle hooks
 - [x] `tests/test_telegram_handlers.py` — Unit tests for admin guards, operational commands, FSM account wizard, and `/panic_stop`
 - [x] `tests/test_telegram_deals_scheduler.py` — Unit tests for Deal Cards, callbacks, custom price FSM, `/scan`, Expiry Guard, quota reset, and Low-Balance Guard
 

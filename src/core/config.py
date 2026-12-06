@@ -112,6 +112,13 @@ class Settings(BaseSettings):
     ENCRYPTION_KEY: str = ""  # 32-byte url-safe base64 Fernet key
 
     # ------------------------------------------------------------------ #
+    #  LLM (OpenAI-compatible / Groq)                                      #
+    # ------------------------------------------------------------------ #
+    LLM_API_BASE_URL: str = "https://api.groq.com/openai/v1"
+    LLM_API_KEY: str = ""
+    LLM_MODEL: str = "openai/gpt-oss-120b"
+
+    # ------------------------------------------------------------------ #
     #  Logging                                                             #
     # ------------------------------------------------------------------ #
     LOG_LEVEL: str = "DEBUG"

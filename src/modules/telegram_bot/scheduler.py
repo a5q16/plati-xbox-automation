@@ -378,6 +378,13 @@ class BotScheduler:
             ).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
 
             for listing, game in active_rows:
+                if (
+                    (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
+                    .strip()
+                    .lower()
+                    == "stocked"
+                ):
+                    continue
                 xbox_us_price = _resolve_xbox_price(game)
                 eligible = select_best_ms_account(
                     accounts,

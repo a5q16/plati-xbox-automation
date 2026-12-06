@@ -10,9 +10,9 @@
 > - **Supabase PostgreSQL (`src/db/session.py`)**: Shared cloud database across Vercel and Local PC.
 > - **Local Windows PC (`scripts/local_scan.py`)**: Runs heavy Xbox US + Plati.market scanning without 60s serverless timeouts and pushes Telegram Deal Cards directly without Bot polling (`/scan` on `VERCEL=1` redirects to `scripts/local_scan.py`).
 >
-> **LOCKED CORE MODULES:** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED — DO NOT MODIFY** (Phase 1 baseline; unlocked in Phase 2 Schema Migration).
+> **LOCKED CORE MODULES:** `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**. (`src/db/models.py` was unlocked in Phase 2 for additive tables/columns; `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)
 > **IMPLEMENTED SEARCH ENGINE:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) (`Status: IMPLEMENTED`) documents the Option C Hybrid search architecture (`suggest.ashx` + `/games/product/{id_cb}` + `block_goods_category_2.asp` + Cataloguer `37799-80935` + `list2` + paced `/data`) and `SystemSetting("PLATI_COMP_CACHE:{xbox_product_id}")` caching powering Vercel's fast Repricer.
-> **ROADMAP:** Phase 1 of 4 (`Operational Baseline & Compliance Cleanup`) complete — see §11 and [PROGRESS.md](PROGRESS.md) for Phases 1–4.
+> **ROADMAP:** Phase 2 of 4 (`Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config`) complete — see §11 and [PROGRESS.md](PROGRESS.md) for Phases 1–4.
 
 ---
 
@@ -455,8 +455,12 @@ async def search_xbox_product_by_title(query: str, ...) -> Optional[XboxGameData
 async def acquire_scan_lease_on_session(...) -> bool: ...
 async def release_scan_lease_on_session(...) -> None: ...
 
-# Expiry & profitability guard run by /api/cron/fast and scan cycles
+# Cost-basis resolution & Expiry/profit guard run by /api/cron/fast and scan cycles
+def resolve_listing_cost_and_rate(...) -> tuple[Decimal, Decimal, bool]: ...
 async def check_expiry_and_profit_guard(...) -> list[ListingPauseAlert]: ...
+# Note: DigisellerListing rows with fulfillment_mode == 'stocked' NEVER emit
+# 'sale_expiring_soon' / 'sale_expired' alerts and evaluate margin strictly against
+# listing.cost_basis_usd (falling back to InventoryLot.unit_cost_usd) with rate=1.0.
 ```
 
 ```python
@@ -712,10 +716,10 @@ class DigisellerClient:
 
 ### 5.1 Responsibilities
 
-1. Expose 23 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
+1. Expose 24 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
 2. Send rich Deal Cards (`deal_cards.py`) with Top-3 Plati competitor ladder (`format_competitor_ladder`), 2-step Draft Preview & Edit workflow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`), and listing pause controls (`pause_listings_from_alerts`).
 3. Manage MS accounts (`/add_acc` with manual/skip 2FA & direct proxy callbacks `add_acc_skip:totp_secret|proxy_url`, `/import_accs`, `/accounts`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`).
-4. Control scanning, diagnostics, repricing, safe per-listing floors, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/set_floor`, `/sync_listings`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`).
+4. Control scanning, diagnostics, repricing, safe per-listing floors, stocked key lots, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/set_floor`, `/set_stock`, `/sync_listings`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`). *(Note: `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)*
 5. Dispatch Assisted Manual Fulfillment Cards and reprice/stop-loss alerts to `TELEGRAM_ADMIN_ID`.
 
 ### 5.2 Command Contracts (`ADMIN_COMMANDS` — `aiogram` 3.x)
@@ -731,8 +735,9 @@ All commands and callbacks are gated to `settings.TELEGRAM_ADMIN_ID`:
 | `/add_steam_keys` | Bulk import complimentary bonus Steam keys into `SteamBonusKey` |
 | `/scan` | Acquires `SCAN_LOCK_UNTIL` DB lease. When `VERCEL=1`, blocks heavy scan to avoid 60s timeout and instructs admin to run `python scripts/local_scan.py` locally |
 | `/check <game>` | On-demand single-game lookup via `search_xbox_product_by_title()` (with Russian edition normalization) + Plati Option C competitor check, `PLATI_COMP_CACHE` update & profitability breakdown |
-| `/listings`, `/sync_listings`, `/reprice` | View tracked `DigisellerListing` rows (with custom/auto floors), sync from Digiseller seller goods, trigger immediate `RepricerService.run_reprice_cycle()` (always replies even if cron sig matches) |
+| `/listings`, `/sync_listings`, `/reprice` | View tracked `DigisellerListing` rows (with `[STOCKED qty@cost]` / `[ON-DEMAND]` badges and custom/auto floors), sync from Digiseller seller goods, trigger immediate `RepricerService.run_reprice_cycle()` (always replies even if cron sig matches) |
 | `/set_floor <id> <price\|auto>` | Save/clear `SystemSetting('LISTING_FLOOR:{pid}')`; enforces hard safety guard rejecting any price below mathematical breakeven (`calculate_breakeven_sell_price`) |
+| `/set_stock <id> <qty> <unit_cost_usd> [on_demand]` | Create `InventoryLot` and switch listing to `stocked` (`cost_basis_usd`, `inventory_lot_id`), replying with breakeven and target `$3.50`-profit prices; passing `on_demand` or `qty=0` reverts to `on_demand` |
 | `/auto_sync` | Partner-safe opt-in sync: scans unlisted Digiseller seller goods (excluding `AUTO_SYNC_IGNORED:{pid}`) with `[Track & Reprice]` (`autosync_track`), `[Ignore]` (`autosync_ignore` + inline `[↩️ Undo]` `autosync_unignore:`), `[Review]` (`autosync_review`), and `[🔗 ربط يدوي بـ Xbox ID]` (`autosync_manual:` FSM pre-order / US cost linking) |
 | `/unignore <id...>`, `/ignore_partner <id...>` | Remove `AUTO_SYNC_IGNORED:{id}` rows or bulk-ignore partner listing IDs (also setting `DigisellerListing.is_active=False` if previously tracked) |
 | `/panic_stop`, `/resume`, `/cancel` | Toggle `SystemSetting(key='PANIC_STOP')` (`true`/`false`), cancel active FSM dialog |
@@ -1131,6 +1136,6 @@ class PanicStopError(PlatiBotError):
 | Phase | Scope | Status |
 |-------|-------|--------|
 | **Phase 1 — Operational Baseline & Compliance Cleanup** | Remove positive-review / >= 4-star gating from Steam bonus flow (`assisted_fulfillment.py`, `routes.py`, `redeem.html`); deduplicate scheduled `/api/cron/fast` repricer alerts (`REPRICE_LAST_SIG:{pid}`); enforce mathematical breakeven safety guard on `/set_floor` (`LISTING_FLOOR:{pid}`); upgrade `scripts/verify_system.py` single source-of-truth baseline + `--probe-plati-api`; sync docs & tests (`pricing.py` & `models.py` locked) | **Completed** |
-| **Phase 2 — Schema Migration & Supply-Agnostic Core** | Unlock `models.py` / `pricing.py`, add Alembic migrations on Supabase PostgreSQL for multi-supplier sourcing (Xbox US Gifting, third-party key pools, wholesale suppliers), and modularize `handlers.py` into focused sub-routers | Planned |
+| **Phase 2 — Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config** | Unlock `models.py` for additive schema (`InventoryLot`, `CompetitorPriceHistory`, and `DigisellerListing` stocked/pinned fields; `pricing.py` remains **LOCKED**, `handlers.py` refactor deferred post-Pilot), add idempotent `migrations/002_phase2_inventory_and_history.sql` + `scripts/migrate_phase2.py`, protect `stocked` listings in `check_expiry_and_profit_guard()`, add `/set_stock` + `/listings` badge, configure Groq LLM settings + `verify_system.py --probe-llm` | **Completed** |
 | **Phase 3 — Winner Finder & Demand Intelligence** | Build automated Winner Finder on verified Plati/Digiseller endpoints (`api.digiseller.com/api/cataloguer/front/products` popularity/sales, `plati.market/feed_games.yml`, `plati.market/api/suggest.ashx` + `/games/product/{id_cb}`, `api.digiseller.ru/api/reviews`) | Planned |
 | **Phase 4 — Multi-Supplier Automation & Observability** | Automated key-pool procurement, fulfillment SLAs, telemetry, and controlled `DRY_RUN=false` production cutover | Planned |

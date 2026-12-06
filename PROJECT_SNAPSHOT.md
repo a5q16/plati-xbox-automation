@@ -1,8 +1,8 @@
 # PROJECT_SNAPSHOT.md
 
-Updated at: `2026-12-06T19:05:00+01:00`
-Baseline Prior Commit: `2c75782` (run `python scripts/verify_system.py` for live `HEAD` commit hash)
-Phase: **Phase 1 of 4 — Operational Baseline & Compliance Cleanup**
+Updated at: `2026-12-06T19:25:00+01:00`
+Baseline Prior Commit: `62af347` (run `python scripts/verify_system.py` for live `HEAD` commit hash)
+Phase: **Phase 2 of 4 — Safe Schema Migration (Stocked vs On-Demand + Competitor Price History + Pinned Repricer Fields) & Groq LLM Config**
 
 ---
 
@@ -16,9 +16,12 @@ Phase: **Phase 1 of 4 — Operational Baseline & Compliance Cleanup**
 │   └── competitor_samples
 │       ├── 5957900.json
 │       └── 5997931.json
+├── migrations
+│   └── 002_phase2_inventory_and_history.sql
 ├── scripts
 │   ├── inspect_competitors.py
 │   ├── local_scan.py
+│   ├── migrate_phase2.py
 │   ├── test_live_scan.py
 │   └── verify_system.py
 ├── src
@@ -27,11 +30,11 @@ Phase: **Phase 1 of 4 — Operational Baseline & Compliance Cleanup**
 │   │   ├── config.py
 │   │   ├── crypto.py
 │   │   ├── exceptions.py
-│   │   ├── pricing.py              # LOCKED (Phase 1)
+│   │   ├── pricing.py              # LOCKED (DO NOT MODIFY)
 │   │   └── schemas.py
 │   ├── db
 │   │   ├── __init__.py
-│   │   ├── models.py               # LOCKED (Phase 1)
+│   │   ├── models.py
 │   │   └── session.py
 │   ├── modules
 │   │   ├── __init__.py
@@ -65,7 +68,7 @@ Phase: **Phase 1 of 4 — Operational Baseline & Compliance Cleanup**
 │   │       ├── bot.py
 │   │       ├── deal_cards.py
 │   │       ├── guards.py
-│   │       ├── handlers.py
+│   │       ├── handlers.py         # sub-router refactor deferred post-Pilot
 │   │       └── scheduler.py
 │   ├── __init__.py
 │   └── main.py
@@ -77,6 +80,7 @@ Phase: **Phase 1 of 4 — Operational Baseline & Compliance Cleanup**
 │   ├── test_listing_generator.py
 │   ├── test_market_scanner.py
 │   ├── test_ms_gifter_worker.py
+│   ├── test_phase2_migration_and_stock.py
 │   ├── test_pricing_and_db.py
 │   ├── test_repricer.py
 │   ├── test_telegram_deals_scheduler.py
@@ -97,25 +101,29 @@ Phase: **Phase 1 of 4 — Operational Baseline & Compliance Cleanup**
 ## 2. Production Topology & Architecture Baseline
 
 - **Vercel Serverless (`src/main.py`, `vercel.json` `maxDuration=60`)**:
-  - `POST /api/telegram/webhook` & `GET /api/setup-webhook` (23 admin commands in `ADMIN_COMMANDS`)
+  - `POST /api/telegram/webhook` & `GET /api/setup-webhook` (24 admin commands in `ADMIN_COMMANDS`, incl. `/set_stock`)
   - Fulfillment Portal (`/health`, `/redeem`, `/bonus`, `/api/order-status`, `/api/claim-bonus` — complimentary Steam bonus keys with zero positive-review gating)
-  - `GET /api/cron/fast` (Sale Expiry Guard + `RepricerService` with `REPRICE_LAST_SIG:{pid}` deduplication & safe `LISTING_FLOOR:{pid}` >= breakeven + Chat Redirect + 24h Quota Reset / Low-Balance Guard)
+  - `GET /api/cron/fast` (Sale Expiry Guard skipping `stocked` listings + `RepricerService` with `REPRICE_LAST_SIG:{pid}` deduplication & safe `LISTING_FLOOR:{pid}` >= breakeven + Chat Redirect + 24h Quota Reset / Low-Balance Guard skipping `stocked` listings)
   - `GET /api/cron/scan` (lightweight 3-game fallback on `VERCEL=1`; `/scan` instructs running `scripts/local_scan.py` locally)
 - **Local Windows PC (`scripts/local_scan.py`)**:
   - Full-catalog Xbox US + Plati.market Option C scanner (`max_games=100`, `min_list_price=$14.99`), populating `PLATI_COMP_CACHE:{xbox_product_id}` and pushing Deal Cards without Telegram polling.
-- **Database (`src/db/session.py`)**:
+- **Database (`src/db/session.py`, `migrations/002_phase2_inventory_and_history.sql`, `scripts/migrate_phase2.py`)**:
   - Shared Supabase PostgreSQL required across Vercel and Local PC (`scripts/verify_system.py` enforces `postgresql` dialect check and fails if `.env` points to `sqlite`).
-- **Core Locks (Phase 1):** `src/core/pricing.py` and `src/db/models.py` remain **LOCKED**.
+  - Phase 2 additive schema (`SCHEMA_VERSION=2`): `inventory_lots` (`InventoryLot`), `competitor_price_history` (`CompetitorPriceHistory`), and 7 additive columns on `digiseller_listings` (`fulfillment_mode`, `cost_basis_usd`, `inventory_lot_id`, `pinned_competitor_ids`, `excluded_competitor_ids`, `pinned_plati_id_cb`, `pinned_plati_id_c`).
+- **Core Locks & Deferrals (Phase 2):**
+  - `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**.
+  - `src/modules/telegram_bot/handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot (only `/set_stock` and `/listings` stocked badge added).
 
 ---
 
 ## 3. Verified Test Baseline (`python -m pytest -v`)
 
-All 9 test modules pass (`220 passed` total):
+All 10 test modules pass (`225 passed` total):
 
 | Test File | Scope |
 |-----------|-------|
 | `tests/test_pricing_and_db.py` | Pure `Decimal` pricing math, config invariants (`WMT`, `DRY_RUN`), DB constraints |
+| `tests/test_phase2_migration_and_stock.py` | Phase 2 ORM models (`InventoryLot`, `CompetitorPriceHistory`, `DigisellerListing`), idempotent `migrate_phase2.py` zero-data-loss & double-run no-op, `stocked` expiry/repricer/low-balance guard, `/set_stock` & `/listings` badges, Groq LLM config & `--probe-llm` |
 | `tests/test_market_scanner.py` | Xbox US DisplayCatalog/Emerald, Option C Plati discovery (`suggest` + facets + `cataloguer` + `list2` + paced `/data`), 7 forensic filters |
 | `tests/test_repricer.py` | `RepricerService`, `REPRICE_LAST_SIG:{pid}` spam deduplication, `/set_floor` breakeven safety guard & `/listings`, `/auto_sync`, `verify_system.py` baseline + `--probe-plati-api` |
 | `tests/test_digiseller_client.py` | Fernet crypto, Digiseller SHA-256 auth cache, `DRY_RUN`/`PANIC_STOP` guards, v1 endpoints |
@@ -154,6 +162,6 @@ Running `python scripts/verify_system.py --probe-plati-api` (2026-12-06) establi
 ## 5. Supply-Agnostic Roadmap (Phases 1–4)
 
 - **Phase 1 — Operational Baseline & Compliance Cleanup (Completed):** Honest-review Steam bonus compliance, Repricer cron deduplication, `/set_floor` breakeven safety guard, `verify_system.py` baseline + `--probe-plati-api`, doc & test sync.
-- **Phase 2 — Schema Migration & Supply-Agnostic Sourcing Core:** Unlock `models.py`/`pricing.py`, add Alembic migrations on Supabase PostgreSQL for multi-supplier sourcing (Xbox US Gifting, wholesale key pools, external suppliers), and refactor `handlers.py` into focused sub-routers.
+- **Phase 2 — Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config (Completed):** Unlocked `models.py` for additive schema (`InventoryLot`, `CompetitorPriceHistory`, and `DigisellerListing` stocked/pinned fields; `pricing.py` remains **LOCKED**, `handlers.py` sub-router refactor deferred post-Pilot), created idempotent `migrations/002_phase2_inventory_and_history.sql` + `scripts/migrate_phase2.py`, protected `stocked` listings in `check_expiry_and_profit_guard()`, added `/set_stock` + `/listings` badges, and wired Groq LLM config + `verify_system.py --probe-llm` (`225 passed` pytest suite).
 - **Phase 3 — Winner Finder & Demand Intelligence:** Use verified `cataloguer/front/products?sortBy=popular`, `feed_games.yml`, `suggest.ashx`, and `/api/reviews` endpoints to rank high-velocity, underserved SKUs across suppliers.
 - **Phase 4 — Multi-Supplier Automation & Scale:** Automated key-pool routing, fulfillment telemetry/SLAs, and controlled `DRY_RUN=false` production cutover.

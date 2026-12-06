@@ -46,6 +46,7 @@ from src.core.schemas import (
 )
 from src.db.models import (
     DigisellerListing,
+    InventoryLot,
     MSAccount,
     MSAccountStatus,
     MarketOpportunity,
@@ -366,6 +367,52 @@ def compute_effective_funding_rate(
     return max(Decimal(str(acc.funding_rate)) for acc in eligible)
 
 
+def resolve_listing_cost_and_rate(
+    listing: DigisellerListing,
+    game: XboxGame,
+    accounts: Sequence[MSAccount],
+    *,
+    inventory_lot: Optional[InventoryLot] = None,
+    now: Optional[datetime] = None,
+    strategy: Literal["conservative_max", "weighted_avg"] = "conservative_max",
+    default_rate: Optional[Decimal] = None,
+) -> tuple[Decimal, Decimal, bool]:
+    """
+    Resolve effective ``(cost_base_usd, funding_rate, is_stocked)`` for a listing.
+
+    When ``listing.fulfillment_mode == "stocked"``, uses ``listing.cost_basis_usd``
+    (falling back to ``inventory_lot.unit_cost_usd``) with ``funding_rate = 1.0``
+    so margins and floors reflect already-purchased stock rather than live Xbox US
+    Store prices.
+    """
+    is_stocked = (
+        (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
+        .strip()
+        .lower()
+        == "stocked"
+    )
+    if is_stocked:
+        raw_basis = getattr(listing, "cost_basis_usd", None)
+        if raw_basis is None and inventory_lot is not None:
+            raw_basis = getattr(inventory_lot, "unit_cost_usd", None)
+        if raw_basis is not None:
+            return Decimal(str(raw_basis)), Decimal("1.0"), True
+
+    xbox_cost = (
+        Decimal(str(game.us_sale_price_usd))
+        if game.is_on_sale and game.us_sale_price_usd is not None
+        else Decimal(str(game.us_list_price_usd))
+    )
+    eff_rate = compute_effective_funding_rate(
+        accounts,
+        xbox_cost,
+        now=now,
+        strategy=strategy,
+        default_rate=default_rate,
+    )
+    return xbox_cost, eff_rate, is_stocked
+
+
 def score_deal(
     game: XboxGameInfo,
     competitor_price_usd: Decimal,
@@ -512,8 +559,9 @@ async def check_expiry_and_profit_guard(
     cutoff = now_utc + timedelta(hours=hours)
 
     stmt = (
-        select(DigisellerListing, XboxGame)
+        select(DigisellerListing, XboxGame, InventoryLot)
         .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+        .outerjoin(InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id)
         .where(DigisellerListing.is_active.is_(True))
         .order_by(DigisellerListing.id.asc())
     )
@@ -523,28 +571,40 @@ async def check_expiry_and_profit_guard(
 
     resolved_accounts: Optional[Sequence[MSAccount]] = accounts
     alerts: list[ListingPauseAlert] = []
-    for listing, game in rows:
+    for listing, game, lot in rows:
+        is_stocked = (
+            (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
+            .strip()
+            .lower()
+            == "stocked"
+        )
         sale_end_utc = _ensure_utc(game.sale_end_at)
-        expiring = sale_end_utc is not None and sale_end_utc <= cutoff
+        # Stocked keys are already purchased — ending an Xbox US sale never raises
+        # their cost basis and must NEVER trigger sale_expiring_soon / sale_expired.
+        expiring = (
+            False
+            if is_stocked
+            else (sale_end_utc is not None and sale_end_utc <= cutoff)
+        )
         if not check_profit_floor and not expiring:
             continue
 
-        if resolved_accounts is None:
+        if resolved_accounts is None and not is_stocked:
             resolved_accounts = (
                 await session.scalars(
                     select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
                 )
             ).all()
 
-        xbox_cost = (
-            Decimal(str(game.us_sale_price_usd))
-            if game.is_on_sale and game.us_sale_price_usd is not None
-            else Decimal(str(game.us_list_price_usd))
+        xbox_cost, eff_rate, _ = resolve_listing_cost_and_rate(
+            listing,
+            game,
+            resolved_accounts or (),
+            inventory_lot=lot,
+            now=now_utc,
+            strategy=funding_rate_strategy,
         )
         sell_price = _round2(Decimal(str(listing.current_price_usd)))
-        eff_rate = compute_effective_funding_rate(
-            resolved_accounts, xbox_cost, now=now_utc, strategy=funding_rate_strategy
-        )
         net_profit = calculate_net_profit(
             sell_price_usd=sell_price,
             xbox_us_price_usd=xbox_cost,

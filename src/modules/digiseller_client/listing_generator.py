@@ -121,28 +121,42 @@ def _resolve_env_setting(
 ) -> str:
     """
     Resolve an optional configuration value from:
-      1. ``settings`` attribute (if explicitly attached/monkeypatched)
-      2. ``os.environ`` (respecting empty-string overrides in tests)
-      3. ``.env`` file (explicit ``env_file``, CWD ``.env``, or repo root ``.env``)
+      1. Explicit ``env_file`` (when provided, respects ``os.environ`` and that file only)
+      2. CWD ``.env`` when CWD differs from repo root (test chdir isolation)
+      3. ``os.environ`` / ``settings`` attribute / repo root ``.env``
     """
-    attr_val = getattr(settings, key, None)
-    if attr_val is not None:
-        return str(attr_val).strip()
+    if env_file is not None:
+        if key in os.environ:
+            return os.environ[key].strip()
+        parsed = _read_dotenv_file(env_file)
+        if key in parsed:
+            return parsed[key].strip()
+        return default
+
+    cwd_env = Path(".env")
+    root_env = _PROJECT_ROOT / ".env"
+    try:
+        cwd_differs = cwd_env.resolve() != root_env.resolve()
+    except OSError:
+        cwd_differs = False
+
+    if cwd_differs:
+        if key in os.environ:
+            return os.environ[key].strip()
+        if cwd_env.is_file():
+            parsed = _read_dotenv_file(cwd_env)
+            if key in parsed:
+                return parsed[key].strip()
+        return default
 
     if key in os.environ:
         return os.environ[key].strip()
 
-    candidate_files: list[Path] = []
-    if env_file is not None:
-        candidate_files.append(env_file)
-    else:
-        cwd_env = Path(".env")
-        root_env = _PROJECT_ROOT / ".env"
-        candidate_files.append(cwd_env)
-        if root_env.resolve() != cwd_env.resolve():
-            candidate_files.append(root_env)
+    attr_val = getattr(settings, key, None)
+    if attr_val is not None:
+        return str(attr_val).strip()
 
-    for path in candidate_files:
+    for path in (cwd_env, root_env):
         parsed = _read_dotenv_file(path)
         if key in parsed:
             return parsed[key].strip()
@@ -366,9 +380,13 @@ async def generate_listing_copy(
     if not api_key:
         return fallback
 
-    base_url = _resolve_env_setting(
-        "LLM_BASE_URL", default=DEFAULT_LLM_BASE_URL, env_file=env_file
-    ) or DEFAULT_LLM_BASE_URL
+    base_url = (
+        _resolve_env_setting("LLM_API_BASE_URL", default="", env_file=env_file)
+        or _resolve_env_setting(
+            "LLM_BASE_URL", default=DEFAULT_LLM_BASE_URL, env_file=env_file
+        )
+        or DEFAULT_LLM_BASE_URL
+    )
     model = _resolve_env_setting(
         "LLM_MODEL", default=DEFAULT_LLM_MODEL, env_file=env_file
     ) or DEFAULT_LLM_MODEL

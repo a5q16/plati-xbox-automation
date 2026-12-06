@@ -29,7 +29,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false as sql_false,
     func,
+    true as sql_true,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -185,6 +187,9 @@ class XboxGame(Base):
     orders: Mapped[list["Order"]] = relationship(
         "Order", back_populates="xbox_game"
     )
+    inventory_lots: Mapped[list["InventoryLot"]] = relationship(
+        "InventoryLot", back_populates="xbox_game"
+    )
 
     def __repr__(self) -> str:
         return f"<XboxGame product_id={self.product_id!r} title={self.title!r}>"
@@ -261,6 +266,138 @@ class MarketOpportunity(Base):
 
 
 # ------------------------------------------------------------------ #
+#  InventoryLot                                                        #
+# ------------------------------------------------------------------ #
+
+
+class InventoryLot(Base):
+    """
+    Supply-agnostic purchased key/gift stock lot linked to an Xbox title.
+
+    Supports pre-stocked keys bought during sales, wholesale key pools, or
+    manual stock entries so listings can sell after an Xbox sale expires.
+    """
+
+    __tablename__ = "inventory_lots"
+    __table_args__ = (
+        CheckConstraint("quantity_total >= 0", name="ck_inv_lot_qty_total_nonneg"),
+        CheckConstraint("quantity_remaining >= 0", name="ck_inv_lot_qty_rem_nonneg"),
+        CheckConstraint("unit_cost_usd >= 0", name="ck_inv_lot_unit_cost_nonneg"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    xbox_product_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("xbox_games.product_id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    digiseller_product_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True
+    )
+    supplier_channel: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="xbox_us_gift",
+        server_default="xbox_us_gift",
+    )
+    quantity_total: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantity_remaining: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_cost_usd: Mapped[float] = mapped_column(Float, nullable=False)
+    funding_rate_used: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    purchased_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    # Relationships
+    xbox_game: Mapped["XboxGame"] = relationship(
+        "XboxGame", back_populates="inventory_lots"
+    )
+    listings: Mapped[list["DigisellerListing"]] = relationship(
+        "DigisellerListing",
+        back_populates="inventory_lot",
+        foreign_keys="DigisellerListing.inventory_lot_id",
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<InventoryLot id={self.id} xbox={self.xbox_product_id!r} "
+            f"rem={self.quantity_remaining}/{self.quantity_total} "
+            f"cost=${self.unit_cost_usd:.2f}>"
+        )
+
+
+# ------------------------------------------------------------------ #
+#  CompetitorPriceHistory                                              #
+# ------------------------------------------------------------------ #
+
+
+class CompetitorPriceHistory(Base):
+    """
+    Time-series observation of competitor Plati/Digiseller listings.
+
+    Supports Plati-First Winner Finder observations prior to Xbox matching
+    (``xbox_product_id`` nullable) as well as Sales Delta and 7d/30d price
+    movement analytics.
+    """
+
+    __tablename__ = "competitor_price_history"
+    __table_args__ = (
+        CheckConstraint("price_usd >= 0", name="ck_comp_hist_price_nonneg"),
+        CheckConstraint("sales_count >= 0", name="ck_comp_hist_sales_nonneg"),
+        Index("ix_comp_hist_plati_observed", "plati_product_id", "observed_at"),
+        Index("ix_comp_hist_xbox_observed", "xbox_product_id", "observed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    xbox_product_id: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True, index=True
+    )
+    plati_product_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    seller_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    seller_name: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    edition: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    delivery_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unknown", server_default="unknown"
+    )
+    price_usd: Mapped[float] = mapped_column(Float, nullable=False)
+    sales_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    sales_hidden: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sql_false()
+    )
+    recent_reviews_7d: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    in_stock: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sql_true()
+    )
+    category_facet_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+        server_default=func.now(),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<CompetitorPriceHistory id={self.id} plati_id={self.plati_product_id} "
+            f"price=${self.price_usd:.2f} sales={self.sales_count}>"
+        )
+
+
+# ------------------------------------------------------------------ #
 #  DigisellerListing                                                   #
 # ------------------------------------------------------------------ #
 
@@ -274,6 +411,10 @@ class DigisellerListing(Base):
     __table_args__ = (
         UniqueConstraint("xbox_product_id", name="uq_listing_per_xbox_product"),
         CheckConstraint("current_price_usd >= 0", name="ck_listing_price_nonneg"),
+        CheckConstraint(
+            "fulfillment_mode IN ('on_demand','stocked')",
+            name="ck_listing_fulfillment_mode_valid",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -292,6 +433,24 @@ class DigisellerListing(Base):
     category_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     subcategory_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
+    # Phase 2 additive fields (nullable / defaulted for zero-breakage migration)
+    fulfillment_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="on_demand",
+        server_default="on_demand",
+    )
+    cost_basis_usd: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    inventory_lot_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("inventory_lots.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    pinned_competitor_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    excluded_competitor_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pinned_plati_id_cb: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pinned_plati_id_c: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -304,6 +463,11 @@ class DigisellerListing(Base):
 
     # Relationships
     xbox_game: Mapped["XboxGame"] = relationship("XboxGame", back_populates="listings")
+    inventory_lot: Mapped[Optional["InventoryLot"]] = relationship(
+        "InventoryLot",
+        back_populates="listings",
+        foreign_keys=[inventory_lot_id],
+    )
 
     def __repr__(self) -> str:
         return (

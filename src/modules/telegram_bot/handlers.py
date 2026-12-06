@@ -46,6 +46,7 @@ from src.core.pricing import calculate_min_sell_price, calculate_net_profit
 from src.core.schemas import CompetitorListing, XboxGameData
 from src.db.models import (
     DigisellerListing,
+    InventoryLot,
     MSAccount,
     MSAccountStatus,
     MarketOpportunity,
@@ -79,6 +80,7 @@ from src.modules.market_scanner.scanner_service import (
     acquire_scan_lease,
     compute_effective_funding_rate,
     release_scan_lease,
+    resolve_listing_cost_and_rate,
     score_deal,
     upsert_xbox_games,
 )
@@ -582,6 +584,7 @@ async def cmd_start_or_help(
         f"• /check <game title> — Instant check 1 game on Xbox US vs Plati.market | فحص لعبة محددة الآن\n"
         f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
         f"• /set_floor <id> <price|auto> — Set custom stop-loss floor USD (or 'auto') | تعيين حد السعر الأدنى\n"
+        f"• /set_stock <id> <qty> <unit_cost_usd> [on_demand] — Set stocked key lot & unit cost | تعيين مخزون المفاتيح\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
         f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
         f"• /unignore <id...> — Remove listing ID(s) from /auto_sync ignore list | إزالة من التجاهل\n"
@@ -2380,8 +2383,11 @@ async def cmd_listings(
         ).all()
         active_rows = (
             await session.execute(
-                select(DigisellerListing, XboxGame)
+                select(DigisellerListing, XboxGame, InventoryLot)
                 .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .outerjoin(
+                    InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+                )
                 .where(DigisellerListing.is_active.is_(True))
                 .order_by(DigisellerListing.id.asc())
             )
@@ -2398,7 +2404,7 @@ async def cmd_listings(
         if active_rows:
             floor_keys = [
                 listing_floor_key(listing.digiseller_product_id)
-                for listing, _ in active_rows
+                for listing, _, _ in active_rows
             ]
             floor_rows = (
                 await session.scalars(
@@ -2426,18 +2432,16 @@ async def cmd_listings(
         f"🛒 Active Plati Listings ({len(active_rows)}, paused: {inactive_count}) | العروض النشطة:\n"
     ]
 
-    for listing, game in active_rows:
-        raw_cost = (
-            game.us_sale_price_usd
-            if game.is_on_sale and game.us_sale_price_usd is not None
-            else game.us_list_price_usd
+    for listing, game, lot in active_rows:
+        xbox_cost, eff_rate, is_stocked = resolve_listing_cost_and_rate(
+            listing,
+            game,
+            accounts,
+            inventory_lot=lot,
+            default_rate=default_rate,
         )
-        xbox_cost = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         curr_price = Decimal(str(listing.current_price_usd)).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
-        eff_rate = compute_effective_funding_rate(
-            accounts, xbox_cost, default_rate=default_rate
         )
         auto_floor = calculate_min_sell_price(
             xbox_us_price_usd=xbox_cost,
@@ -2479,8 +2483,15 @@ async def cmd_listings(
                 if net_profit >= min_profit
                 else f"🛑 BELOW FLOOR (<${min_profit:.2f})"
             )
+
+        if is_stocked:
+            qty_label = str(lot.quantity_remaining) if lot is not None else "?"
+            mode_badge = f"[STOCKED {qty_label}@{xbox_cost:.2f}]"
+        else:
+            mode_badge = "[ON-DEMAND]"
+
         lines.append(
-            f"• #{listing.digiseller_product_id} | {game.title} ({game.product_id})\n"
+            f"• #{listing.digiseller_product_id} | {game.title} ({game.product_id}) {mode_badge}\n"
             f"  Price: ${curr_price:.2f} | Floor: {floor_display} | "
             f"Net Profit: ${net_profit:.2f} | {status_label}\n"
             f"  🔗 https://plati.market/itm/{listing.digiseller_product_id}"
@@ -2567,8 +2578,11 @@ async def cmd_set_floor(
     async with sf() as session:
         row = (
             await session.execute(
-                select(DigisellerListing, XboxGame)
+                select(DigisellerListing, XboxGame, InventoryLot)
                 .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .outerjoin(
+                    InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+                )
                 .where(DigisellerListing.digiseller_product_id == digi_pid)
             )
         ).first()
@@ -2587,16 +2601,14 @@ async def cmd_set_floor(
         xbox_cost_usd: Optional[Decimal] = None
         game_label = f"#{digi_pid}"
         if row is not None:
-            _listing, game = row
+            listing, game, lot = row
             game_label = f"#{digi_pid} | {game.title} ({game.product_id})"
-            raw_cost = (
-                game.us_sale_price_usd
-                if game.is_on_sale and game.us_sale_price_usd is not None
-                else game.us_list_price_usd
-            )
-            xbox_cost_usd = Decimal(str(raw_cost)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            eff_rate_used = compute_effective_funding_rate(
-                accounts, xbox_cost_usd, default_rate=default_rate
+            xbox_cost_usd, eff_rate_used, _ = resolve_listing_cost_and_rate(
+                listing,
+                game,
+                accounts,
+                inventory_lot=lot,
+                default_rate=default_rate,
             )
             net_cost_usd = (xbox_cost_usd * eff_rate_used).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -2682,6 +2694,206 @@ async def cmd_set_floor(
         lines.append(f"• Expected Net Profit at Floor: ${expected_profit:.2f}")
     lines.append("• Run /reprice or wait for the next cron cycle to apply.")
     await message.answer("\n".join(lines))
+
+
+def _parse_set_stock_args(
+    raw_args: str,
+) -> tuple[int, int, Optional[Decimal], bool]:
+    """
+    Parse ``/set_stock <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]``
+    arguments into ``(digiseller_product_id, qty, unit_cost_usd, is_on_demand)``.
+    """
+    if not raw_args or not raw_args.strip():
+        raise ValueError("Missing arguments.")
+
+    try:
+        tokens = shlex.split(raw_args.strip())
+    except ValueError:
+        tokens = raw_args.strip().split()
+
+    if len(tokens) < 2:
+        raise ValueError(
+            "Expected: <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]"
+        )
+
+    cleaned_pid = tokens[0].strip().lstrip("#")
+    if not cleaned_pid.isdigit() or int(cleaned_pid) <= 0:
+        raise ValueError(f"Invalid Digiseller product ID: {tokens[0]!r}")
+    digi_pid = int(cleaned_pid)
+
+    lowered_rest = [tok.strip().lower() for tok in tokens[1:]]
+    if any(tok in {"on_demand", "ondemand"} for tok in lowered_rest):
+        return digi_pid, 0, None, True
+
+    if len(tokens) not in (2, 3):
+        raise ValueError(
+            "Expected: <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]"
+        )
+
+    raw_qty = tokens[1].strip()
+    try:
+        qty = int(raw_qty)
+    except ValueError as exc:
+        raise ValueError(f"Invalid quantity: {raw_qty!r}") from exc
+    if qty < 0:
+        raise ValueError("Quantity must be >= 0.")
+
+    if qty == 0:
+        return digi_pid, 0, None, True
+
+    if len(tokens) < 3:
+        raise ValueError("Missing <unit_cost_usd> for stocked quantity > 0.")
+
+    cleaned_cost = tokens[2].strip().lstrip("$").replace(",", ".")
+    try:
+        unit_cost = Decimal(cleaned_cost)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(
+            f"Invalid unit_cost_usd {tokens[2]!r}. Pass a USD cost (e.g. 27.65)."
+        ) from exc
+    if not unit_cost.is_finite() or unit_cost < Decimal("0.00"):
+        raise ValueError("unit_cost_usd must be >= $0.00.")
+
+    return digi_pid, qty, unit_cost, False
+
+
+async def cmd_set_stock(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """
+    /set_stock <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]:
+      Switch a listing to ``stocked`` backed by a new ``InventoryLot`` row
+      (or back to ``on_demand`` when ``on_demand`` or ``qty == 0`` is passed).
+    """
+    raw_args = _extract_command_args(message, command)
+    try:
+        digi_pid, qty, unit_cost_dec, switch_on_demand = _parse_set_stock_args(raw_args)
+    except ValueError as exc:
+        await message.answer(
+            f"❌ {exc}\n"
+            "Usage | الاستخدام:\n"
+            "• /set_stock <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]\n"
+            "• Stocked lot: /set_stock 6420751 5 27.65\n"
+            "• Switch back to on-demand: /set_stock 6420751 0  (or /set_stock 6420751 on_demand)"
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        listing = await session.scalar(
+            select(DigisellerListing)
+            .where(DigisellerListing.digiseller_product_id == digi_pid)
+            .with_for_update()
+        )
+        if listing is None:
+            await message.answer(
+                f"❌ Listing #{digi_pid} is not tracked in DigisellerListing.\n"
+                "Run /auto_sync or /sync_listings first.\n"
+                f"الإعلان #{digi_pid} غير مربوط حالياً."
+            )
+            return
+
+        game = await session.get(XboxGame, listing.xbox_product_id)
+        game_title = game.title if game is not None else listing.xbox_product_id
+        game_label = f"#{digi_pid} | {game_title} ({listing.xbox_product_id})"
+
+        if switch_on_demand:
+            listing.fulfillment_mode = "on_demand"
+            listing.cost_basis_usd = None
+            listing.inventory_lot_id = None
+            await session.flush()
+
+            extra_line = ""
+            if game is not None:
+                default_rate = Decimal(str(await get_default_funding_rate(session)))
+                accounts = (
+                    await session.scalars(
+                        select(MSAccount).where(
+                            MSAccount.status == MSAccountStatus.active.value
+                        )
+                    )
+                ).all()
+                xbox_cost, eff_rate, _ = resolve_listing_cost_and_rate(
+                    listing,
+                    game,
+                    accounts,
+                    default_rate=default_rate,
+                )
+                auto_floor = calculate_min_sell_price(
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    min_profit_usd=settings.min_net_profit_decimal,
+                    total_fee_pct=settings.total_fee_decimal,
+                )
+                extra_line = (
+                    f"\n• Live Xbox US Cost: ${xbox_cost:.2f} × rate {format_rate(float(eff_rate))} "
+                    f"| Auto Floor: ${auto_floor:.2f}"
+                )
+
+            await message.answer(
+                "♻️ Listing switched to [ON-DEMAND] | تم تحويل الإعلان إلى الشراء عند الطلب\n"
+                f"• Listing: {game_label}\n"
+                "• Mode: on_demand (cost_basis_usd=None, inventory_lot_id=None)"
+                f"{extra_line}"
+            )
+            return
+
+        assert unit_cost_dec is not None
+        lot = InventoryLot(
+            xbox_product_id=listing.xbox_product_id,
+            digiseller_product_id=listing.digiseller_product_id,
+            supplier_channel="manual_stock",
+            quantity_total=qty,
+            quantity_remaining=qty,
+            unit_cost_usd=float(unit_cost_dec),
+            purchased_at=datetime.now(tz=timezone.utc),
+            notes="Set via Telegram /set_stock",
+        )
+        session.add(lot)
+        await session.flush()
+
+        listing.fulfillment_mode = "stocked"
+        listing.cost_basis_usd = float(unit_cost_dec)
+        listing.inventory_lot_id = lot.id
+        await session.flush()
+
+        lot_id = lot.id
+        curr_price = Decimal(str(listing.current_price_usd)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+    min_profit = settings.min_net_profit_decimal
+    total_fee = settings.total_fee_decimal
+    breakeven_price = calculate_min_sell_price(
+        xbox_us_price_usd=unit_cost_dec,
+        funding_rate=Decimal("1.0"),
+        min_profit_usd=Decimal("0.00"),
+        total_fee_pct=total_fee,
+    )
+    target_profit_price = calculate_min_sell_price(
+        xbox_us_price_usd=unit_cost_dec,
+        funding_rate=Decimal("1.0"),
+        min_profit_usd=min_profit,
+        total_fee_pct=total_fee,
+    )
+    curr_profit = calculate_net_profit(
+        sell_price_usd=curr_price,
+        xbox_us_price_usd=unit_cost_dec,
+        funding_rate=Decimal("1.0"),
+        total_fee_pct=total_fee,
+    )
+
+    await message.answer(
+        f"📦 Stock Lot Activated [STOCKED {qty}@{unit_cost_dec:.2f}] | تم تفعيل مخزون المفاتيح\n"
+        f"• Listing: {game_label}\n"
+        f"• Inventory Lot ID: #{lot_id} (qty={qty}, cost_basis=${unit_cost_dec:.2f}/key)\n"
+        f"• Breakeven Sell Price ($0.00 profit): ${breakeven_price:.2f}\n"
+        f"• Target Sell Price (+${min_profit:.2f} profit): ${target_profit_price:.2f}\n"
+        f"• Current Listing Price: ${curr_price:.2f} (Est. Net Profit: ${curr_profit:.2f})\n"
+        "• Expiry Guard: Protected from Xbox US sale_expiring_soon / sale_expired pauses."
+    )
 
 
 async def cmd_reprice(
@@ -4565,6 +4777,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_check, Command("check"))
     router.message.register(cmd_listings, Command("listings"))
     router.message.register(cmd_set_floor, Command("set_floor"))
+    router.message.register(cmd_set_stock, Command("set_stock"))
     router.message.register(cmd_auto_sync, Command("auto_sync"))
     router.message.register(cmd_unignore, Command("unignore"))
     router.message.register(cmd_ignore_partner, Command("ignore_partner"))

@@ -32,8 +32,10 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from decimal import Decimal
@@ -914,11 +916,201 @@ async def probe_plati_api_endpoints(
     return probes
 
 
+def _sanitize_secret(text: str, secret: str) -> str:
+    """Redact any accidental reflection of a secret token from diagnostic output."""
+    if secret and secret in text:
+        return text.replace(secret, "***")
+    return text
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s*```$", "", stripped)
+    return stripped.strip()
+
+
+async def probe_llm_endpoint(
+    *,
+    http_client: Optional[httpx.AsyncClient] = None,
+    llm_base_url: Optional[str] = None,
+    llm_api_key: Optional[str] = None,
+    llm_model: Optional[str] = None,
+) -> CheckResult:
+    """
+    Send one minimal structured-JSON classification request to
+    ``{LLM_API_BASE_URL}/chat/completions`` using ``LLM_MODEL`` and report
+    HTTP status, latency, and valid JSON parse (never printing the API key).
+    """
+    dotenv_vals = _parse_dotenv(PROJECT_ROOT / ".env")
+    base_url = (
+        llm_base_url
+        if llm_base_url is not None
+        else (
+            os.environ.get("LLM_API_BASE_URL")
+            or dotenv_vals.get("LLM_API_BASE_URL")
+            or settings.LLM_API_BASE_URL
+            or ""
+        )
+    ).strip().rstrip("/")
+    api_key = (
+        llm_api_key
+        if llm_api_key is not None
+        else (
+            os.environ.get("LLM_API_KEY")
+            or dotenv_vals.get("LLM_API_KEY")
+            or settings.LLM_API_KEY
+            or ""
+        )
+    ).strip()
+    model = (
+        llm_model
+        if llm_model is not None
+        else (
+            os.environ.get("LLM_MODEL")
+            or dotenv_vals.get("LLM_MODEL")
+            or settings.LLM_MODEL
+            or ""
+        )
+    ).strip()
+
+    if not base_url:
+        return CheckResult(
+            name="LLM JSON-mode probe",
+            passed=False,
+            detail="LLM_API_BASE_URL is not configured",
+        )
+    if not api_key:
+        return CheckResult(
+            name="LLM JSON-mode probe",
+            passed=False,
+            detail=f"LLM_API_KEY is not configured (base_url={base_url}, model={model})",
+        )
+    if not model:
+        return CheckResult(
+            name="LLM JSON-mode probe",
+            passed=False,
+            detail=f"LLM_MODEL is not configured (base_url={base_url})",
+        )
+
+    endpoint_url = (
+        base_url
+        if base_url.endswith("/chat/completions")
+        else f"{base_url}/chat/completions"
+    )
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 512,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a marketplace listing classifier. Respond ONLY with a valid "
+                    "JSON object containing keys: delivery_type (string), is_key (boolean)."
+                ),
+            },
+            {
+                "role": "user",
+                "content": "Classify: Elden Ring Xbox Series X|S 25-Digit Digital Key (US)",
+            },
+        ],
+    }
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+    started = time.perf_counter()
+    try:
+        resp = await client.post(
+            endpoint_url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json=payload,
+        )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        if resp.status_code != 200:
+            body_preview = _sanitize_secret((resp.text or "")[:200], api_key)
+            return CheckResult(
+                name="LLM JSON-mode probe",
+                passed=False,
+                detail=(
+                    f"POST {endpoint_url} | model={model} | HTTP {resp.status_code} | "
+                    f"latency={latency_ms:.1f}ms | error={body_preview}"
+                ),
+            )
+
+        data = resp.json()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            return CheckResult(
+                name="LLM JSON-mode probe",
+                passed=False,
+                detail=(
+                    f"POST {endpoint_url} | model={model} | HTTP {resp.status_code} | "
+                    f"latency={latency_ms:.1f}ms | missing choices"
+                ),
+            )
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            return CheckResult(
+                name="LLM JSON-mode probe",
+                passed=False,
+                detail=(
+                    f"POST {endpoint_url} | model={model} | HTTP {resp.status_code} | "
+                    f"latency={latency_ms:.1f}ms | empty message content"
+                ),
+            )
+
+        parsed = json.loads(_strip_json_fences(content))
+        if not isinstance(parsed, dict) or not parsed:
+            return CheckResult(
+                name="LLM JSON-mode probe",
+                passed=False,
+                detail=(
+                    f"POST {endpoint_url} | model={model} | HTTP {resp.status_code} | "
+                    f"latency={latency_ms:.1f}ms | JSON is not a non-empty object"
+                ),
+            )
+
+        safe_parsed = _sanitize_secret(
+            json.dumps(parsed, ensure_ascii=False, separators=(",", ":")),
+            api_key,
+        )
+        return CheckResult(
+            name="LLM JSON-mode probe",
+            passed=True,
+            detail=(
+                f"endpoint={endpoint_url} | model={model} | HTTP {resp.status_code} | "
+                f"latency={latency_ms:.1f}ms | valid_json=True | output={safe_parsed}"
+            ),
+        )
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        return CheckResult(
+            name="LLM JSON-mode probe",
+            passed=False,
+            detail=(
+                f"POST {endpoint_url} | model={model} | latency={latency_ms:.1f}ms | "
+                f"error={_sanitize_secret(str(exc), api_key)}"
+            ),
+        )
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def run_verification(
     *,
     probe_plati_api: bool = False,
+    probe_llm: bool = False,
 ) -> tuple[list[CheckResult], dict[str, Any], list[PlatiEndpointProbe]]:
-    """Execute all baseline readiness checks and optional Plati API probes."""
+    """Execute all baseline readiness checks and optional Plati / LLM API probes."""
     db_snapshot: dict[str, Any] = {}
     git_info = get_git_baseline()
 
@@ -931,6 +1123,8 @@ async def run_verification(
         await check_digiseller_auth_and_perms(),
         await check_portal_health(),
     ]
+    if probe_llm:
+        results.append(await probe_llm_endpoint())
 
     probes = await probe_plati_api_endpoints() if probe_plati_api else []
     report_meta = {
@@ -1001,6 +1195,11 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Perform read-only probes on Plati Partner/XML and Digiseller JSON endpoints.",
     )
+    parser.add_argument(
+        "--probe-llm",
+        action="store_true",
+        help="Send one minimal JSON-mode classification probe to LLM_API_BASE_URL using LLM_MODEL.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1015,7 +1214,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = _parse_args(argv)
     results, meta, probes = asyncio.run(
-        run_verification(probe_plati_api=bool(args.probe_plati_api))
+        run_verification(
+            probe_plati_api=bool(args.probe_plati_api),
+            probe_llm=bool(args.probe_llm),
+        )
     )
     print(_format_baseline_report(results, meta, probes))
     passed_count = sum(1 for item in results if item.passed)

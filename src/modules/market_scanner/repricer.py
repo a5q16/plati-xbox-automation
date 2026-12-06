@@ -37,6 +37,7 @@ from src.core.pricing import calculate_min_sell_price, calculate_net_profit
 from src.core.schemas import CompetitorListing
 from src.db.models import (
     DigisellerListing,
+    InventoryLot,
     MSAccount,
     MSAccountStatus,
     SystemSetting,
@@ -47,6 +48,7 @@ from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer, _build_sear
 from src.modules.market_scanner.scanner_service import (
     compute_effective_funding_rate,
     is_panic_stopped,
+    resolve_listing_cost_and_rate,
 )
 
 _TWO_DP = Decimal("0.01")
@@ -607,8 +609,11 @@ class RepricerService:
         ).all()
 
         stmt = (
-            select(DigisellerListing, XboxGame)
+            select(DigisellerListing, XboxGame, InventoryLot)
             .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .outerjoin(
+                InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+            )
             .where(DigisellerListing.is_active.is_(True))
         )
         if digiseller_product_ids is not None:
@@ -644,7 +649,7 @@ class RepricerService:
         outcome_by_digi_pid: dict[int, RepriceListingOutcome] = {}
 
         # Batch-load PLATI_COMP_CACHE:{xbox_product_id} and LISTING_FLOOR:{pid} entries
-        cache_keys = [plati_comp_cache_key(game.product_id) for _, game in active_rows]
+        cache_keys = [plati_comp_cache_key(game.product_id) for _, game, _ in active_rows]
         cache_rows = (
             await session.scalars(
                 select(SystemSetting).where(SystemSetting.key.in_(cache_keys))
@@ -657,7 +662,7 @@ class RepricerService:
                 cached_by_xbox_pid[row.key[len(PLATI_COMP_CACHE_PREFIX) :]] = parsed_cache
 
         floor_keys = [
-            listing_floor_key(listing.digiseller_product_id) for listing, _ in active_rows
+            listing_floor_key(listing.digiseller_product_id) for listing, _, _ in active_rows
         ]
         floor_rows = (
             await session.scalars(
@@ -684,7 +689,7 @@ class RepricerService:
 
         if use_fast_hybrid:
             all_cached_pids: list[int] = []
-            for _, game in active_rows:
+            for _, game, _ in active_rows:
                 cache_entry = cached_by_xbox_pid.get(game.product_id.upper())
                 if cache_entry:
                     for cpid in cache_entry.get("competitor_pids") or []:
@@ -727,10 +732,10 @@ class RepricerService:
                         errors_by_digi_pid[listing.digiseller_product_id] = exc
 
             await asyncio.gather(
-                *(_fetch_row_fast(listing, game) for listing, game in active_rows)
+                *(_fetch_row_fast(listing, game) for listing, game, _ in active_rows)
             )
         else:
-            for listing, game in active_rows:
+            for listing, game, _ in active_rows:
                 try:
                     comps = await plati_analyzer.find_key_competitors(
                         game.title,
@@ -741,11 +746,12 @@ class RepricerService:
                     errors_by_digi_pid[listing.digiseller_product_id] = exc
 
         cache_dirty = False
-        for listing, game in active_rows:
-            xbox_cost = _resolve_xbox_cost(game)
-            eff_rate = compute_effective_funding_rate(
+        for listing, game, lot in active_rows:
+            xbox_cost, eff_rate, _ = resolve_listing_cost_and_rate(
+                listing,
+                game,
                 accounts,
-                xbox_cost,
+                inventory_lot=lot,
                 now=now_utc,
                 strategy=self._strategy,
                 default_rate=default_rate,
