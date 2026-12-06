@@ -1,8 +1,8 @@
 # PROGRESS.md — Plati Arbitrage Platform Implementation Tracker
 
-> **Handoff Status:** Phase 2 of 4 (**Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config**) complete on top of Hybrid Production Architecture + Option C Search Engine (run `python scripts/verify_system.py` for live `HEAD` commit hash).
+> **Handoff Status:** Phase 3 of 4 (**Independent Local `winner_finder` Engine — Plati-First + Seller Spy + Demand Velocity + 4-Layer Classifier w/ Groq Fallback + Evidence Cards**) complete on top of Hybrid Production Architecture + Option C Search Engine (run `python scripts/verify_system.py` for live `HEAD` commit hash).
 > **Architecture Reference:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) (`Status: IMPLEMENTED`) documents the Option C Hybrid search pipeline, 7 forensic fixes, and `PLATI_COMP_CACHE:{xbox_product_id}` Repricer fast path.
-> **HARD LOCK REMINDER:** `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**. (`src/db/models.py` was unlocked in Phase 2 for additive schema only; `handlers.py` refactoring into sub-routers remains intentionally deferred until post-Pilot.)
+> **HARD LOCK REMINDER:** `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**, `src/db/models.py` remains unchanged from Phase 2, and `src/modules/telegram_bot/handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.
 
 ---
 
@@ -21,8 +21,14 @@
    - Added `/set_stock <digiseller_product_id> <qty> <unit_cost_usd> [on_demand]` (`handlers.py`, `bot.py` `ADMIN_COMMANDS`) and `[STOCKED qty@cost]` vs `[ON-DEMAND]` badges in `/listings`.
    - Configured OpenAI-compatible Groq LLM settings (`LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL=openai/gpt-oss-120b`) in `src/core/config.py` and `.env.example`, plus `--probe-llm` JSON-mode check in `scripts/verify_system.py`.
    - Synchronized `PROGRESS.md`, `CONTRACTS.md`, and `PROJECT_SNAPSHOT.md` (`225 passed` pytest suite across 10 test modules).
-3. **Phase 3 — Winner Finder & Demand Intelligence Engine:**
-   - Build Winner Finder using Phase 1 `--probe-plati-api` verified endpoints (`api.digiseller.com/api/cataloguer/front/products?sortBy=popular`, `cataloguer/front/categories`, `plati.market/feed_games.yml`, `plati.market/api/suggest.ashx`, `api.digiseller.ru/api/reviews`, `api.digiseller.ru/api/seller-goods`).
+3. **Phase 3 — Winner Finder & Demand Intelligence Engine (COMPLETED):**
+   - Added configurable Winner Finder thresholds in `src/core/config.py` and `.env.example` (`WINNER_LOW_TICKET_MAX_PRICE_USD=50.00`, `WINNER_LOW_TICKET_MIN_PROFIT_USD=1.75`, `WINNER_HIGH_VELOCITY_REVIEWS_7D=3`, `WINNER_HIGH_VELOCITY_SALES_DELTA_24H=2`, `WINNER_LLM_CONFIDENCE_THRESHOLD=0.80`, `WINNER_SEED_SELLERS`).
+   - Built independent package `src/modules/winner_finder/` (`schemas.py`, `discovery.py`, `demand.py`, `classifier.py`, `engine.py`, `evidence_card.py`):
+     - Plati-First discovery (`api.digiseller.com/api/cataloguer/front/products` `sortBy=popular` `37799-80935`), Seed + 2-wave Auto-Discover Seller Spy (`plati.market/xml/seller_goods.asp`), canonical `(base_title, edition)` clustering, Xbox US matching (`search_xbox_product_by_title` + `DisplayCatalog v7.0`), and Option C competitor hydration (`PlatiAnalyzer` `suggest.ashx` + `/games/product/{id_cb}` + `block_goods_category_2.asp` + `list2` + paced `/data`).
+     - Live demand velocity (`GET https://api.digiseller.ru/api/reviews`), `CompetitorPriceHistory` persistence, monotonic non-hidden `sales_delta_24h`, and 7-day `price_7d_min`/`price_7d_max`/`price_stability_score`.
+     - Strict 4-layer deterministic + Groq JSON fallback classifier (`key_25digit`, `account`, `activation`, `dlc`, `service_or_bot`, `unknown`; benign `"1"` on first-entry titles; price anomaly signal + Pydantic-validated Groq JSON fallback with fail-closed behavior when key is missing, HTTP fails, confidence `< 0.80`, or non-key).
+     - Two-stage Hard Gates + Tiered `< $50` High-Velocity Profit Rule (`src/core/pricing.py` locked) + Composite Ranking, staging `MarketOpportunity(status="pending_approval")` & `PLATI_COMP_CACHE:{xbox_product_id}` (including `excluded_pids`), plus bilingual Evidence Cards reusing `deal_cards.py` inline buttons.
+   - Added local CLI runner `scripts/run_winner_finder.py` (`--max-candidates`, `--no-telegram`, `--no-llm`, `--output-json`, SQLite warning banner) and `tests/test_winner_finder.py` (`230 passed` pytest suite across 11 test modules).
 4. **Phase 4 — Multi-Supplier Automation, Observability & Live Cutover:**
    - Automated inventory routing across suppliers, fulfillment SLAs/telemetry, and controlled `DRY_RUN=false` production cutover checklist.
 
@@ -42,8 +48,8 @@
 
 ## Core Foundation
 
-- [x] `src/core/config.py` — `Settings` via `pydantic-settings` (`DRY_RUN=True`, `PAYOUT_CURRENCY="WMT"`, `REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, business & safety limits)
-- [x] `.env.example` — Documented environment configuration template (`REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`)
+- [x] `src/core/config.py` — `Settings` via `pydantic-settings` (`DRY_RUN=True`, `PAYOUT_CURRENCY="WMT"`, `REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `WINNER_*` thresholds, business & safety limits)
+- [x] `.env.example` — Documented environment configuration template (`REPRICER_INTERVAL_MINUTES=5`, `CRON_SECRET`, `LLM_API_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `WINNER_*`)
 - [x] `requirements.txt` & `vercel.json` — Clean Vercel serverless Python dependency manifest (`asyncpg>=0.29`, FastAPI, aiogram, SQLAlchemy) and `src/main.py` `maxDuration=60` configuration
 - [x] `src/core/pricing.py` — Pure `Decimal` financial engine (`calculate_net_profit`, `calculate_min_sell_price`, `select_best_ms_account`) — **LOCKED, DO NOT MODIFY**
 - [x] `src/core/schemas.py` — Shared Pydantic v2 schemas (`CONTRACTS.md` §2)
@@ -129,3 +135,16 @@
 - [x] `src/modules/ms_gifter_worker/outlook_oauth.py` — `OutlookOAuthReader`: OAuth2 token refresh (`login.microsoftonline.com`), IMAP `XOAUTH2` (`outlook.office365.com:993`) + Graph `/me/messages` fallback, 25-char Xbox gift key & 4–8 digit security OTP extraction, `DRY_RUN` simulation
 - [x] `src/modules/ms_gifter_worker/assisted_fulfillment.py` — `dispatch_assisted_order`, mobile-first Admin Fulfillment Card (Xbox Store & MS Order History URL buttons, tap-to-copy credentials, primary manual entry & switch account, secondary Outlook OAuth2 auto-capture/OTP for `outlook_oauth2` accounts), `complete_order_delivery` (idempotent `FOR UPDATE` balance/quota updates + auto-retire `< $1.00` to `disabled`/`retired_zeroed` + Digiseller chat key & RU/EN complimentary bonus gift / honest-review invite)
 - [x] `tests/test_ms_gifter_worker.py` — Unit tests for parser/encryption, regex extraction, OAuth/IMAP/Graph & `DRY_RUN`, dispatch, idempotent delivery, honest-review compliance wording, and account switching
+
+---
+
+## Module F — `winner_finder` (`src/modules/winner_finder/`)
+
+- [x] `src/modules/winner_finder/schemas.py` — Pydantic v2 contracts (`LLMClassificationResult`, `PlatiRawListing`, `DiscoveredCandidateCluster`, `ClassificationVerdict`, `DemandMetrics`, `WinnerCandidateEvaluation`, `DiscoveryStats`, `WinnerFinderReport`)
+- [x] `src/modules/winner_finder/discovery.py` — `PlatiFirstDiscovery`: Source A (`cataloguer/front/products` `sortBy=popular`), Source B (`seller_goods.asp` seed + 2-wave auto-discovered sellers), canonical `(base_title, edition)` clustering, Source C Xbox US matching + Option C competitor collection (`PlatiAnalyzer`)
+- [x] `src/modules/winner_finder/demand.py` — `fetch_product_reviews_7d()` (`GET /api/reviews`), `record_competitor_snapshots()` (`CompetitorPriceHistory`), and `compute_historical_demand_metrics()` (`sales_delta_24h`, `price_7d_min`/`max`, `price_stability_score`)
+- [x] `src/modules/winner_finder/classifier.py` — `FourLayerClassifier` & `GroqClassifierClient`: 4-layer deterministic + Pydantic-validated Groq JSON fallback (fail-closed on missing key, HTTP error, `< 0.80` confidence, or non-`key_25digit`)
+- [x] `src/modules/winner_finder/engine.py` — `WinnerFinderEngine`, `evaluate_profit_tier()`, `rank_winners()`: Hard Gates + Tiered `< $50` High-Velocity `$1.75` vs Standard `$3.50` profit rule via locked `src/core/pricing.py`, composite ranking, `MarketOpportunity(status="pending_approval")`, and `PLATI_COMP_CACHE:{xbox_product_id}` (with `excluded_pids`)
+- [x] `src/modules/winner_finder/evidence_card.py` — `format_evidence_card()` & `send_evidence_card()` bilingual AR/EN Evidence Cards reusing `deal_cards.py` inline controls
+- [x] `scripts/run_winner_finder.py` — Local CLI runner (`--max-candidates 40`, `--no-telegram`, `--no-llm`, `--output-json`, SQLite warning banner)
+- [x] `tests/test_winner_finder.py` — Comprehensive tests for Plati-First discovery/dedup, 4-layer classifier traps & benign `"1"`, selective fail-closed Groq fallback, tiered profit gates, `CompetitorPriceHistory` + `sales_delta_24h`, and Evidence Cards

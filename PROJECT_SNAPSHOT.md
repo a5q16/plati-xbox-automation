@@ -1,8 +1,8 @@
 # PROJECT_SNAPSHOT.md
 
-Updated at: `2026-12-06T19:25:00+01:00`
-Baseline Prior Commit: `62af347` (run `python scripts/verify_system.py` for live `HEAD` commit hash)
-Phase: **Phase 2 of 4 — Safe Schema Migration (Stocked vs On-Demand + Competitor Price History + Pinned Repricer Fields) & Groq LLM Config**
+Updated at: `2026-12-06T19:55:00+01:00`
+Baseline Prior Commit: `b00a980` (run `python scripts/verify_system.py` for live `HEAD` commit hash)
+Phase: **Phase 3 of 4 — Independent Local `winner_finder` Engine (Plati-First + Competitor Store Spy + Demand Velocity + 4-Layer Classifier w/ Groq Fallback + Evidence Cards)**
 
 ---
 
@@ -22,6 +22,7 @@ Phase: **Phase 2 of 4 — Safe Schema Migration (Stocked vs On-Demand + Competit
 │   ├── inspect_competitors.py
 │   ├── local_scan.py
 │   ├── migrate_phase2.py
+│   ├── run_winner_finder.py
 │   ├── test_live_scan.py
 │   └── verify_system.py
 ├── src
@@ -62,14 +63,22 @@ Phase: **Phase 2 of 4 — Safe Schema Migration (Stocked vs On-Demand + Competit
 │   │   │   ├── account_parser.py
 │   │   │   ├── assisted_fulfillment.py
 │   │   │   └── outlook_oauth.py
-│   │   └── telegram_bot
+│   │   ├── telegram_bot
+│   │   │   ├── __init__.py
+│   │   │   ├── _helpers.py
+│   │   │   ├── bot.py
+│   │   │   ├── deal_cards.py
+│   │   │   ├── guards.py
+│   │   │   ├── handlers.py         # sub-router refactor deferred post-Pilot
+│   │   │   └── scheduler.py
+│   │   └── winner_finder
 │   │       ├── __init__.py
-│   │       ├── _helpers.py
-│   │       ├── bot.py
-│   │       ├── deal_cards.py
-│   │       ├── guards.py
-│   │       ├── handlers.py         # sub-router refactor deferred post-Pilot
-│   │       └── scheduler.py
+│   │       ├── classifier.py
+│   │       ├── demand.py
+│   │       ├── discovery.py
+│   │       ├── engine.py
+│   │       ├── evidence_card.py
+│   │       └── schemas.py
 │   ├── __init__.py
 │   └── main.py
 ├── tests
@@ -84,7 +93,8 @@ Phase: **Phase 2 of 4 — Safe Schema Migration (Stocked vs On-Demand + Competit
 │   ├── test_pricing_and_db.py
 │   ├── test_repricer.py
 │   ├── test_telegram_deals_scheduler.py
-│   └── test_telegram_handlers.py
+│   ├── test_telegram_handlers.py
+│   └── test_winner_finder.py
 ├── .env.example
 ├── .gitignore
 ├── CONTRACTS.md
@@ -105,25 +115,27 @@ Phase: **Phase 2 of 4 — Safe Schema Migration (Stocked vs On-Demand + Competit
   - Fulfillment Portal (`/health`, `/redeem`, `/bonus`, `/api/order-status`, `/api/claim-bonus` — complimentary Steam bonus keys with zero positive-review gating)
   - `GET /api/cron/fast` (Sale Expiry Guard skipping `stocked` listings + `RepricerService` with `REPRICE_LAST_SIG:{pid}` deduplication & safe `LISTING_FLOOR:{pid}` >= breakeven + Chat Redirect + 24h Quota Reset / Low-Balance Guard skipping `stocked` listings)
   - `GET /api/cron/scan` (lightweight 3-game fallback on `VERCEL=1`; `/scan` instructs running `scripts/local_scan.py` locally)
-- **Local Windows PC (`scripts/local_scan.py`)**:
-  - Full-catalog Xbox US + Plati.market Option C scanner (`max_games=100`, `min_list_price=$14.99`), populating `PLATI_COMP_CACHE:{xbox_product_id}` and pushing Deal Cards without Telegram polling.
+- **Local Windows PC (`scripts/local_scan.py`, `scripts/run_winner_finder.py`)**:
+  - Full-catalog Xbox US + Plati.market Option C scanner (`max_games=100`, `min_list_price=$14.99`) and independent Phase 3 Plati-First Winner Finder (`--max-candidates 40`), populating `CompetitorPriceHistory` + `PLATI_COMP_CACHE:{xbox_product_id}` (with `excluded_pids`) and pushing Deal / Evidence Cards directly without Telegram polling.
 - **Database (`src/db/session.py`, `migrations/002_phase2_inventory_and_history.sql`, `scripts/migrate_phase2.py`)**:
   - Shared Supabase PostgreSQL required across Vercel and Local PC (`scripts/verify_system.py` enforces `postgresql` dialect check and fails if `.env` points to `sqlite`).
   - Phase 2 additive schema (`SCHEMA_VERSION=2`): `inventory_lots` (`InventoryLot`), `competitor_price_history` (`CompetitorPriceHistory`), and 7 additive columns on `digiseller_listings` (`fulfillment_mode`, `cost_basis_usd`, `inventory_lot_id`, `pinned_competitor_ids`, `excluded_competitor_ids`, `pinned_plati_id_cb`, `pinned_plati_id_c`).
-- **Core Locks & Deferrals (Phase 2):**
+- **Core Locks & Deferrals (Phase 3):**
   - `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**.
-  - `src/modules/telegram_bot/handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot (only `/set_stock` and `/listings` stocked badge added).
+  - `src/db/models.py` remains unchanged from Phase 2.
+  - `src/modules/telegram_bot/handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.
 
 ---
 
 ## 3. Verified Test Baseline (`python -m pytest -v`)
 
-All 10 test modules pass (`225 passed` total):
+All 11 test modules pass (`230 passed` total):
 
 | Test File | Scope |
 |-----------|-------|
 | `tests/test_pricing_and_db.py` | Pure `Decimal` pricing math, config invariants (`WMT`, `DRY_RUN`), DB constraints |
 | `tests/test_phase2_migration_and_stock.py` | Phase 2 ORM models (`InventoryLot`, `CompetitorPriceHistory`, `DigisellerListing`), idempotent `migrate_phase2.py` zero-data-loss & double-run no-op, `stocked` expiry/repricer/low-balance guard, `/set_stock` & `/listings` badges, Groq LLM config & `--probe-llm` |
+| `tests/test_winner_finder.py` | Phase 3 Plati-First discovery + seed/auto seller dedup, 4-layer classifier (bots/accounts/activations/DLCs/benign `"1"`/real sample JSONs), selective fail-closed Groq LLM fallback, tiered `< $50` high-velocity profit gate & Gate 5 skips, `CompetitorPriceHistory` + `sales_delta_24h` + `PLATI_COMP_CACHE` (`excluded_pids`), Evidence Cards & SQLite warning banner |
 | `tests/test_market_scanner.py` | Xbox US DisplayCatalog/Emerald, Option C Plati discovery (`suggest` + facets + `cataloguer` + `list2` + paced `/data`), 7 forensic filters |
 | `tests/test_repricer.py` | `RepricerService`, `REPRICE_LAST_SIG:{pid}` spam deduplication, `/set_floor` breakeven safety guard & `/listings`, `/auto_sync`, `verify_system.py` baseline + `--probe-plati-api` |
 | `tests/test_digiseller_client.py` | Fernet crypto, Digiseller SHA-256 auth cache, `DRY_RUN`/`PANIC_STOP` guards, v1 endpoints |
@@ -163,5 +175,5 @@ Running `python scripts/verify_system.py --probe-plati-api` (2026-12-06) establi
 
 - **Phase 1 — Operational Baseline & Compliance Cleanup (Completed):** Honest-review Steam bonus compliance, Repricer cron deduplication, `/set_floor` breakeven safety guard, `verify_system.py` baseline + `--probe-plati-api`, doc & test sync.
 - **Phase 2 — Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config (Completed):** Unlocked `models.py` for additive schema (`InventoryLot`, `CompetitorPriceHistory`, and `DigisellerListing` stocked/pinned fields; `pricing.py` remains **LOCKED**, `handlers.py` sub-router refactor deferred post-Pilot), created idempotent `migrations/002_phase2_inventory_and_history.sql` + `scripts/migrate_phase2.py`, protected `stocked` listings in `check_expiry_and_profit_guard()`, added `/set_stock` + `/listings` badges, and wired Groq LLM config + `verify_system.py --probe-llm` (`225 passed` pytest suite).
-- **Phase 3 — Winner Finder & Demand Intelligence:** Use verified `cataloguer/front/products?sortBy=popular`, `feed_games.yml`, `suggest.ashx`, and `/api/reviews` endpoints to rank high-velocity, underserved SKUs across suppliers.
+- **Phase 3 — Winner Finder & Demand Intelligence (Completed):** Independent `src/modules/winner_finder/` (`discovery.py`, `demand.py`, `classifier.py`, `engine.py`, `evidence_card.py`) + `scripts/run_winner_finder.py` implementing Plati-First popularity + Seed/Auto-Discover seller spy, live `/api/reviews` + `CompetitorPriceHistory` velocity & 7d stability, 4-layer deterministic + fail-closed Groq JSON classifier, Hard Gates + Tiered `< $50` High-Velocity `$1.75` / Standard `$3.50` profit rule via locked `src/core/pricing.py`, `PLATI_COMP_CACHE` (`excluded_pids`), and bilingual Evidence Cards (`230 passed` pytest suite).
 - **Phase 4 — Multi-Supplier Automation & Scale:** Automated key-pool routing, fulfillment telemetry/SLAs, and controlled `DRY_RUN=false` production cutover.

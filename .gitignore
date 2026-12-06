@@ -12,4 +12,5 @@ logs/
 ms_profiles/
 cloudflared.exe
 .vercel/
+reports/
 

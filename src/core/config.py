@@ -119,6 +119,18 @@ class Settings(BaseSettings):
     LLM_MODEL: str = "openai/gpt-oss-120b"
 
     # ------------------------------------------------------------------ #
+    #  Winner Finder (Phase 3)                                             #
+    # ------------------------------------------------------------------ #
+    WINNER_LOW_TICKET_MAX_PRICE_USD: Decimal = Decimal("50.00")
+    WINNER_LOW_TICKET_MIN_PROFIT_USD: Decimal = Decimal("1.75")
+    WINNER_HIGH_VELOCITY_REVIEWS_7D: int = 3
+    WINNER_HIGH_VELOCITY_SALES_DELTA_24H: int = 2
+    WINNER_LLM_CONFIDENCE_THRESHOLD: float = 0.80
+    WINNER_SEED_SELLERS: str = (
+        "NeMeNi,LMAO_94,FreshKeys,Gamesfor_Xbox,ossis,xboxigri,GamesSales,GamingParadise"
+    )
+
+    # ------------------------------------------------------------------ #
     #  Logging                                                             #
     # ------------------------------------------------------------------ #
     LOG_LEVEL: str = "DEBUG"
@@ -182,6 +194,18 @@ class Settings(BaseSettings):
     @property
     def repricer_min_change_decimal(self) -> Decimal:
         return Decimal(str(self.REPRICER_MIN_CHANGE_USD))
+
+    @property
+    def winner_low_ticket_max_price_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_LOW_TICKET_MAX_PRICE_USD))
+
+    @property
+    def winner_low_ticket_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_LOW_TICKET_MIN_PROFIT_USD))
+
+    @property
+    def winner_seed_sellers_list(self) -> list[str]:
+        return [s.strip() for s in str(self.WINNER_SEED_SELLERS).split(",") if s.strip()]
 
 
 # Singleton — import this everywhere
