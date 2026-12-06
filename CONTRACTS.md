@@ -10,9 +10,9 @@
 > - **Supabase PostgreSQL (`src/db/session.py`)**: Shared cloud database across Vercel and Local PC.
 > - **Local Windows PC (`scripts/local_scan.py`)**: Runs heavy Xbox US + Plati.market scanning without 60s serverless timeouts and pushes Telegram Deal Cards directly without Bot polling (`/scan` on `VERCEL=1` redirects to `scripts/local_scan.py`).
 >
-> **LOCKED CORE MODULES:** `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**. (`src/db/models.py` was unlocked in Phase 2 for additive tables/columns and remains unchanged in Phase 3; `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)
+> **LOCKED CORE MODULES:** `src/core/pricing.py` remains **LOCKED — DO NOT MODIFY**. (`src/db/models.py` was unlocked in Phase 2 for additive tables/columns and remains unchanged in Phase 3 & Phase 4; `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)
 > **IMPLEMENTED SEARCH ENGINE:** [RESEARCH_SEARCH_ENGINE.md](RESEARCH_SEARCH_ENGINE.md) (`Status: IMPLEMENTED`) documents the Option C Hybrid search architecture (`suggest.ashx` + `/games/product/{id_cb}` + `block_goods_category_2.asp` + Cataloguer `37799-80935` + `list2` + paced `/data`) and `SystemSetting("PLATI_COMP_CACHE:{xbox_product_id}")` caching powering Vercel's fast Repricer.
-> **ROADMAP:** Phase 3 of 4 (`Independent Local winner_finder Engine`) complete — see §11 and [PROGRESS.md](PROGRESS.md) for Phases 1–4.
+> **ROADMAP:** **Phase 4 Code Complete — Ready for Pilot Cutover** (`Fail-Closed Pinned Repricer, Stocked Lot Accounting & Pilot Cutover Readiness`) — see §11 and [PROGRESS.md](PROGRESS.md) for Phases 1–4.
 
 ---
 
@@ -470,20 +470,26 @@ def calculate_breakeven_sell_price(...) -> Decimal:
     """Exact mathematical breakeven ceil_2dp((xbox_cost * funding_rate) / (1 - total_fee_pct)) via calculate_min_sell_price(..., min_profit_usd=0)."""
     ...
 
-def compute_reprice_decision(...) -> ...:
-    """Pure competitive repricing: $0.02 undercut, upward recovery, $3.50 stop-loss floor via calculate_min_sell_price (clamped >= breakeven_floor even when custom floor set)."""
+def compute_reprice_decision(
+    ...,
+    fail_closed_mode: Optional[Literal["stale", "uncertain", "no_competitor"]] = None,
+) -> ...:
+    """Fail-closed competitive repricing: $0.02 undercut, upward recovery, $3.50 stop-loss floor via calculate_min_sell_price (clamped >= breakeven_floor even when custom floor set); holds on stale/uncertain/no_competitor unless current_price < hard_floor (or breakeven for stale/uncertain)."""
     ...
 
 class RepricerService:
     async def run_reprice_cycle(self, session: AsyncSession, ...) -> ...:
         """
-        Run competitive repricing for tracked active DigisellerListing rows.
+        Run fail-closed competitive repricing for tracked active DigisellerListing rows.
         Executed every ~5m on Vercel (/api/cron/fast) or locally via /reprice.
-        Reads SystemSetting('PLATI_COMP_CACHE:{xbox_product_id}') populated by
-        scripts/local_scan.py / /check / /auto_sync, honors per-listing safe custom
-        floors SystemSetting('LISTING_FLOOR:{pid}') (>= breakeven), deduplicates
-        scheduled cron alerts via SystemSetting('REPRICE_LAST_SIG:{pid}'), and
-        executes ONE shared POST /api/products/list2 call + lightweight facet check in < 10s.
+        Merges listing pinned_competitor_ids / excluded_competitor_ids with
+        PLATI_COMP_CACHE:{xbox_product_id} excluded_pids (+ DIGISELLER_SELLER_ID), honors
+        pinned_plati_id_cb/c, executes ONE shared POST /api/products/list2 batch + lightweight
+        facet check in < 10s, resolves stocked cost_basis_usd (rate=1.00) vs on_demand Xbox cost,
+        rejects unpinned price anomalies (<45% cost or <60% pinned peer median) with deduplicated
+        inline [🚫 استبعاد] / [📌 تثبيت كمنافس] Telegram alerts, logs 60m-throttled
+        CompetitorPriceHistory snapshots, and records guarded overrides in
+        SystemSetting('AUDIT_REPRICER_OVERRIDES') (100-entry ring buffer).
         """
         ...
 
@@ -716,10 +722,10 @@ class DigisellerClient:
 
 ### 5.1 Responsibilities
 
-1. Expose 24 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
+1. Expose 26 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
 2. Send rich Deal Cards (`deal_cards.py`) with Top-3 Plati competitor ladder (`format_competitor_ladder`), 2-step Draft Preview & Edit workflow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`), and listing pause controls (`pause_listings_from_alerts`).
 3. Manage MS accounts (`/add_acc` with manual/skip 2FA & direct proxy callbacks `add_acc_skip:totp_secret|proxy_url`, `/import_accs`, `/accounts`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`).
-4. Control scanning, diagnostics, repricing, safe per-listing floors, stocked key lots, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/set_floor`, `/set_stock`, `/sync_listings`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`). *(Note: `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)*
+4. Control scanning, diagnostics, repricing, safe per-listing floors, pinned/excluded competitor lists, stocked key lots, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/set_floor`, `/set_stock`, `/pin_comp`, `/exclude_comp`, `/sync_listings`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) plus inline callbacks (`reprice_exclude:`, `reprice_pin:`, `pause_listing:`, `autosync_unignore:`). *(Note: `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)*
 5. Dispatch Assisted Manual Fulfillment Cards and reprice/stop-loss alerts to `TELEGRAM_ADMIN_ID`.
 
 ### 5.2 Command Contracts (`ADMIN_COMMANDS` — `aiogram` 3.x)
@@ -735,9 +741,11 @@ All commands and callbacks are gated to `settings.TELEGRAM_ADMIN_ID`:
 | `/add_steam_keys` | Bulk import complimentary bonus Steam keys into `SteamBonusKey` |
 | `/scan` | Acquires `SCAN_LOCK_UNTIL` DB lease. When `VERCEL=1`, blocks heavy scan to avoid 60s timeout and instructs admin to run `python scripts/local_scan.py` locally |
 | `/check <game>` | On-demand single-game lookup via `search_xbox_product_by_title()` (with Russian edition normalization) + Plati Option C competitor check, `PLATI_COMP_CACHE` update & profitability breakdown |
-| `/listings`, `/sync_listings`, `/reprice` | View tracked `DigisellerListing` rows (with `[STOCKED qty@cost]` / `[ON-DEMAND]` badges and custom/auto floors), sync from Digiseller seller goods, trigger immediate `RepricerService.run_reprice_cycle()` (always replies even if cron sig matches) |
-| `/set_floor <id> <price\|auto>` | Save/clear `SystemSetting('LISTING_FLOOR:{pid}')`; enforces hard safety guard rejecting any price below mathematical breakeven (`calculate_breakeven_sell_price`) |
-| `/set_stock <id> <qty> <unit_cost_usd> [on_demand]` | Create `InventoryLot` and switch listing to `stocked` (`cost_basis_usd`, `inventory_lot_id`), replying with breakeven and target `$3.50`-profit prices; passing `on_demand` or `qty=0` reverts to `on_demand` |
+| `/listings`, `/sync_listings`, `/reprice` | View tracked `DigisellerListing` rows (with `[STOCKED qty@cost]` / `[ON-DEMAND]` badges, custom/auto floors, and `Pinned: N \| Excl: M`), sync from Digiseller seller goods, trigger immediate `RepricerService.run_reprice_cycle()` (always replies even if cron sig matches) |
+| `/set_floor <id> <price\|auto>` | Save/clear `SystemSetting('LISTING_FLOOR:{pid}')` & append `AUDIT_REPRICER_OVERRIDES`; enforces hard safety guard rejecting any price below mathematical breakeven (`calculate_breakeven_sell_price`) |
+| `/set_stock <id> <qty> <unit_cost_usd> [on_demand]` | Create `InventoryLot`, switch listing to `stocked` (`cost_basis_usd`, `inventory_lot_id`), & append `AUDIT_REPRICER_OVERRIDES`, replying with breakeven and target `$3.50`-profit prices; passing `on_demand` or `qty=0` reverts to `on_demand` |
+| `/pin_comp <id> <comp_ids...\|clear>` | Add/clear IDs in `DigisellerListing.pinned_competitor_ids` (removing them from `excluded_competitor_ids` if present) & append `AUDIT_REPRICER_OVERRIDES` |
+| `/exclude_comp <id> <comp_ids...\|clear>` | Add/clear IDs in `DigisellerListing.excluded_competitor_ids` (removing them from `pinned_competitor_ids` if present) & append `AUDIT_REPRICER_OVERRIDES` (also triggered one-tap via inline `reprice_exclude:{pid}:{comp}` & `reprice_pin:{pid}:{comp}` anomaly buttons) |
 | `/auto_sync` | Partner-safe opt-in sync: scans unlisted Digiseller seller goods (excluding `AUTO_SYNC_IGNORED:{pid}`) with `[Track & Reprice]` (`autosync_track`), `[Ignore]` (`autosync_ignore` + inline `[↩️ Undo]` `autosync_unignore:`), `[Review]` (`autosync_review`), and `[🔗 ربط يدوي بـ Xbox ID]` (`autosync_manual:` FSM pre-order / US cost linking) |
 | `/unignore <id...>`, `/ignore_partner <id...>` | Remove `AUTO_SYNC_IGNORED:{id}` rows or bulk-ignore partner listing IDs (also setting `DigisellerListing.is_active=False` if previously tracked) |
 | `/panic_stop`, `/resume`, `/cancel` | Toggle `SystemSetting(key='PANIC_STOP')` (`true`/`false`), cancel active FSM dialog |
@@ -988,8 +996,12 @@ async def complete_order_delivery(
       1. Validate key format (^[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}$).
       2. Enforce strict idempotency (return False if already delivered).
       3. Set Order.delivered_xbox_key = xbox_key, Order.status = 'delivered'.
-      4. Update MSAccount: balance_usd -= xbox_price, gifts_sent_24h += 1,
-                           gifts_sent_14d += 1, last_gift_at = now.
+      4. If listing.fulfillment_mode == 'stocked' and listing.inventory_lot_id is set:
+         lock InventoryLot FOR UPDATE and decrement quantity_remaining = max(0, qty - 1)
+         (append low-stock / lot-exhausted notice if quantity_remaining == 0).
+         Do NOT deduct MSAccount.balance_usd when order.assigned_ms_account_id is None.
+         Otherwise update MSAccount: balance_usd -= xbox_price, gifts_sent_24h += 1,
+         gifts_sent_14d += 1, last_gift_at = now.
       5. Post key + bilingual RU/EN complimentary bonus gift / honest-review invite via
          digiseller_client.reply_to_chat(invoice_id, ...).
       6. Send delivery confirmation to admin on Telegram.
@@ -1138,4 +1150,4 @@ class PanicStopError(PlatiBotError):
 | **Phase 1 — Operational Baseline & Compliance Cleanup** | Remove positive-review / >= 4-star gating from Steam bonus flow (`assisted_fulfillment.py`, `routes.py`, `redeem.html`); deduplicate scheduled `/api/cron/fast` repricer alerts (`REPRICE_LAST_SIG:{pid}`); enforce mathematical breakeven safety guard on `/set_floor` (`LISTING_FLOOR:{pid}`); upgrade `scripts/verify_system.py` single source-of-truth baseline + `--probe-plati-api`; sync docs & tests (`pricing.py` & `models.py` locked) | **Completed** |
 | **Phase 2 — Safe Schema Migration, Stocked vs On-Demand & Groq LLM Config** | Unlock `models.py` for additive schema (`InventoryLot`, `CompetitorPriceHistory`, and `DigisellerListing` stocked/pinned fields; `pricing.py` remains **LOCKED**, `handlers.py` refactor deferred post-Pilot), add idempotent `migrations/002_phase2_inventory_and_history.sql` + `scripts/migrate_phase2.py`, protect `stocked` listings in `check_expiry_and_profit_guard()`, add `/set_stock` + `/listings` badge, configure Groq LLM settings + `verify_system.py --probe-llm` | **Completed** |
 | **Phase 3 — Winner Finder & Demand Intelligence** | Independent local `src/modules/winner_finder/` (`discovery.py`, `demand.py`, `classifier.py`, `engine.py`, `evidence_card.py`) + `scripts/run_winner_finder.py` implementing Plati-First Cataloguer popularity (`sortBy=popular`), Seed + Auto-Discover Seller Spy (`seller_goods.asp`), live `/api/reviews` + `CompetitorPriceHistory` (`sales_delta_24h` & 7d stability), 4-layer deterministic + fail-closed Groq JSON classifier, Hard Gates + Tiered `< $50` High-Velocity (`$1.75`) / Standard (`$3.50`) profit rule via locked `src/core/pricing.py`, `PLATI_COMP_CACHE:{xbox_product_id}` (`excluded_pids`), and bilingual Evidence Cards reusing `deal_cards.py` buttons | **Completed** |
-| **Phase 4 — Multi-Supplier Automation & Observability** | Automated key-pool procurement, fulfillment SLAs, telemetry, and controlled `DRY_RUN=false` production cutover | Planned |
+| **Phase 4 — Fail-Closed Pinned Repricer, Stocked Lot Accounting & Pilot Cutover Readiness** | Pinned/excluded competitor controls (`/pin_comp`, `/exclude_comp`, inline `reprice_pin:`/`reprice_exclude:`), fail-closed stale/`list2`-failure/`no_competitor` & unpinned anomaly guards, stocked vs on-demand floor resolution, 60m-throttled `CompetitorPriceHistory`, `AUDIT_REPRICER_OVERRIDES` 100-entry ring buffer, atomic `InventoryLot` delivery decrement without MS balance double-charging, and `verify_system.py --pilot-check` Go/No-Go gate | **Code Complete — Ready for Pilot Cutover** |

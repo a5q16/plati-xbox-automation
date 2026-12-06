@@ -54,6 +54,8 @@ from src.core.exceptions import (
 )
 from src.core.pricing import select_best_ms_account
 from src.db.models import (
+    DigisellerListing,
+    InventoryLot,
     MSAccount,
     MSAccountStatus,
     Order,
@@ -699,6 +701,34 @@ async def complete_order_delivery(
     game = await session.get(XboxGame, order.xbox_product_id)
     xbox_price = _resolve_xbox_price(game, fallback_sell_price=order.sell_price_usd)
 
+    listing = await session.scalar(
+        select(DigisellerListing).where(
+            DigisellerListing.digiseller_product_id == order.digiseller_product_id
+        )
+    )
+    if listing is None:
+        listing = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.xbox_product_id == order.xbox_product_id
+            )
+        )
+
+    stocked_lot: Optional[InventoryLot] = None
+    if (
+        listing is not None
+        and (listing.fulfillment_mode or "on_demand").strip().lower() == "stocked"
+        and listing.inventory_lot_id is not None
+    ):
+        stocked_lot = await session.scalar(
+            select(InventoryLot)
+            .where(InventoryLot.id == listing.inventory_lot_id)
+            .with_for_update()
+        )
+        if stocked_lot is not None:
+            stocked_lot.quantity_remaining = max(
+                0, int(stocked_lot.quantity_remaining) - 1
+            )
+
     account: Optional[MSAccount] = None
     if order.assigned_ms_account_id is not None:
         account = await session.scalar(
@@ -789,8 +819,29 @@ async def complete_order_delivery(
         f"• <b>MS Account:</b> #{account.id} | Balance: ${account.balance_usd:.2f} | "
         f"gifts_24h/14d: {account.gifts_sent_24h}/{account.gifts_sent_14d}{retire_notice}"
         if account is not None
-        else "• <b>MS Account:</b> N/A"
+        else (
+            "• <b>MS Account:</b> N/A (Pre-purchased Stock)"
+            if stocked_lot is not None
+            else "• <b>MS Account:</b> N/A"
+        )
     )
+    stock_notice = ""
+    if stocked_lot is not None:
+        lot_digi_pid = (
+            listing.digiseller_product_id
+            if listing is not None
+            else order.digiseller_product_id
+        )
+        stock_notice = (
+            f"\n• <b>Stock Lot:</b> #{stocked_lot.id} | Remaining: "
+            f"{stocked_lot.quantity_remaining}/{stocked_lot.quantity_total}"
+        )
+        if stocked_lot.quantity_remaining == 0:
+            stock_notice += (
+                f"\n⚠️ <b>Low-Stock / Lot Exhausted (0 remaining) | نفد مخزون المفاتيح:</b> "
+                f"Inventory Lot #{stocked_lot.id} for listing #{lot_digi_pid} has reached <b>0</b> keys. "
+                f"Switch back via <code>/set_stock {lot_digi_pid} on_demand</code> or restock."
+            )
     dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
 
     if chat_delivery_ok:
@@ -804,7 +855,7 @@ async def complete_order_delivery(
             f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
             f"• <b>Game:</b> {html.escape(game_title)}\n"
             f"• <b>Xbox Key:</b> <code>{html.escape(normalized_key)}</code>\n"
-            f"{acc_summary}\n"
+            f"{acc_summary}{stock_notice}\n"
             f"• <b>Digiseller Chat:</b> {chat_note}"
         )
     else:
@@ -812,7 +863,7 @@ async def complete_order_delivery(
             f"⚠️ <b>Order #{order.id} Saved as Delivered, Digiseller Chat Failed</b>\n\n"
             f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
             f"• <b>Xbox Key:</b> <code>{html.escape(normalized_key)}</code>\n"
-            f"{acc_summary}\n"
+            f"{acc_summary}{stock_notice}\n"
             f"• <b>Error:</b> {html.escape(chat_error or 'Unknown')}\n"
             "👉 Please send the key manually in Digiseller order chat."
         )

@@ -19,10 +19,11 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, Optional, Sequence
 
@@ -36,6 +37,7 @@ from src.core.exceptions import PanicStopError
 from src.core.pricing import calculate_min_sell_price, calculate_net_profit
 from src.core.schemas import CompetitorListing
 from src.db.models import (
+    CompetitorPriceHistory,
     DigisellerListing,
     InventoryLot,
     MSAccount,
@@ -44,7 +46,12 @@ from src.db.models import (
     XboxGame,
 )
 from src.modules.digiseller_client.client import DigisellerClient
-from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer, _build_search_query
+from src.modules.market_scanner._editions import extract_edition
+from src.modules.market_scanner.plati_analyzer import (
+    PlatiAnalyzer,
+    _build_search_query,
+    parse_product_data_payload,
+)
 from src.modules.market_scanner.scanner_service import (
     compute_effective_funding_rate,
     is_panic_stopped,
@@ -54,9 +61,172 @@ from src.modules.market_scanner.scanner_service import (
 _TWO_DP = Decimal("0.01")
 PLATI_COMP_CACHE_PREFIX = "PLATI_COMP_CACHE:"
 REPRICE_LAST_SIG_PREFIX = "REPRICE_LAST_SIG:"
+REPRICE_ANOMALY_SIG_PREFIX = "REPRICE_ANOMALY_SIG:"
 LISTING_FLOOR_PREFIX = "LISTING_FLOOR:"
+AUDIT_REPRICER_OVERRIDES_KEY = "AUDIT_REPRICER_OVERRIDES"
+AUDIT_RING_BUFFER_MAX = 100
+HISTORY_THROTTLE_MINUTES = 60
 
-RepriceAction = Literal["undercut", "recover_up", "hold", "stop_loss"]
+RepriceAction = Literal[
+    "undercut",
+    "recover_up",
+    "hold",
+    "stop_loss",
+    "hold_stale",
+    "hold_uncertain",
+    "hold_no_competitor",
+]
+
+
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def parse_competitor_id_list(raw_json: Optional[str]) -> list[int]:
+    """Parse a JSON integer array stored on ``DigisellerListing``."""
+    if not raw_json or not isinstance(raw_json, str):
+        return []
+    stripped = raw_json.strip()
+    if not stripped:
+        return []
+    try:
+        loaded = json.loads(stripped)
+    except ValueError:
+        return []
+    if not isinstance(loaded, list):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in loaded:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def dump_competitor_id_list(ids: Sequence[int]) -> Optional[str]:
+    """Serialize unique positive integer IDs as compact JSON (or ``None`` if empty)."""
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in ids:
+        if isinstance(item, bool):
+            continue
+        val = int(item)
+        if val > 0 and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return json.dumps(out, separators=(",", ":")) if out else None
+
+
+def _parse_int_list(raw_vals: Any) -> list[int]:
+    if not isinstance(raw_vals, list):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw_vals:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def reprice_anomaly_sig_key(listing_pid: int, comp_pid: int) -> str:
+    """Return the SystemSetting key storing last-notified anomaly signature."""
+    return f"{REPRICE_ANOMALY_SIG_PREFIX}{int(listing_pid)}:{int(comp_pid)}"
+
+
+def is_cache_stale(
+    cache_entry: Optional[dict[str, Any]],
+    *,
+    now_utc: datetime,
+    max_age_hours: Optional[int] = None,
+) -> bool:
+    """Return True if a present ``PLATI_COMP_CACHE`` entry is missing or older than ``max_age_hours``."""
+    if cache_entry is None:
+        return False
+    max_hours = max(
+        1,
+        int(max_age_hours if max_age_hours is not None else settings.REPRICER_MAX_CACHE_AGE_HOURS),
+    )
+    raw_ts = cache_entry.get("ts")
+    if not raw_ts or not isinstance(raw_ts, str):
+        return True
+    ts_str = raw_ts.strip()
+    if ts_str.endswith("Z"):
+        ts_str = ts_str[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(ts_str)
+    except ValueError:
+        return True
+    dt_utc = _ensure_utc(dt)
+    if dt_utc is None:
+        return True
+    return (_ensure_utc(now_utc) or datetime.now(tz=timezone.utc)) - dt_utc > timedelta(
+        hours=max_hours
+    )
+
+
+async def record_repricer_audit(
+    session: AsyncSession,
+    listing_pid: int,
+    event_type: str,
+    detail: Any,
+    *,
+    now: Optional[datetime] = None,
+) -> list[dict[str, Any]]:
+    """
+    Append an audit entry into the bounded (last 100 entries) JSON ring buffer
+    in ``SystemSetting('AUDIT_REPRICER_OVERRIDES')``.
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    row = await session.scalar(
+        select(SystemSetting)
+        .where(SystemSetting.key == AUDIT_REPRICER_OVERRIDES_KEY)
+        .with_for_update()
+    )
+    entries: list[dict[str, Any]] = []
+    if row is not None and row.value:
+        try:
+            loaded = json.loads(row.value)
+            if isinstance(loaded, list):
+                entries = [item for item in loaded if isinstance(item, dict)]
+        except ValueError:
+            entries = []
+
+    entries.append(
+        {
+            "ts": now_utc.isoformat(),
+            "listing_pid": int(listing_pid),
+            "event_type": str(event_type).strip(),
+            "detail": detail,
+        }
+    )
+    if len(entries) > AUDIT_RING_BUFFER_MAX:
+        entries = entries[-AUDIT_RING_BUFFER_MAX:]
+
+    serialized = json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+    if row is None:
+        session.add(SystemSetting(key=AUDIT_REPRICER_OVERRIDES_KEY, value=serialized))
+    else:
+        row.value = serialized
+    await session.flush()
+    return entries
 
 
 def reprice_last_sig_key(digiseller_product_id: int) -> str:
@@ -157,17 +327,28 @@ async def save_plati_comp_cache(
     if not payload.get("edition") and edition:
         payload["edition"] = str(edition).strip()
 
+    key = plati_comp_cache_key(pid_clean)
+    existing = await session.get(SystemSetting, key)
+    existing_parsed = parse_plati_comp_cache(existing.value) if existing is not None else None
+
+    excl_pids: list[int] = []
+    if isinstance(cache_payload, dict) and "excluded_pids" in cache_payload:
+        excl_pids = _parse_int_list(cache_payload.get("excluded_pids"))[:25]
+    elif isinstance(existing_parsed, dict) and "excluded_pids" in existing_parsed:
+        excl_pids = _parse_int_list(existing_parsed.get("excluded_pids"))[:25]
+    if excl_pids:
+        payload["excluded_pids"] = excl_pids
+
     if not payload.get("competitor_pids") and not payload.get("id_cb") and not payload.get("cataloguer_q"):
         return
 
     payload["ts"] = datetime.now(tz=timezone.utc).isoformat()
-    key = plati_comp_cache_key(pid_clean)
     serialized = json.dumps(payload, separators=(",", ":"))
-    existing = await session.get(SystemSetting, key)
     if existing is None:
         session.add(SystemSetting(key=key, value=serialized))
     else:
         existing.value = serialized
+    await session.flush()
 
 
 def _d(value: int | float | str | Decimal) -> Decimal:
@@ -187,6 +368,16 @@ def _resolve_xbox_cost(game: XboxGame) -> Decimal:
         else game.us_list_price_usd
     )
     return _round2(_d(raw))
+
+
+@dataclass(frozen=True, slots=True)
+class AnomalyCompetitor:
+    """An unpinned competitor ignored due to anomalous pricing."""
+
+    product_id: int
+    seller_name: str
+    price_usd: Decimal
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +410,12 @@ class RepriceListingOutcome:
     competitor_seller_name: Optional[str] = None
     applied: bool = False
     custom_floor_active: bool = False
+    is_stocked: bool = False
+    pinned_count: int = 0
+    excluded_count: int = 0
+    anomaly_flagged: bool = False
+    anomalies: list[AnomalyCompetitor] = field(default_factory=list)
+    stale_or_uncertain: bool = False
 
 
 @dataclass(slots=True)
@@ -230,6 +427,9 @@ class RepriceRunResult:
     checked_count: int = 0
     updated_count: int = 0
     stop_loss_count: int = 0
+    anomaly_count: int = 0
+    history_recorded_count: int = 0
+    history_skipped_count: int = 0
     notification_suppressed: bool = False
     outcomes: list[RepriceListingOutcome] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -243,20 +443,33 @@ def build_reprice_signature(dry_run: bool, outcome: RepriceListingOutcome) -> st
         if d.lowest_competitor_usd is not None
         else "none"
     )
-    return (
+    base = (
         f"{bool(dry_run)}:{d.action}:{d.current_price_usd:.2f}:"
         f"{d.target_price_usd:.2f}:{comp_price}:{bool(d.stop_loss_hit)}"
     )
+    if outcome.anomaly_flagged and outcome.anomalies:
+        anom_part = ",".join(
+            f"{a.product_id}@{a.price_usd:.2f}" for a in outcome.anomalies
+        )
+        return f"{base}:anom={anom_part}"
+    return base
 
 
 async def save_reprice_signatures(
     session: AsyncSession,
     result: RepriceRunResult,
 ) -> None:
-    """Persist ``REPRICE_LAST_SIG:{digiseller_product_id}`` for every checked outcome."""
+    """Persist ``REPRICE_LAST_SIG:{digiseller_product_id}`` and anomaly sigs for checked outcomes."""
     if not result.outcomes:
         return
     keys = [reprice_last_sig_key(item.digiseller_product_id) for item in result.outcomes]
+    anom_pairs: list[tuple[str, str]] = []
+    for item in result.outcomes:
+        for anom in item.anomalies:
+            akey = reprice_anomaly_sig_key(item.digiseller_product_id, anom.product_id)
+            keys.append(akey)
+            anom_pairs.append((akey, f"{anom.price_usd:.2f}"))
+
     existing_rows = (
         await session.scalars(
             select(SystemSetting).where(SystemSetting.key.in_(keys))
@@ -274,6 +487,15 @@ async def save_reprice_signatures(
             existing_by_key[key] = new_row
         else:
             row.value = sig
+
+    for akey, aval in anom_pairs:
+        row = existing_by_key.get(akey)
+        if row is None:
+            new_row = SystemSetting(key=akey, value=aval)
+            session.add(new_row)
+            existing_by_key[akey] = new_row
+        else:
+            row.value = aval
     await session.flush()
 
 
@@ -305,13 +527,16 @@ def compute_reprice_decision(
     undercut_usd: int | float | str | Decimal = Decimal("0.02"),
     min_change_usd: int | float | str | Decimal = Decimal("0.02"),
     custom_floor_price_usd: Optional[int | float | str | Decimal] = None,
+    *,
+    fail_closed_mode: Optional[Literal["stale", "uncertain", "no_competitor"]] = None,
 ) -> RepriceDecision:
     """
     Compute the safe repricing decision for one active listing.
 
     Guarantees ``target_price_usd >= floor_price_usd`` at all times using
     ``calculate_min_sell_price`` from ``src/core/pricing.py`` (or an explicit
-    admin ``custom_floor_price_usd`` override when configured).
+    admin ``custom_floor_price_usd`` override clamped >= mathematical breakeven).
+    Enforces fail-closed hold semantics when ``lowest_active_competitor_usd`` is None.
     """
     curr = _round2(_d(current_price_usd))
     xbox_cost = _d(xbox_us_price_usd)
@@ -352,14 +577,32 @@ def compute_reprice_decision(
     stop_loss_hit = False
 
     if lowest_active_competitor_usd is None:
-        if curr < floor_price:
+        if fail_closed_mode in ("stale", "uncertain"):
+            if curr < breakeven_floor:
+                target_price = floor_price
+                action: RepriceAction = "recover_up"
+                should_update = True
+                reason = (
+                    f"Competitor data {fail_closed_mode}, but current price (${curr:.2f}) "
+                    f"< breakeven (${breakeven_floor:.2f}); stepping up to floor (${floor_price:.2f})."
+                )
+            else:
+                target_price = curr
+                action = "hold_stale" if fail_closed_mode == "stale" else "hold_uncertain"
+                should_update = False
+                reason = (
+                    "Competitor cache stale and live refresh yielded no verified competitor; holding."
+                    if fail_closed_mode == "stale"
+                    else "Competitor data unavailable/uncertain; holding current price."
+                )
+        elif curr < floor_price:
             target_price = floor_price
-            action: RepriceAction = "recover_up"
+            action = "recover_up"
             should_update = True
             reason = "No active competitors; raising below-floor price to safe minimum."
         else:
             target_price = curr
-            action = "hold"
+            action = "hold_no_competitor" if fail_closed_mode == "no_competitor" else "hold"
             should_update = False
             reason = "No active key competitors; holding current price."
     else:
@@ -438,11 +681,14 @@ def _is_eligible_competitor(
     *,
     own_product_id: int,
     own_seller_id: int,
+    excluded_ids: Optional[set[int]] = None,
 ) -> bool:
-    """Strictly exclude own seller/listing ID, out-of-stock, and invalid prices."""
+    """Strictly exclude own seller/listing ID, excluded IDs, out-of-stock, and invalid prices."""
     if own_seller_id > 0 and comp.seller_id is not None and comp.seller_id == own_seller_id:
         return False
     if comp.product_id == own_product_id:
+        return False
+    if excluded_ids and comp.product_id in excluded_ids:
         return False
     if getattr(comp, "is_available", 1) in (0, "0", False):
         return False
@@ -453,20 +699,196 @@ def _is_eligible_competitor(
     return True
 
 
+def _decimal_median(values: Sequence[Decimal]) -> Optional[Decimal]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return _round2((ordered[mid - 1] + ordered[mid]) / Decimal("2"))
+
+
+def evaluate_competitor_anomalies(
+    competitors: Sequence[CompetitorListing],
+    *,
+    pinned_ids: set[int],
+    effective_cost_or_us_usd: Decimal,
+    anomaly_cost_ratio: Decimal,
+    anomaly_peer_ratio: Decimal,
+) -> tuple[list[CompetitorListing], list[AnomalyCompetitor]]:
+    """
+    Separate verified competitors from unpinned anomalous outliers.
+
+    Pinned competitors (``comp.product_id in pinned_ids``) are trusted and never
+    rejected by anomaly heuristics. Unpinned competitors are flagged if their
+    price is ``< anomaly_cost_ratio`` (45%) of effective cost / Xbox US price OR
+    ``< anomaly_peer_ratio`` (60%) of median verified pinned peer price.
+    """
+    pinned_prices = [
+        _round2(_d(comp.price_usd))
+        for comp in competitors
+        if comp.product_id in pinned_ids and comp.price_usd > Decimal("0.00")
+    ]
+    pinned_median = _decimal_median(pinned_prices)
+    cost_cutoff = (
+        _round2(effective_cost_or_us_usd * anomaly_cost_ratio)
+        if effective_cost_or_us_usd > Decimal("0.00") and anomaly_cost_ratio > Decimal("0")
+        else None
+    )
+    peer_cutoff = (
+        _round2(pinned_median * anomaly_peer_ratio)
+        if pinned_median is not None and pinned_median > Decimal("0.00") and anomaly_peer_ratio > Decimal("0")
+        else None
+    )
+
+    verified: list[CompetitorListing] = []
+    anomalies: list[AnomalyCompetitor] = []
+    for comp in competitors:
+        if comp.product_id in pinned_ids:
+            verified.append(comp)
+            continue
+
+        price = _round2(_d(comp.price_usd))
+        reasons: list[str] = []
+        if cost_cutoff is not None and price < cost_cutoff:
+            reasons.append(
+                f"${price:.2f} < {int((anomaly_cost_ratio * Decimal('100')).to_integral_value())}% of cost/US (${effective_cost_or_us_usd:.2f})"
+            )
+        if peer_cutoff is not None and pinned_median is not None and price < peer_cutoff:
+            reasons.append(
+                f"${price:.2f} < {int((anomaly_peer_ratio * Decimal('100')).to_integral_value())}% of pinned median (${pinned_median:.2f})"
+            )
+
+        if reasons:
+            seller_label = (
+                str(comp.seller_name).strip()
+                if getattr(comp, "seller_name", None) and str(comp.seller_name).strip()
+                else (f"Seller #{comp.seller_id}" if comp.seller_id else f"Product #{comp.product_id}")
+            )
+            anomalies.append(
+                AnomalyCompetitor(
+                    product_id=int(comp.product_id),
+                    seller_name=seller_label,
+                    price_usd=price,
+                    reasons=tuple(reasons),
+                )
+            )
+        else:
+            verified.append(comp)
+
+    return verified, anomalies
+
+
+async def record_throttled_competitor_history(
+    session: AsyncSession,
+    observations: Sequence[tuple[str, Optional[int], CompetitorListing]],
+    *,
+    now_utc: datetime,
+    throttle_minutes: int = HISTORY_THROTTLE_MINUTES,
+) -> tuple[int, int]:
+    """
+    Append observed valid competitors into ``CompetitorPriceHistory`` ONLY when
+    no snapshot for that ``plati_product_id`` exists in the trailing
+    ``throttle_minutes`` (60m) OR its ``price_usd`` / ``in_stock`` changed.
+    """
+    if not observations:
+        return 0, 0
+
+    deduped: dict[int, tuple[str, Optional[int], CompetitorListing]] = {}
+    for xbox_pid, facet_id, comp in observations:
+        pid = int(comp.product_id)
+        if pid <= 0:
+            continue
+        if pid not in deduped or comp.price_usd < deduped[pid][2].price_usd:
+            deduped[pid] = (xbox_pid, facet_id, comp)
+
+    if not deduped:
+        return 0, 0
+
+    observed_pids = list(deduped.keys())
+    cutoff = now_utc - timedelta(minutes=max(1, int(throttle_minutes)))
+    recent_rows = (
+        await session.scalars(
+            select(CompetitorPriceHistory)
+            .where(
+                CompetitorPriceHistory.plati_product_id.in_(observed_pids),
+                CompetitorPriceHistory.observed_at >= cutoff,
+            )
+            .order_by(
+                CompetitorPriceHistory.observed_at.desc(),
+                CompetitorPriceHistory.id.desc(),
+            )
+        )
+    ).all()
+
+    latest_by_pid: dict[int, CompetitorPriceHistory] = {}
+    for row in recent_rows:
+        pid = int(row.plati_product_id)
+        if pid not in latest_by_pid:
+            latest_by_pid[pid] = row
+
+    recorded = 0
+    skipped = 0
+    for pid, (xbox_pid, facet_id, comp) in deduped.items():
+        new_price = _round2(_d(comp.price_usd))
+        new_in_stock = True
+        latest = latest_by_pid.get(pid)
+        if latest is not None:
+            latest_obs = _ensure_utc(latest.observed_at)
+            within_window = latest_obs is not None and (now_utc - latest_obs) < timedelta(
+                minutes=max(1, int(throttle_minutes))
+            )
+            latest_price = _round2(_d(latest.price_usd))
+            if (
+                within_window
+                and latest_price == new_price
+                and bool(latest.in_stock) == new_in_stock
+            ):
+                skipped += 1
+                continue
+
+        raw_sales = int(getattr(comp, "sales_count", 0) or 0)
+        session.add(
+            CompetitorPriceHistory(
+                xbox_product_id=xbox_pid[:32],
+                plati_product_id=pid,
+                seller_id=int(comp.seller_id) if comp.seller_id else None,
+                seller_name=(getattr(comp, "seller_name", "") or "").strip()[:128],
+                title=(getattr(comp, "title", "") or f"Product #{pid}").strip()[:512],
+                edition=(getattr(comp, "edition", None) or "").strip()[:64] or None,
+                delivery_type="key_25digit",
+                price_usd=float(new_price),
+                sales_count=max(0, raw_sales),
+                sales_hidden=(raw_sales < 0),
+                recent_reviews_7d=None,
+                in_stock=new_in_stock,
+                category_facet_id=int(facet_id) if facet_id and facet_id > 0 else None,
+                observed_at=now_utc,
+            )
+        )
+        recorded += 1
+
+    if recorded > 0:
+        await session.flush()
+    return recorded, skipped
+
+
 def build_reprice_alert_keyboard(
     result: RepriceRunResult,
 ) -> Optional[InlineKeyboardMarkup]:
-    """Attach inline ``[⏸️ إيقاف الإعلان مؤقتاً]`` buttons for any stop-loss alerts."""
-    stop_loss_items = [item for item in result.outcomes if item.decision.stop_loss_hit]
-    if not stop_loss_items:
-        return None
-
+    """
+    Attach inline ``[⏸️ إيقاف الإعلان مؤقتاً]`` buttons for stop-loss alerts and
+    ``[🚫 استبعاد]`` / ``[📌 تثبيت كمنافس]`` buttons for price anomaly alerts.
+    """
     rows: list[list[InlineKeyboardButton]] = []
-    single = len(stop_loss_items) == 1
+    stop_loss_items = [item for item in result.outcomes if item.decision.stop_loss_hit]
+    single_sl = len(stop_loss_items) == 1
     for item in stop_loss_items:
         label = (
             "⏸️ إيقاف الإعلان مؤقتاً"
-            if single
+            if single_sl
             else f"⏸️ إيقاف الإعلان مؤقتاً (#{item.digiseller_product_id})"
         )
         rows.append(
@@ -477,7 +899,35 @@ def build_reprice_alert_keyboard(
                 )
             ]
         )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    anomaly_pairs = [
+        (item.digiseller_product_id, anom)
+        for item in result.outcomes
+        if item.anomaly_flagged
+        for anom in item.anomalies
+    ]
+    single_anom = len(anomaly_pairs) == 1
+    for listing_pid, anom in anomaly_pairs[:10]:
+        excl_text = (
+            "🚫 استبعاد" if single_anom else f"🚫 استبعاد #{anom.product_id}"
+        )
+        pin_text = (
+            "📌 تثبيت كمنافس" if single_anom else f"📌 تثبيت كمنافس #{anom.product_id}"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=excl_text,
+                    callback_data=f"reprice_exclude:{listing_pid}:{anom.product_id}",
+                ),
+                InlineKeyboardButton(
+                    text=pin_text,
+                    callback_data=f"reprice_pin:{listing_pid}:{anom.product_id}",
+                ),
+            ]
+        )
+
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 def format_reprice_summary(result: RepriceRunResult) -> str:
@@ -495,6 +945,8 @@ def format_reprice_summary(result: RepriceRunResult) -> str:
         f"• Price updates {'simulated' if result.dry_run else 'applied'}: {result.updated_count}",
         f"• Stop-loss floor alerts: {result.stop_loss_count}",
     ]
+    if result.anomaly_count > 0:
+        lines.append(f"• Anomalous competitors ignored: {result.anomaly_count}")
 
     changed = [item for item in result.outcomes if item.decision.should_update]
     if changed:
@@ -541,6 +993,34 @@ def format_reprice_summary(result: RepriceRunResult) -> str:
                 f"Expected Net Profit: ${d.expected_net_profit_usd:.2f}"
             )
 
+    anomaly_items = [item for item in result.outcomes if item.anomaly_flagged and item.anomalies]
+    if anomaly_items:
+        lines.append(
+            "\n🚨 UNPINNED PRICE ANOMALY ALERTS (Ignored) | تنبيه سعر شاذ غير مثبت:"
+        )
+        for item in anomaly_items:
+            for anom in item.anomalies[:5]:
+                reason_str = "; ".join(anom.reasons) if anom.reasons else "anomalous_price"
+                lines.append(
+                    f"  • #{item.digiseller_product_id} {item.title}\n"
+                    f"    • Ignored competitor #{anom.product_id} ({anom.seller_name}) @ ${anom.price_usd:.2f} [{reason_str}]\n"
+                    f"    • Current action: {item.decision.action} (${item.decision.target_price_usd:.2f})"
+                )
+
+    fail_closed_holds = [
+        item
+        for item in result.outcomes
+        if item.decision.action in ("hold_stale", "hold_uncertain", "hold_no_competitor")
+    ]
+    if fail_closed_holds:
+        lines.append("\n🛡️ Fail-Closed Holds | الإبقاء الآمن للسعر:")
+        for item in fail_closed_holds[:10]:
+            d = item.decision
+            lines.append(
+                f"  • #{item.digiseller_product_id} {item.title}: "
+                f"${d.current_price_usd:.2f} [{d.action}] ({d.reason})"
+            )
+
     if result.errors:
         lines.append("\n⚠️ Errors:")
         for err in result.errors[:5]:
@@ -561,8 +1041,54 @@ async def _resolve_default_funding_rate(session: AsyncSession) -> Decimal:
     return settings.default_funding_rate_decimal
 
 
+def _hydrate_pinned_from_list2(
+    pinned_ids: Sequence[int],
+    list2_map: dict[int, dict[str, Any]],
+    *,
+    target_edition: Optional[str],
+    own_product_id: int,
+    own_seller_id: int,
+    excluded_set: set[int],
+) -> list[CompetitorListing]:
+    out: list[CompetitorListing] = []
+    for pid in pinned_ids:
+        if pid in excluded_set or pid == own_product_id:
+            continue
+        raw_l2 = list2_map.get(pid)
+        if raw_l2 is None:
+            continue
+        parsed = parse_product_data_payload(
+            raw_l2,
+            target_edition=target_edition,
+            match_edition=False,
+        )
+        if parsed is None:
+            continue
+        if (
+            own_seller_id > 0
+            and parsed["seller_id"] is not None
+            and int(parsed["seller_id"]) == own_seller_id
+        ):
+            continue
+        out.append(
+            CompetitorListing(
+                product_id=pid,
+                title=parsed["title"],
+                price_usd=parsed["price_usd"],
+                sales_count=parsed["sales_count"],
+                positive_reviews=parsed["positive_reviews"],
+                seller_name=parsed["seller_name"],
+                seller_id=parsed["seller_id"],
+                category_id=parsed["category_id"],
+                section_id=parsed["section_id"],
+                edition=extract_edition(parsed["title"]) if parsed.get("title") else None,
+            )
+        )
+    return out
+
+
 class RepricerService:
-    """Competitive repricer with hard mathematical stop-loss protection."""
+    """Fail-closed competitive repricer with pinned competitors & hard stop-loss protection."""
 
     def __init__(
         self,
@@ -589,9 +1115,9 @@ class RepricerService:
     ) -> RepriceRunResult:
         """
         Evaluate active ``DigisellerListing`` rows (or only ``digiseller_product_ids``
-        when specified) against active Plati key competitors, push safe bulk price
-        updates, update DB in live mode, and send a Telegram notification to
-        ``TELEGRAM_ADMIN_ID`` whenever prices change or stop-loss is hit.
+        when specified) against active Plati key competitors, enforce fail-closed
+        staleness/anomaly rules, log throttled price history, push safe bulk price
+        updates, and emit deduplicated Telegram alerts.
         """
         result = RepriceRunResult(dry_run=bool(settings.DRY_RUN))
 
@@ -600,7 +1126,7 @@ class RepricerService:
             result.panic_stopped = True
             return result
 
-        now_utc = now if now is not None else datetime.now(tz=timezone.utc)
+        now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
         default_rate = await _resolve_default_funding_rate(session)
         accounts = (
             await session.scalars(
@@ -643,6 +1169,9 @@ class RepricerService:
         min_profit = settings.min_net_profit_decimal
         total_fee = settings.total_fee_decimal
         own_seller_id = int(settings.DIGISELLER_SELLER_ID or 0)
+        max_cache_age_hours = int(settings.REPRICER_MAX_CACHE_AGE_HOURS)
+        cost_ratio = settings.repricer_anomaly_cost_ratio_decimal
+        peer_ratio = settings.repricer_anomaly_peer_ratio_decimal
 
         prices_to_update: dict[int, Decimal] = {}
         listing_by_digi_pid: dict[int, DigisellerListing] = {}
@@ -678,44 +1207,184 @@ class RepricerService:
                     if parsed_floor is not None:
                         custom_floors_by_digi_pid[int(raw_pid)] = parsed_floor
 
-        use_fast_hybrid = (
+        # Precompute pinned, excluded & staleness metadata per listing
+        row_meta_by_digi_pid: dict[int, dict[str, Any]] = {}
+        for listing, game, _ in active_rows:
+            pinned_ids = parse_competitor_id_list(getattr(listing, "pinned_competitor_ids", None))
+            pinned_set = set(pinned_ids)
+            listing_excl_ids = parse_competitor_id_list(
+                getattr(listing, "excluded_competitor_ids", None)
+            )
+            cache_entry = cached_by_xbox_pid.get(game.product_id.upper())
+            cache_excl_ids = _parse_int_list((cache_entry or {}).get("excluded_pids"))
+            effective_excl_set = (
+                set(listing_excl_ids)
+                | (set(cache_excl_ids) - pinned_set)
+                | {int(listing.digiseller_product_id)}
+            )
+            cached_comp_pids = _parse_int_list((cache_entry or {}).get("competitor_pids"))
+            batch_pids = [
+                pid
+                for pid in dict.fromkeys([*pinned_ids, *cached_comp_pids])
+                if pid not in effective_excl_set
+            ]
+            cache_stale = is_cache_stale(
+                cache_entry, now_utc=now_utc, max_age_hours=max_cache_age_hours
+            )
+            row_meta_by_digi_pid[listing.digiseller_product_id] = {
+                "pinned_ids": pinned_ids,
+                "pinned_set": pinned_set,
+                "listing_excl_ids": listing_excl_ids,
+                "cache_excl_ids": cache_excl_ids,
+                "effective_excl_set": effective_excl_set,
+                "cache_entry": cache_entry,
+                "cached_comp_pids": cached_comp_pids,
+                "batch_pids": batch_pids,
+                "cache_stale": cache_stale,
+            }
+
+        analyzer_dict = getattr(plati_analyzer, "__dict__", {})
+        use_fast_hybrid = "find_key_competitors" not in analyzer_dict and (
             type(plati_analyzer) is PlatiAnalyzer
-            and "find_key_competitors" not in getattr(plati_analyzer, "__dict__", {})
+            or "fetch_products_list2" in analyzer_dict
+            or "refresh_cached_competitors" in analyzer_dict
         )
 
         competitors_by_digi_pid: dict[int, list[CompetitorListing]] = {}
         updated_caches: dict[str, dict[str, Any]] = {}
         errors_by_digi_pid: dict[int, Exception] = {}
+        uncertain_by_digi_pid: dict[int, str] = {}
 
         if use_fast_hybrid:
-            all_cached_pids: list[int] = []
-            for _, game, _ in active_rows:
-                cache_entry = cached_by_xbox_pid.get(game.product_id.upper())
-                if cache_entry:
-                    for cpid in cache_entry.get("competitor_pids") or []:
-                        if isinstance(cpid, int) and cpid > 0:
-                            all_cached_pids.append(cpid)
+            all_batch_pids: list[int] = list(
+                dict.fromkeys(
+                    cpid
+                    for listing, _, _ in active_rows
+                    for cpid in row_meta_by_digi_pid[listing.digiseller_product_id]["batch_pids"]
+                )
+            )
 
             prefetched_list2: dict[int, dict[str, Any]] = {}
-            if all_cached_pids:
+            list2_batch_failed = False
+            list2_error_detail: Optional[str] = None
+            if all_batch_pids:
                 try:
-                    prefetched_list2 = await plati_analyzer.fetch_products_list2(all_cached_pids)
+                    prefetched_list2 = await plati_analyzer.fetch_products_list2(all_batch_pids)
+                    if getattr(plati_analyzer, "last_list2_failed", False):
+                        list2_batch_failed = True
+                        list2_error_detail = "POST /api/products/list2 failed or timed out"
                 except Exception as exc:
                     logger.warning("Repricer shared list2 batch failed: {}", exc)
+                    list2_batch_failed = True
+                    list2_error_detail = str(exc)
 
+            refresh_params = set(
+                inspect.signature(plati_analyzer.refresh_cached_competitors).parameters.keys()
+            )
             conc_sem = asyncio.Semaphore(5)
 
             async def _fetch_row_fast(listing: DigisellerListing, game: XboxGame) -> None:
                 async with conc_sem:
-                    cache_entry = cached_by_xbox_pid.get(game.product_id.upper())
+                    meta = row_meta_by_digi_pid[listing.digiseller_product_id]
+                    cache_entry = meta["cache_entry"]
+                    pinned_ids: list[int] = meta["pinned_ids"]
+                    effective_excl_set: set[int] = meta["effective_excl_set"]
+                    batch_pids: list[int] = meta["batch_pids"]
+
+                    if list2_batch_failed and batch_pids:
+                        uncertain_by_digi_pid[listing.digiseller_product_id] = (
+                            list2_error_detail or "list2_failed"
+                        )
+                        return
+
+                    pinned_cb = getattr(listing, "pinned_plati_id_cb", None)
+                    pinned_c = getattr(listing, "pinned_plati_id_c", None)
+                    has_pinned_facets = bool(
+                        pinned_cb and pinned_cb > 0 and pinned_c and pinned_c > 0
+                    )
+
                     try:
-                        if cache_entry is not None:
+                        if cache_entry is not None or has_pinned_facets:
+                            eff_id_cb = (
+                                int(pinned_cb)
+                                if pinned_cb and pinned_cb > 0
+                                else (cache_entry or {}).get("id_cb")
+                            )
+                            eff_id_cs = (
+                                [int(pinned_c)]
+                                if pinned_c and pinned_c > 0
+                                else list((cache_entry or {}).get("id_cs") or [])
+                            )
+                            eff_cache = {
+                                "id_cb": eff_id_cb,
+                                "id_cs": eff_id_cs,
+                                "cataloguer_q": (
+                                    (cache_entry or {}).get("cataloguer_q")
+                                    or _build_search_query(game.title)
+                                ),
+                                "edition": (cache_entry or {}).get("edition") or game.edition,
+                                "competitor_pids": meta["cached_comp_pids"],
+                                "excluded_pids": [
+                                    pid
+                                    for pid in (
+                                        set(meta["listing_excl_ids"]) | set(meta["cache_excl_ids"])
+                                    )
+                                    if pid not in meta["pinned_set"]
+                                ],
+                                "ts": (cache_entry or {}).get("ts"),
+                            }
+                            call_kwargs: dict[str, Any] = {
+                                "edition": game.edition,
+                                "cache_payload": eff_cache,
+                                "prefetched_list2": prefetched_list2,
+                            }
+                            if "pinned_pids" in refresh_params:
+                                call_kwargs["pinned_pids"] = pinned_ids
+                            if "excluded_pids" in refresh_params:
+                                call_kwargs["excluded_pids"] = list(effective_excl_set)
+                            if "prefetched_pids" in refresh_params:
+                                call_kwargs["prefetched_pids"] = all_batch_pids
                             comps, new_cache = await plati_analyzer.refresh_cached_competitors(
                                 game.title,
-                                edition=game.edition,
-                                cache_payload=cache_entry,
-                                prefetched_list2=prefetched_list2,
+                                **call_kwargs,
                             )
+                            if getattr(plati_analyzer, "last_list2_failed", False) and not comps:
+                                uncertain_by_digi_pid[listing.digiseller_product_id] = (
+                                    "POST /api/products/list2 failed or timed out"
+                                )
+                                return
+                        elif pinned_ids and prefetched_list2:
+                            pinned_comps = _hydrate_pinned_from_list2(
+                                pinned_ids,
+                                prefetched_list2,
+                                target_edition=game.edition,
+                                own_product_id=listing.digiseller_product_id,
+                                own_seller_id=own_seller_id,
+                                excluded_set=effective_excl_set,
+                            )
+                            if pinned_comps:
+                                comps = pinned_comps
+                                new_cache = {
+                                    "id_cb": int(pinned_cb) if pinned_cb and pinned_cb > 0 else None,
+                                    "id_cs": [int(pinned_c)] if pinned_c and pinned_c > 0 else [],
+                                    "cataloguer_q": _build_search_query(game.title),
+                                    "edition": game.edition,
+                                    "competitor_pids": [int(c.product_id) for c in comps[:8]],
+                                }
+                            else:
+                                comps = await plati_analyzer.find_key_competitors(
+                                    game.title,
+                                    edition=game.edition,
+                                )
+                                new_cache = plati_analyzer.get_last_discovery_meta(
+                                    game.title,
+                                    game.edition,
+                                )
+                                if getattr(plati_analyzer, "last_list2_failed", False) and not comps:
+                                    uncertain_by_digi_pid[listing.digiseller_product_id] = (
+                                        "POST /api/products/list2 failed or timed out"
+                                    )
+                                    return
                         else:
                             comps = await plati_analyzer.find_key_competitors(
                                 game.title,
@@ -725,6 +1394,12 @@ class RepricerService:
                                 game.title,
                                 game.edition,
                             )
+                            if getattr(plati_analyzer, "last_list2_failed", False) and not comps:
+                                uncertain_by_digi_pid[listing.digiseller_product_id] = (
+                                    "POST /api/products/list2 failed or timed out"
+                                )
+                                return
+
                         competitors_by_digi_pid[listing.digiseller_product_id] = comps
                         if new_cache:
                             updated_caches[game.product_id] = new_cache
@@ -746,8 +1421,15 @@ class RepricerService:
                     errors_by_digi_pid[listing.digiseller_product_id] = exc
 
         cache_dirty = False
+        history_observations: list[tuple[str, Optional[int], CompetitorListing]] = []
+
         for listing, game, lot in active_rows:
-            xbox_cost, eff_rate, _ = resolve_listing_cost_and_rate(
+            meta = row_meta_by_digi_pid[listing.digiseller_product_id]
+            pinned_set: set[int] = meta["pinned_set"]
+            effective_excl_set: set[int] = meta["effective_excl_set"]
+            cache_stale: bool = meta["cache_stale"]
+
+            xbox_cost, eff_rate, is_stocked = resolve_listing_cost_and_rate(
                 listing,
                 game,
                 accounts,
@@ -756,18 +1438,55 @@ class RepricerService:
                 strategy=self._strategy,
                 default_rate=default_rate,
             )
+            custom_floor = custom_floors_by_digi_pid.get(listing.digiseller_product_id)
 
             fetch_err = errors_by_digi_pid.get(listing.digiseller_product_id)
-            if fetch_err is not None:
+            uncertain_err = uncertain_by_digi_pid.get(listing.digiseller_product_id)
+            if fetch_err is not None or uncertain_err is not None:
+                err_msg = str(fetch_err or uncertain_err)
                 logger.error(
-                    "Repricer failed fetching competitors for listing #{} ({}): {}",
+                    "Repricer fail-closed hold for listing #{} ({}): {}",
                     listing.digiseller_product_id,
                     game.title,
-                    fetch_err,
+                    err_msg,
                 )
                 result.errors.append(
-                    f"#{listing.digiseller_product_id} ({game.title}): {fetch_err}"
+                    f"#{listing.digiseller_product_id} ({game.title}): {err_msg}"
                 )
+                fail_mode: Literal["stale", "uncertain"] = (
+                    "stale" if cache_stale else "uncertain"
+                )
+                decision = compute_reprice_decision(
+                    current_price_usd=listing.current_price_usd,
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    lowest_active_competitor_usd=None,
+                    min_profit_usd=min_profit,
+                    total_fee_pct=total_fee,
+                    undercut_usd=undercut,
+                    min_change_usd=min_change,
+                    custom_floor_price_usd=custom_floor,
+                    fail_closed_mode=fail_mode,
+                )
+                outcome = RepriceListingOutcome(
+                    listing_id=listing.id,
+                    digiseller_product_id=listing.digiseller_product_id,
+                    xbox_product_id=game.product_id,
+                    title=game.title,
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    decision=decision,
+                    custom_floor_active=(custom_floor is not None),
+                    is_stocked=is_stocked,
+                    pinned_count=len(meta["pinned_ids"]),
+                    excluded_count=len(meta["listing_excl_ids"]),
+                    stale_or_uncertain=True,
+                )
+                result.outcomes.append(outcome)
+                if decision.should_update:
+                    prices_to_update[listing.digiseller_product_id] = decision.target_price_usd
+                    listing_by_digi_pid[listing.digiseller_product_id] = listing
+                    outcome_by_digi_pid[listing.digiseller_product_id] = outcome
                 continue
 
             raw_competitors = competitors_by_digi_pid.get(listing.digiseller_product_id, [])
@@ -779,24 +1498,55 @@ class RepricerService:
                     comp,
                     own_product_id=listing.digiseller_product_id,
                     own_seller_id=own_seller_id,
+                    excluded_ids=effective_excl_set,
                 )
             ]
-            filtered.sort(key=lambda c: c.price_usd)
-            if use_fast_hybrid:
-                new_cache_payload = updated_caches.get(game.product_id)
-                if new_cache_payload is not None or filtered:
+            filtered.sort(key=lambda c: (c.price_usd, -max(0, getattr(c, "sales_count", 0))))
+
+            verified_comps, anomalies = evaluate_competitor_anomalies(
+                filtered,
+                pinned_ids=pinned_set,
+                effective_cost_or_us_usd=xbox_cost,
+                anomaly_cost_ratio=cost_ratio,
+                anomaly_peer_ratio=peer_ratio,
+            )
+
+            if use_fast_hybrid and verified_comps:
+                raw_new_cache = updated_caches.get(game.product_id)
+                verified_pids = [
+                    int(c.product_id)
+                    for c in verified_comps[:8]
+                    if getattr(c, "product_id", 0) > 0
+                ]
+                new_cache_payload = (
+                    {**raw_new_cache, "competitor_pids": verified_pids}
+                    if isinstance(raw_new_cache, dict)
+                    else None
+                )
+                if new_cache_payload is not None or verified_comps:
                     await save_plati_comp_cache(
                         session,
                         game.product_id,
                         new_cache_payload,
-                        competitors=filtered,
+                        competitors=verified_comps,
                         game_title=game.title,
                         edition=game.edition,
                     )
                     cache_dirty = True
 
-            cheapest = filtered[0] if filtered else None
-            custom_floor = custom_floors_by_digi_pid.get(listing.digiseller_product_id)
+            facet_hint = getattr(listing, "pinned_plati_id_c", None)
+            if not facet_hint:
+                c_entry = meta["cache_entry"] or {}
+                c_ids = c_entry.get("id_cs") or []
+                if c_ids:
+                    facet_hint = c_ids[0]
+            for v_comp in verified_comps:
+                history_observations.append((game.product_id, facet_hint, v_comp))
+
+            cheapest = verified_comps[0] if verified_comps else None
+            fail_closed_mode: Optional[Literal["stale", "uncertain", "no_competitor"]] = None
+            if cheapest is None:
+                fail_closed_mode = "stale" if cache_stale else "no_competitor"
 
             decision = compute_reprice_decision(
                 current_price_usd=listing.current_price_usd,
@@ -810,6 +1560,7 @@ class RepricerService:
                 undercut_usd=undercut,
                 min_change_usd=min_change,
                 custom_floor_price_usd=custom_floor,
+                fail_closed_mode=fail_closed_mode,
             )
 
             comp_name: Optional[str] = None
@@ -835,15 +1586,34 @@ class RepricerService:
                 ),
                 competitor_seller_name=comp_name,
                 custom_floor_active=(custom_floor is not None),
+                is_stocked=is_stocked,
+                pinned_count=len(meta["pinned_ids"]),
+                excluded_count=len(meta["listing_excl_ids"]),
+                anomaly_flagged=bool(anomalies),
+                anomalies=anomalies,
+                stale_or_uncertain=(fail_closed_mode == "stale"),
             )
             result.outcomes.append(outcome)
             if decision.stop_loss_hit:
                 result.stop_loss_count += 1
+            if anomalies:
+                result.anomaly_count += len(anomalies)
 
             if decision.should_update:
                 prices_to_update[listing.digiseller_product_id] = decision.target_price_usd
                 listing_by_digi_pid[listing.digiseller_product_id] = listing
                 outcome_by_digi_pid[listing.digiseller_product_id] = outcome
+
+        history_dirty = False
+        if history_observations:
+            rec_cnt, skip_cnt = await record_throttled_competitor_history(
+                session,
+                history_observations,
+                now_utc=now_utc,
+            )
+            result.history_recorded_count = rec_cnt
+            result.history_skipped_count = skip_cnt
+            history_dirty = rec_cnt > 0
 
         if prices_to_update:
             try:
@@ -860,15 +1630,16 @@ class RepricerService:
                     outcome_by_digi_pid[pid].applied = True
                     if not settings.DRY_RUN:
                         listing_by_digi_pid[pid].current_price_usd = float(target_price)
-                if not settings.DRY_RUN:
+                if not settings.DRY_RUN or cache_dirty or history_dirty:
                     await session.flush()
-        elif cache_dirty:
+        elif cache_dirty or history_dirty:
             await session.flush()
 
         target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
         has_notifiable_event = (
             result.updated_count > 0
             or result.stop_loss_count > 0
+            or result.anomaly_count > 0
             or bool(result.errors)
         )
 
@@ -876,23 +1647,38 @@ class RepricerService:
             reprice_last_sig_key(item.digiseller_product_id)
             for item in result.outcomes
         ]
-        prev_sigs: dict[int, str] = {}
-        if sig_keys:
+        anom_pairs: list[tuple[str, str]] = [
+            (
+                reprice_anomaly_sig_key(item.digiseller_product_id, anom.product_id),
+                f"{anom.price_usd:.2f}",
+            )
+            for item in result.outcomes
+            for anom in item.anomalies
+        ]
+        all_sig_keys = list(dict.fromkeys([*sig_keys, *(k for k, _ in anom_pairs)]))
+        prev_settings: dict[str, str] = {}
+        if all_sig_keys:
             sig_rows = (
                 await session.scalars(
-                    select(SystemSetting).where(SystemSetting.key.in_(sig_keys))
+                    select(SystemSetting).where(SystemSetting.key.in_(all_sig_keys))
                 )
             ).all()
             for row in sig_rows:
-                if row.key.startswith(REPRICE_LAST_SIG_PREFIX):
-                    raw_pid = row.key[len(REPRICE_LAST_SIG_PREFIX) :]
-                    if raw_pid.isdigit():
-                        prev_sigs[int(raw_pid)] = row.value
+                prev_settings[row.key] = row.value
 
         any_sig_changed = any(
-            prev_sigs.get(item.digiseller_product_id)
+            prev_settings.get(reprice_last_sig_key(item.digiseller_product_id))
             != build_reprice_signature(result.dry_run, item)
             for item in result.outcomes
+        )
+        any_anom_changed = any(
+            prev_settings.get(akey) != aval for akey, aval in anom_pairs
+        )
+        only_anomaly_event = (
+            result.anomaly_count > 0
+            and result.updated_count == 0
+            and result.stop_loss_count == 0
+            and not result.errors
         )
 
         if bot is not None and target_admin > 0:
@@ -900,6 +1686,10 @@ class RepricerService:
                 should_notify = True
             elif not has_notifiable_event:
                 should_notify = False
+            elif only_anomaly_event:
+                should_notify = any_anom_changed
+                if not should_notify:
+                    result.notification_suppressed = True
             elif any_sig_changed or bool(result.errors):
                 should_notify = True
             else:

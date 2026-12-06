@@ -1307,6 +1307,7 @@ class PlatiAnalyzer:
         self._prehydrate_limit = max(1, prehydrate_limit)
         self._top_n = max(1, top_n)
         self._last_discovery_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        self.last_list2_failed: bool = False
 
     def get_last_discovery_meta(
         self,
@@ -1474,6 +1475,7 @@ class PlatiAnalyzer:
         Batch pre-hydrate product metadata & HTML descriptions via public unauthenticated
         ``POST https://api.digiseller.ru/api/products/list2``.
         """
+        self.last_list2_failed = False
         unique_ids = list(dict.fromkeys(int(pid) for pid in product_ids if int(pid) > 0))
         if not unique_ids:
             return {}
@@ -1495,12 +1497,19 @@ class PlatiAnalyzer:
                 payload = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
                 logger.debug("Digiseller list2 batch failed ({} ids): {}", len(chunk), exc)
+                self.last_list2_failed = True
                 continue
 
             items: list[Any]
             if isinstance(payload, list):
                 items = payload
             elif isinstance(payload, dict):
+                if payload.get("retval") not in (None, 0, "0"):
+                    logger.debug(
+                        "Digiseller list2 returned error retval={}", payload.get("retval")
+                    )
+                    self.last_list2_failed = True
+                    continue
                 items = (
                     payload.get("products")
                     or payload.get("content")
@@ -1875,54 +1884,87 @@ class PlatiAnalyzer:
         edition: Optional[str],
         cache_payload: dict[str, Any],
         prefetched_list2: Optional[dict[int, dict[str, Any]]] = None,
+        prefetched_pids: Optional[Sequence[int]] = None,
+        pinned_pids: Optional[Sequence[int]] = None,
+        excluded_pids: Optional[Sequence[int]] = None,
         limit: int = 5,
     ) -> tuple[list[CompetitorListing], dict[str, Any]]:
         """
         Fast-path competitor refresh for Vercel ``/api/cron/fast`` Repricer:
-          1. Validate cached ``competitor_pids`` using pre-fetched ``list2`` metadata.
-          2. Run lightweight undercut discovery against cached ``id_cb``/``id_cs``
+          1. Validate pinned & cached ``competitor_pids`` using pre-fetched ``list2`` metadata.
+          2. Run lightweight undercut discovery against cached/pinned ``id_cb``/``id_cs``
              (``block_goods_category_2.asp``) or Cataloguer ``count=25``.
-          3. Only fetch ``/api/products/{id}/data`` for unknown candidates priced below/near
-             the best known cached price (or when cached competitors went OOS), returning
-             fresh sorted competitors + updated cache payload.
+          3. Only fetch ``/api/products/{id}/data`` for unknown non-excluded candidates priced
+             below/near the best known cached price (or when cached competitors went OOS),
+             returning fresh sorted competitors + updated cache payload.
         """
         target_edition = edition or cache_payload.get("edition") or extract_edition(game_title)
         id_cb = _to_int(cache_payload.get("id_cb"), default=0) or None
         raw_id_cs = cache_payload.get("id_cs") or []
         id_cs = [_to_int(v, default=0) for v in raw_id_cs if _to_int(v, default=0) > 0]
         cataloguer_q = str(cache_payload.get("cataloguer_q") or _build_search_query(game_title)).strip()
-        cached_pids = [_to_int(v, default=0) for v in (cache_payload.get("competitor_pids") or []) if _to_int(v, default=0) > 0]
+
+        pinned_list = list(dict.fromkeys(_to_int(v, default=0) for v in (pinned_pids or ()) if _to_int(v, default=0) > 0))
+        pinned_set = set(pinned_list)
+        cache_excl = [_to_int(v, default=0) for v in (cache_payload.get("excluded_pids") or []) if _to_int(v, default=0) > 0]
+        explicit_excl = [_to_int(v, default=0) for v in (excluded_pids or ()) if _to_int(v, default=0) > 0]
+        excluded_set = (set(cache_excl) - pinned_set) | set(explicit_excl)
+
+        cached_pids = [
+            _to_int(v, default=0)
+            for v in (cache_payload.get("competitor_pids") or [])
+            if _to_int(v, default=0) > 0
+        ]
+        pids_to_check = [
+            pid
+            for pid in dict.fromkeys([*pinned_list, *cached_pids])
+            if pid not in excluded_set
+        ]
 
         list2_map = dict(prefetched_list2 or {})
-        missing_cached_pids = [pid for pid in cached_pids if pid not in list2_map]
+        attempted_pids = (
+            {_to_int(v, default=0) for v in prefetched_pids if _to_int(v, default=0) > 0}
+            if prefetched_pids is not None
+            else set()
+        )
+        missing_cached_pids = [
+            pid for pid in pids_to_check if pid not in list2_map and pid not in attempted_pids
+        ]
+        list2_failed = False
         if missing_cached_pids:
             list2_map.update(await self.fetch_products_list2(missing_cached_pids))
+            list2_failed = bool(self.last_list2_failed)
 
         valid_by_pid: dict[int, CompetitorListing] = {}
         from_facet_flag = bool(id_cs)
+        own_seller_id = int(settings.DIGISELLER_SELLER_ID or 0)
 
-        for pid in cached_pids:
+        for pid in pids_to_check:
             raw_l2 = list2_map.get(pid)
             if raw_l2 is None:
                 continue
+            is_pinned = pid in pinned_set
             parsed = parse_product_data_payload(
                 raw_l2,
                 target_edition=target_edition,
-                match_edition=True,
+                match_edition=(not is_pinned),
             )
             if parsed is None:
                 continue
-            ok, _ = is_valid_xbox_key_listing(
-                xbox_title=game_title,
-                xbox_edition=target_edition,
-                listing_title=parsed["title"],
-                listing_description=parsed["description"],
-                seller_id=parsed["seller_id"],
-                match_edition=True,
-                from_xbox_code_facet=from_facet_flag,
-            )
-            if not ok:
+            if own_seller_id > 0 and parsed["seller_id"] is not None and int(parsed["seller_id"]) == own_seller_id:
                 continue
+            if not is_pinned:
+                ok, _ = is_valid_xbox_key_listing(
+                    xbox_title=game_title,
+                    xbox_edition=target_edition,
+                    listing_title=parsed["title"],
+                    listing_description=parsed["description"],
+                    seller_id=parsed["seller_id"],
+                    match_edition=True,
+                    from_xbox_code_facet=from_facet_flag,
+                )
+                if not ok:
+                    continue
             valid_by_pid[pid] = CompetitorListing(
                 product_id=pid,
                 title=parsed["title"],
@@ -1935,6 +1977,17 @@ class PlatiAnalyzer:
                 section_id=parsed["section_id"],
                 edition=extract_edition(parsed["title"]),
             )
+
+        if list2_failed and not valid_by_pid:
+            return [], {
+                "id_cb": id_cb,
+                "id_cs": id_cs,
+                "cataloguer_q": cataloguer_q,
+                "edition": target_edition,
+                "competitor_pids": cached_pids[:8],
+                "excluded_pids": list(dict.fromkeys([*cache_excl, *explicit_excl]))[:25],
+                "ts": cache_payload.get("ts") or datetime.now(tz=timezone.utc).isoformat(),
+            }
 
         # Lightweight 1-call undercut check using cached facets (or small cataloguer page)
         light_candidates: list[dict[str, Any]] = []
@@ -1959,7 +2012,7 @@ class PlatiAnalyzer:
         seen_unknown: set[int] = set()
         for item in light_candidates:
             pid = _to_int(item.get("id"), default=0)
-            if pid <= 0 or pid in valid_by_pid or pid in seen_unknown:
+            if pid <= 0 or pid in valid_by_pid or pid in excluded_set or pid in seen_unknown:
                 continue
             from_facet = bool(item.get("from_xbox_code_facet"))
             ok, _ = _prefilter_search_item(
@@ -1996,6 +2049,8 @@ class PlatiAnalyzer:
                 if details is None:
                     continue
                 pid = int(details["product_id"])
+                if pid in excluded_set:
+                    continue
                 ok, _ = is_valid_xbox_key_listing(
                     xbox_title=game_title,
                     xbox_edition=target_edition,
@@ -2030,21 +2085,25 @@ class PlatiAnalyzer:
                 edition=target_edition,
                 limit=limit,
             )
+            full_filtered = [c for c in full_res if c.product_id not in excluded_set]
             meta = self.get_last_discovery_meta(game_title, target_edition) or {
                 "id_cb": id_cb,
                 "id_cs": id_cs,
                 "cataloguer_q": cataloguer_q,
                 "edition": target_edition,
-                "competitor_pids": [int(c.product_id) for c in full_res[:8]],
+                "competitor_pids": [int(c.product_id) for c in full_filtered[:8]],
                 "ts": datetime.now(tz=timezone.utc).isoformat(),
             }
-            return full_res, meta
+            if cache_excl or explicit_excl:
+                meta = dict(meta)
+                meta["excluded_pids"] = list(dict.fromkeys([*cache_excl, *explicit_excl]))[:25]
+            return full_filtered, meta
 
         sorted_valid = sorted(
             valid_by_pid.values(),
             key=lambda item: (item.price_usd, -max(0, item.sales_count)),
         )
-        updated_meta = {
+        updated_meta: dict[str, Any] = {
             "id_cb": id_cb,
             "id_cs": id_cs,
             "cataloguer_q": cataloguer_q,
@@ -2052,6 +2111,8 @@ class PlatiAnalyzer:
             "competitor_pids": [int(c.product_id) for c in sorted_valid[:8]],
             "ts": datetime.now(tz=timezone.utc).isoformat(),
         }
+        if cache_excl or explicit_excl:
+            updated_meta["excluded_pids"] = list(dict.fromkeys([*cache_excl, *explicit_excl]))[:25]
         return sorted_valid[:limit], updated_meta
 
 

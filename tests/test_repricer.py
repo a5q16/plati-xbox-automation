@@ -15,6 +15,7 @@ Unit tests for:
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -567,7 +568,7 @@ async def test_repricer_live_stop_loss_alert_inline_pause_button_and_panic_stop(
             CompetitorListing(
                 product_id=91002,
                 title=title,
-                price_usd=Decimal("1.00"),  # severe dump below floor $21.58!
+                price_usd=Decimal("16.00"),  # dump below floor $21.58!
                 sales_count=10,
                 seller_id=555222,
             )
@@ -2526,3 +2527,813 @@ async def test_cron_fast_suppresses_duplicate_reprice_telegram_notifications(
         assert resp2.json()["reprice"]["updated_count"] == 1
         assert resp2.json()["reprice"]["notification_suppressed"] is True
         assert len(bot.sent_messages) == 1  # Suppressed identical spam!
+
+
+# ============================================================
+#  9. Phase 4: Fail-Closed Repricer, Pinned/Excluded,
+#     Anomalies, Throttled History, Audit Trail & --pilot-check
+# ============================================================
+
+
+async def test_phase4_fail_closed_stale_cache_list2_failure_and_no_competitor(
+    db_setup, configured_settings, monkeypatch
+):
+    from src.modules.market_scanner.repricer import parse_plati_comp_cache, save_plati_comp_cache
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "REPRICER_MAX_CACHE_AGE_HOURS", 24)
+
+    # Xbox sale = $20.00 @ 0.85 -> breakeven = $17.90, auto hard floor = $21.58
+    listing_id = await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NFAILCL0001",
+        title="FailClosed Game",
+        xbox_sale_price=20.00,
+        digi_pid=650001,
+        current_price=25.00,
+    )
+
+    now_utc = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+    stale_ts = (now_utc - timedelta(hours=30)).isoformat()
+
+    async with db_setup() as session:
+        await save_plati_comp_cache(
+            session,
+            "9NFAILCL0001",
+            {
+                "id_cb": 555,
+                "id_cs": [777],
+                "cataloguer_q": "FailClosed Game",
+                "edition": "Standard",
+                "competitor_pids": [88001],
+            },
+        )
+        row = await session.get(SystemSetting, "PLATI_COMP_CACHE:9NFAILCL0001")
+        assert row is not None
+        parsed = parse_plati_comp_cache(row.value)
+        assert parsed is not None
+        parsed["ts"] = stale_ts
+        import json as _json
+
+        row.value = _json.dumps(parsed, separators=(",", ":"))
+        await session.commit()
+
+    # 1. Stale cache (>24h) + live refresh returns OOS / empty -> hold_stale, NO price mutation, old cache preserved
+    def stale_oos_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/products/list2" in url_str:
+            return httpx.Response(200, json=[{"id": 88001, "price_usd": 29.00, "in_stock": 0}])
+        if "/asp/block_goods_category_2.asp" in url_str:
+            return httpx.Response(200, text="")
+        if "/api/suggest.ashx" in url_str:
+            return httpx.Response(200, json=[])
+        if "/cataloguer/front/products" in url_str:
+            return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+        raise AssertionError(f"Unexpected URL: {url_str}")
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    bot = RecordingBot()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stale_oos_handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0, max_retries=0)
+        async with db_setup() as session:
+            res_stale = await RepricerService().run_reprice_cycle(
+                session, analyzer, mock_digi, bot, now=now_utc
+            )
+
+    assert res_stale.checked_count == 1
+    assert res_stale.updated_count == 0
+    assert res_stale.outcomes[0].decision.action == "hold_stale"
+    assert res_stale.outcomes[0].decision.target_price_usd == Decimal("25.00")
+    assert res_stale.outcomes[0].decision.should_update is False
+    mock_digi.update_prices_bulk.assert_not_awaited()
+
+    async with db_setup() as session:
+        preserved = parse_plati_comp_cache(
+            (await session.get(SystemSetting, "PLATI_COMP_CACHE:9NFAILCL0001")).value  # type: ignore[union-attr]
+        )
+        assert preserved is not None
+        assert preserved["competitor_pids"] == [88001]
+        assert preserved["ts"] == stale_ts
+
+    # 2. Stale cache + current_price between breakeven ($17.90) and hard_floor ($21.58) -> still hold_stale!
+    async with db_setup() as session:
+        lst = await session.get(DigisellerListing, listing_id)
+        assert lst is not None
+        lst.current_price_usd = 19.50
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stale_oos_handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0, max_retries=0)
+        async with db_setup() as session:
+            res_above_be = await RepricerService().run_reprice_cycle(
+                session, analyzer, mock_digi, bot, now=now_utc
+            )
+    assert res_above_be.updated_count == 0
+    assert res_above_be.outcomes[0].decision.action == "hold_stale"
+    assert res_above_be.outcomes[0].decision.target_price_usd == Decimal("19.50")
+
+    # 3. list2 failure/timeout + current_price >= breakeven -> hold_uncertain (0 HTTP mutations)
+    async with db_setup() as session:
+        lst = await session.get(DigisellerListing, listing_id)
+        assert lst is not None
+        lst.current_price_usd = 25.00
+        # refresh timestamp so cache is fresh, isolating list2 failure
+        row = await session.get(SystemSetting, "PLATI_COMP_CACHE:9NFAILCL0001")
+        parsed = parse_plati_comp_cache(row.value)  # type: ignore[union-attr]
+        assert parsed is not None
+        parsed["ts"] = now_utc.isoformat()
+        import json as _json
+
+        row.value = _json.dumps(parsed, separators=(",", ":"))
+
+    def list2_timeout_handler(request: httpx.Request) -> httpx.Response:
+        if "/api/products/list2" in str(request.url):
+            raise httpx.ReadTimeout("Simulated list2 timeout", request=request)
+        raise AssertionError(f"Should fail closed without extra calls: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(list2_timeout_handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0, max_retries=0)
+        async with db_setup() as session:
+            res_l2_fail = await RepricerService().run_reprice_cycle(
+                session, analyzer, mock_digi, bot, now=now_utc
+            )
+    assert res_l2_fail.updated_count == 0
+    assert res_l2_fail.outcomes[0].decision.action == "hold_uncertain"
+    assert res_l2_fail.outcomes[0].decision.target_price_usd == Decimal("25.00")
+    assert len(res_l2_fail.errors) == 1
+    mock_digi.update_prices_bulk.assert_not_awaited()
+
+    # 4. list2 failure when current_price < breakeven ($15.00 < $17.90) -> steps up to hard_floor ($21.58)!
+    async with db_setup() as session:
+        lst = await session.get(DigisellerListing, listing_id)
+        assert lst is not None
+        lst.current_price_usd = 15.00
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(list2_timeout_handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0, max_retries=0)
+        async with db_setup() as session:
+            res_be_rescue = await RepricerService().run_reprice_cycle(
+                session, analyzer, mock_digi, bot, now=now_utc
+            )
+    assert res_be_rescue.updated_count == 1
+    assert res_be_rescue.outcomes[0].decision.action == "recover_up"
+    assert res_be_rescue.outcomes[0].decision.target_price_usd == Decimal("21.58")
+    mock_digi.update_prices_bulk.assert_awaited_once_with({650001: Decimal("21.58")})
+
+    # 5. Fresh fetch with no competitor found -> hold_no_competitor when >= hard_floor; recover_up if < hard_floor
+    mock_digi.update_prices_bulk.reset_mock()
+    async with db_setup() as session:
+        lst = await session.get(DigisellerListing, listing_id)
+        assert lst is not None
+        lst.current_price_usd = 24.00
+
+    mock_analyzer_empty = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer_empty.find_key_competitors = AsyncMock(return_value=[])
+    async with db_setup() as session:
+        res_no_comp = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer_empty, mock_digi, bot, now=now_utc
+        )
+    assert res_no_comp.updated_count == 0
+    assert res_no_comp.outcomes[0].decision.action == "hold_no_competitor"
+    assert res_no_comp.outcomes[0].decision.target_price_usd == Decimal("24.00")
+
+    async with db_setup() as session:
+        lst = await session.get(DigisellerListing, listing_id)
+        assert lst is not None
+        lst.current_price_usd = 20.00  # below hard_floor $21.58
+        res_no_comp_low = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer_empty, mock_digi, bot, now=now_utc
+        )
+    assert res_no_comp_low.updated_count == 1
+    assert res_no_comp_low.outcomes[0].decision.action == "recover_up"
+    assert res_no_comp_low.outcomes[0].decision.target_price_usd == Decimal("21.58")
+
+
+async def test_phase4_anomaly_rejection_pinned_acceptance_and_deduplicated_alerts(
+    db_setup, configured_settings, monkeypatch
+):
+    import json as _json
+    from src.modules.market_scanner.repricer import save_plati_comp_cache
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    listing_id = await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NANOM000001",
+        title="EA SPORTS FC 27",
+        xbox_sale_price=20.00,
+        digi_pid=6420751,
+        current_price=33.00,
+    )
+
+    # Pin #77001 ($30.00), exclude #77009 on listing, exclude #77010 in PLATI_COMP_CACHE
+    async with db_setup() as session:
+        lst = await session.get(DigisellerListing, listing_id)
+        assert lst is not None
+        lst.pinned_competitor_ids = "[77001]"
+        lst.excluded_competitor_ids = "[77009]"
+        lst.pinned_plati_id_cb = 888
+        lst.pinned_plati_id_c = 1234
+        await save_plati_comp_cache(
+            session,
+            "9NANOM000001",
+            {
+                "id_cb": 888,
+                "id_cs": [1234],
+                "cataloguer_q": "EA SPORTS FC 27",
+                "edition": "Standard",
+                "competitor_pids": [77001],
+                "excluded_pids": [77010],
+            },
+        )
+        await session.commit()
+
+    # list2 returns pinned #77001 @ $30.00; block_goods discovers:
+    # - #77088 @ $3.63 (unpinned trading bot: <45% of $20 = $9.00 & <60% of $30 = $18.00)
+    # - #77089 @ $15.00 (unpinned outlier: <60% of pinned median $30.00 = $18.00)
+    # - #77009 @ $25.00 (explicitly excluded on listing -> never even fetched!)
+    # - #77010 @ $24.00 (excluded in PLATI_COMP_CACHE -> never even fetched!)
+    fetched_data_ids: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/api/products/list2" in url_str:
+            body = _json.loads(request.content.decode("utf-8"))
+            assert 77001 in body["ids"]
+            assert 77009 not in body["ids"]
+            assert 77010 not in body["ids"]
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 77001,
+                        "id_seller": 222,
+                        "seller_name": "TrustedPinned",
+                        "name": "EA SPORTS FC 27 Xbox Key",
+                        "info": "25-digit official Xbox key",
+                        "price_usd": 30.00,
+                        "in_stock": 1,
+                    }
+                ],
+            )
+        if "/asp/block_goods_category_2.asp" in url_str:
+            html_payload = (
+                '4|3.63|30|'
+                '<li class="section-list__item"><a class="card" href="/itm/77088" title="EA SPORTS FC 27 Xbox Key" product_id="77088"><span class="title-bold">3.63&nbsp;$</span></a></li>'
+                '<li class="section-list__item"><a class="card" href="/itm/77089" title="EA SPORTS FC 27 Xbox Key" product_id="77089"><span class="title-bold">15.00&nbsp;$</span></a></li>'
+                '<li class="section-list__item"><a class="card" href="/itm/77009" title="EA SPORTS FC 27 Xbox Key" product_id="77009"><span class="title-bold">25.00&nbsp;$</span></a></li>'
+                '<li class="section-list__item"><a class="card" href="/itm/77010" title="EA SPORTS FC 27 Xbox Key" product_id="77010"><span class="title-bold">24.00&nbsp;$</span></a></li>'
+            )
+            return httpx.Response(200, text=html_payload)
+        if "/api/products/77088/data" in url_str:
+            fetched_data_ids.append(77088)
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "product": {
+                        "id": 77088,
+                        "name": "EA SPORTS FC 27 Xbox Key",
+                        "is_available": 1,
+                        "prices": {"default": {"USD": 3.63}},
+                        "statistics": {"sales": 5},
+                        "seller": {"id": 991, "name": "CheapBot363"},
+                        "info": "25-digit official Xbox key",
+                    },
+                },
+            )
+        if "/api/products/77089/data" in url_str:
+            fetched_data_ids.append(77089)
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "product": {
+                        "id": 77089,
+                        "name": "EA SPORTS FC 27 Xbox Key",
+                        "is_available": 1,
+                        "prices": {"default": {"USD": 15.00}},
+                        "statistics": {"sales": 8},
+                        "seller": {"id": 992, "name": "PeerOutlier15"},
+                        "info": "25-digit official Xbox key",
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected HTTP call: {url_str}")
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    bot = RecordingBot()
+
+    now_utc = datetime(2026, 12, 6, 14, 0, 0, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0)
+        async with db_setup() as session:
+            res1 = await RepricerService().run_reprice_cycle(
+                session, analyzer, mock_digi, bot, now=now_utc
+            )
+
+    # Excluded #77009 and #77010 were never even fetched from /data
+    assert set(fetched_data_ids) == {77088, 77089}
+    assert res1.updated_count == 1
+    assert res1.anomaly_count == 2
+    out1 = res1.outcomes[0]
+    assert out1.anomaly_flagged is True
+    assert [a.product_id for a in out1.anomalies] == [77088, 77089]
+    # Undercuts ONLY trusted pinned #77001 ($30.00 -> $29.98), ignoring $3.63 & $15.00!
+    assert out1.competitor_product_id == 77001
+    assert out1.decision.target_price_usd == Decimal("29.98")
+    mock_digi.update_prices_bulk.assert_awaited_once_with({6420751: Decimal("29.98")})
+
+    # Telegram alert sent with [🚫 استبعاد] and [📌 تثبيت كمنافس] inline buttons
+    assert len(bot.sent_payloads) == 1
+    _, alert_text, alert_markup = bot.sent_payloads[0]
+    assert "UNPINNED PRICE ANOMALY ALERTS" in alert_text
+    assert "#77088" in alert_text and "$3.63" in alert_text
+    assert alert_markup is not None
+    cb_data_list = [
+        btn.callback_data
+        for row in alert_markup.inline_keyboard
+        for btn in row
+        if btn.callback_data
+    ]
+    assert "reprice_exclude:6420751:77088" in cb_data_list
+    assert "reprice_pin:6420751:77088" in cb_data_list
+
+    # Second run 5 minutes later with identical market & anomaly suppresses repeat Telegram spam!
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0)
+        async with db_setup() as session:
+            res2 = await RepricerService().run_reprice_cycle(
+                session,
+                analyzer,
+                mock_digi,
+                bot,
+                now=now_utc + timedelta(minutes=5),
+            )
+    assert res2.notification_suppressed is True
+    assert len(bot.sent_payloads) == 1
+
+
+async def test_phase4_stocked_vs_on_demand_repricing_and_throttled_history(
+    db_setup, configured_settings, monkeypatch
+):
+    from sqlalchemy import select
+    from src.db.models import CompetitorPriceHistory, InventoryLot
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    now_utc = datetime(2026, 12, 6, 15, 0, 0, tzinfo=timezone.utc)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="phase4.stock@outlook.com",
+                encrypted_password=encrypt("Pw!1", configured_settings),
+                encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                proxy_url="direct://phase4.stock@outlook.com",
+                balance_usd=300.0,
+                funding_rate=0.80,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NPH4STOCK01",
+                    title="Stocked Reprice Game",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=24.99,
+                    is_on_sale=True,
+                    sale_end_at=now_utc - timedelta(days=1),
+                ),
+                XboxGame(
+                    product_id="9NPH4ONDEM02",
+                    title="OnDemand Reprice Game",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                    sale_end_at=now_utc + timedelta(days=2),
+                ),
+            ]
+        )
+        await session.flush()
+
+        lot = InventoryLot(
+            xbox_product_id="9NPH4STOCK01",
+            digiseller_product_id=750001,
+            supplier_channel="manual_stock",
+            quantity_total=4,
+            quantity_remaining=4,
+            unit_cost_usd=25.00,
+            purchased_at=now_utc - timedelta(days=2),
+        )
+        session.add(lot)
+        await session.flush()
+
+        # Stocked listing with cost_basis_usd=None -> falls back to InventoryLot.unit_cost_usd=25.00 (rate=1.0)
+        # Floor = ceil((25.00 + 3.50) / 0.95) = $30.00
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=750001,
+                xbox_product_id="9NPH4STOCK01",
+                current_price_usd=36.00,
+                is_active=True,
+                fulfillment_mode="stocked",
+                cost_basis_usd=None,
+                inventory_lot_id=lot.id,
+            )
+        )
+        # On-demand listing: live Xbox cost $20.00 * 0.80 = $16.00 -> Floor = ceil((16.00 + 3.50) / 0.95) = $20.53
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=750002,
+                xbox_product_id="9NPH4ONDEM02",
+                current_price_usd=28.00,
+                is_active=True,
+                fulfillment_mode="on_demand",
+            )
+        )
+        await session.commit()
+
+    stock_comp_price = Decimal("28.00")  # below stocked floor $30.00 -> pins to $30.00
+    ondem_comp_price = Decimal("25.00")  # above on_demand floor $20.53 -> undercuts to $24.98
+
+    def fake_find(title: str, **_: Any) -> list[CompetitorListing]:
+        if "Stocked" in title:
+            return [
+                CompetitorListing(
+                    product_id=850001,
+                    title="Stocked Reprice Game Xbox Key",
+                    price_usd=stock_comp_price,
+                    sales_count=10,
+                    seller_id=901,
+                    seller_name="StockComp",
+                )
+            ]
+        return [
+            CompetitorListing(
+                product_id=850002,
+                title="OnDemand Reprice Game Xbox Key",
+                price_usd=ondem_comp_price,
+                sales_count=15,
+                seller_id=902,
+                seller_name="OnDemComp",
+            )
+        ]
+
+    mock_analyzer = MagicMock(spec=PlatiAnalyzer)
+    mock_analyzer.find_key_competitors = AsyncMock(side_effect=fake_find)
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    bot = RecordingBot()
+
+    # Cycle 1 at t0 -> records 2 CompetitorPriceHistory snapshots & checks floors
+    async with db_setup() as session:
+        res1 = await RepricerService().run_reprice_cycle(
+            session, mock_analyzer, mock_digi, bot, now=now_utc
+        )
+    by_pid = {o.digiseller_product_id: o for o in res1.outcomes}
+    assert by_pid[750001].is_stocked is True
+    assert by_pid[750001].funding_rate == Decimal("1.0")
+    assert by_pid[750001].decision.floor_price_usd == Decimal("30.00")
+    assert by_pid[750001].decision.target_price_usd == Decimal("30.00")
+    assert by_pid[750001].decision.stop_loss_hit is True
+    assert by_pid[750002].is_stocked is False
+    assert by_pid[750002].funding_rate == Decimal("0.8")
+    assert by_pid[750002].decision.floor_price_usd == Decimal("20.53")
+    assert by_pid[750002].decision.target_price_usd == Decimal("24.98")
+    assert res1.history_recorded_count == 2
+    assert res1.history_skipped_count == 0
+
+    # Cycle 2 at t0 + 15m with UNCHANGED prices -> throttled (0 written, 2 skipped!)
+    async with db_setup() as session:
+        res2 = await RepricerService().run_reprice_cycle(
+            session,
+            mock_analyzer,
+            mock_digi,
+            bot,
+            now=now_utc + timedelta(minutes=15),
+        )
+    assert res2.history_recorded_count == 0
+    assert res2.history_skipped_count == 2
+
+    # Cycle 3 at t0 + 30m with 1 CHANGED competitor price -> writes ONLY the changed one!
+    ondem_comp_price = Decimal("24.50")
+    async with db_setup() as session:
+        res3 = await RepricerService().run_reprice_cycle(
+            session,
+            mock_analyzer,
+            mock_digi,
+            bot,
+            now=now_utc + timedelta(minutes=30),
+        )
+    assert res3.history_recorded_count == 1
+    assert res3.history_skipped_count == 1
+
+    # Cycle 4 at t0 + 95m (>60m since t0+30m) with unchanged prices -> writes both!
+    async with db_setup() as session:
+        res4 = await RepricerService().run_reprice_cycle(
+            session,
+            mock_analyzer,
+            mock_digi,
+            bot,
+            now=now_utc + timedelta(minutes=95),
+        )
+    assert res4.history_recorded_count == 2
+    assert res4.history_skipped_count == 0
+
+    async with db_setup() as session:
+        hist_rows = (await session.scalars(select(CompetitorPriceHistory))).all()
+        assert len(hist_rows) == 5
+
+
+async def test_phase4_pin_exclude_commands_inline_callbacks_listings_and_audit_ring_buffer(
+    db_setup, configured_settings
+):
+    import json as _json
+    from sqlalchemy import select
+    from src.modules.market_scanner.repricer import (
+        AUDIT_REPRICER_OVERRIDES_KEY,
+        parse_competitor_id_list,
+        parse_plati_comp_cache,
+        record_repricer_audit,
+        save_plati_comp_cache,
+    )
+    from src.modules.telegram_bot.bot import ADMIN_COMMANDS
+
+    assert len(ADMIN_COMMANDS) == 26
+    cmd_names = {c.command for c in ADMIN_COMMANDS}
+    assert "pin_comp" in cmd_names
+    assert "exclude_comp" in cmd_names
+
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NPINEXCL001",
+        title="Pin Exclude Game",
+        xbox_sale_price=20.00,
+        digi_pid=6420751,
+        current_price=29.00,
+    )
+    async with db_setup() as session:
+        await save_plati_comp_cache(
+            session,
+            "9NPINEXCL001",
+            {
+                "id_cb": 111,
+                "id_cs": [222],
+                "competitor_pids": [501],
+                "excluded_pids": [77701],
+            },
+        )
+        await session.commit()
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        enable_scheduler=False,
+    )
+
+    # 1. /pin_comp adds #77701 & #77702, removing #77701 from PLATI_COMP_CACHE.excluded_pids
+    await dp.feed_update(bot, make_message_update("/pin_comp 6420751 77701 77702", update_id=1))  # type: ignore[arg-type]
+    assert "#77701" in bot.sent_messages[-1]
+    assert "#77702" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        lst = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6420751)
+        )
+        assert lst is not None
+        assert parse_competitor_id_list(lst.pinned_competitor_ids) == [77701, 77702]
+        cache_after = parse_plati_comp_cache(
+            (await session.get(SystemSetting, "PLATI_COMP_CACHE:9NPINEXCL001")).value  # type: ignore[union-attr]
+        )
+        assert cache_after is not None
+        assert 77701 not in (cache_after.get("excluded_pids") or [])
+
+    # 2. /exclude_comp moves #77702 from pinned -> excluded
+    await dp.feed_update(bot, make_message_update("/exclude_comp 6420751 77702 77703", update_id=2))  # type: ignore[arg-type]
+    assert "#77702" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        lst = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6420751)
+        )
+        assert lst is not None
+        assert parse_competitor_id_list(lst.pinned_competitor_ids) == [77701]
+        assert parse_competitor_id_list(lst.excluded_competitor_ids) == [77702, 77703]
+
+    # 3. /listings shows compact Pinned: N | Excl: M alongside floor
+    await dp.feed_update(bot, make_message_update("/listings", update_id=3))  # type: ignore[arg-type]
+    listings_msg = bot.sent_messages[-1]
+    assert "Pinned: 1 | Excl: 2" in listings_msg
+    assert "Floor: $21.58" in listings_msg
+
+    # 4. Inline callbacks reprice_exclude: & reprice_pin:
+    await dp.feed_update(bot, make_callback_update("reprice_exclude:6420751:88801", update_id=4))  # type: ignore[arg-type]
+    assert "Excluded" in bot.sent_messages[-1] or "استبعاد" in bot.sent_messages[-1]
+    await dp.feed_update(bot, make_callback_update("reprice_pin:6420751:88801", update_id=5))  # type: ignore[arg-type]
+    assert "Pinned" in bot.sent_messages[-1] or "تثبيت" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        lst = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6420751)
+        )
+        assert lst is not None
+        assert parse_competitor_id_list(lst.pinned_competitor_ids) == [77701, 88801]
+        assert parse_competitor_id_list(lst.excluded_competitor_ids) == [77702, 77703]
+
+    # 5. Clear commands + /set_floor + /set_stock audit logging
+    await dp.feed_update(bot, make_message_update("/pin_comp 6420751 clear", update_id=6))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("/exclude_comp 6420751 clear", update_id=7))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("/set_floor 6420751 22.00", update_id=8))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_message_update("/set_stock 6420751 3 19.00", update_id=9))  # type: ignore[arg-type]
+
+    async with db_setup() as session:
+        audit_row = await session.get(SystemSetting, AUDIT_REPRICER_OVERRIDES_KEY)
+        assert audit_row is not None
+        events = _json.loads(audit_row.value)
+        event_types = [e["event_type"] for e in events]
+        assert "pin_comp" in event_types
+        assert "exclude_comp" in event_types
+        assert "inline_exclude_comp" in event_types
+        assert "inline_pin_comp" in event_types
+        assert "set_floor" in event_types
+        assert "set_stock" in event_types
+
+        # Verify 100-entry ring buffer bound
+        for idx in range(110):
+            await record_repricer_audit(session, 6420751, "ring_test", {"seq": idx})
+        audit_row_after = await session.get(SystemSetting, AUDIT_REPRICER_OVERRIDES_KEY)
+        assert audit_row_after is not None
+        capped = _json.loads(audit_row_after.value)
+        assert len(capped) == 100
+        assert capped[0]["detail"] == {"seq": 10}
+        assert capped[-1]["detail"] == {"seq": 109}
+
+
+async def test_phase4_verify_system_pilot_check_go_no_go_and_secret_redaction(
+    tmp_path, configured_settings, monkeypatch
+):
+    from scripts import verify_system as vs
+    from src.db.models import InventoryLot
+
+    db_file = tmp_path / "pilot_check.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    engine = create_async_engine(db_url, future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with maker() as session:
+        session.add_all(
+            [
+                MSAccount(
+                    email="pilot@outlook.com",
+                    encrypted_password=encrypt("Pw!1", configured_settings),
+                    encrypted_totp_secret=encrypt('{"type":"manual"}', configured_settings),
+                    proxy_url="direct://pilot@outlook.com",
+                    balance_usd=250.0,
+                    funding_rate=0.80,
+                    status=MSAccountStatus.active.value,
+                ),
+                XboxGame(
+                    product_id="9NPILOT00001",
+                    title="Pilot Stocked Game",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=29.99,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NPILOT00002",
+                    title="Pilot Unpinned Game",
+                    us_list_price_usd=39.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                ),
+            ]
+        )
+        await session.flush()
+        lot = InventoryLot(
+            xbox_product_id="9NPILOT00001",
+            digiseller_product_id=900001,
+            supplier_channel="manual_stock",
+            quantity_total=5,
+            quantity_remaining=3,
+            unit_cost_usd=25.00,
+        )
+        session.add(lot)
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=900001,
+                    xbox_product_id="9NPILOT00001",
+                    current_price_usd=34.00,
+                    is_active=True,
+                    fulfillment_mode="stocked",
+                    cost_basis_usd=25.00,
+                    inventory_lot_id=lot.id,
+                    pinned_competitor_ids="[70001,70002]",
+                    excluded_competitor_ids="[70099]",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=900002,
+                    xbox_product_id="9NPILOT00002",
+                    current_price_usd=26.00,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                    pinned_competitor_ids=None,
+                ),
+                SystemSetting(key="AUTO_SYNC_IGNORED:999001", value="true"),
+                SystemSetting(key="AUTO_SYNC_IGNORED:999002", value="true"),
+                SystemSetting(key="PANIC_STOP", value="false"),
+                SystemSetting(key="SCHEMA_VERSION", value="2"),
+            ]
+        )
+        await session.commit()
+    await engine.dispose()
+
+    def ok_health_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "dry_run": True})
+        return httpx.Response(404)
+
+    secret_llm_key = "gsk_super_secret_pilot_key_999"
+
+    # 1. Fails NO-GO when DATABASE_URL is sqlite
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_health_handler)) as http:
+        no_go_sqlite = await vs.run_pilot_check(
+            database_url=db_url,
+            http_client=http,
+            portal_base_url="https://portal.pilot.test",
+            llm_api_key=secret_llm_key,
+        )
+    assert no_go_sqlite.go is False
+    assert "NO-GO" in vs.format_pilot_check_report(no_go_sqlite)
+    assert secret_llm_key not in vs.format_pilot_check_report(no_go_sqlite)
+
+    # 2. Simulate PostgreSQL dialect pass -> GO verdict + full table & 0-pinned warning!
+    monkeypatch.setattr(
+        vs,
+        "check_database_dialect",
+        lambda **_kw: vs.CheckResult(
+            name="Database dialect (Supabase PostgreSQL)",
+            passed=True,
+            detail="postgresql (***@aws-0.pooler.supabase.com:6543/postgres)",
+        ),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_health_handler)) as http:
+        go_report = await vs.run_pilot_check(
+            database_url=db_url,
+            http_client=http,
+            portal_base_url="https://portal.pilot.test",
+            llm_api_key=secret_llm_key,
+        )
+    assert go_report.go is True
+    assert go_report.schema_version == "2"
+    assert go_report.ms_active_count == 1
+    assert go_report.ms_total_balance_usd == Decimal("250.00")
+    assert go_report.ignored_partners_count == 2
+    assert go_report.llm_configured is True
+
+    formatted = vs.format_pilot_check_report(go_report)
+    assert "GO — READY FOR PILOT CUTOVER" in formatted
+    assert "#900001" in formatted and "stocked(3)" in formatted
+    assert "#900002" in formatted and "on_demand" in formatted
+    assert "has 0 pinned competitors" in formatted
+    assert "2 ignored partner listing(s)" in formatted
+    assert "PRESENT [redacted]" in formatted
+    assert secret_llm_key not in formatted
+
+    # 3. Fails NO-GO when PANIC_STOP='true' or SCHEMA_VERSION != '2' or /health != 200
+    engine2 = create_async_engine(db_url, future=True)
+    maker2 = async_sessionmaker(bind=engine2, class_=AsyncSession, expire_on_commit=False)
+    async with maker2() as session:
+        (await session.get(SystemSetting, "PANIC_STOP")).value = "true"  # type: ignore[union-attr]
+        (await session.get(SystemSetting, "SCHEMA_VERSION")).value = "1"  # type: ignore[union-attr]
+        await session.commit()
+    await engine2.dispose()
+
+    def bad_health_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="down")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_health_handler)) as http:
+        no_go_flags = await vs.run_pilot_check(
+            database_url=db_url,
+            http_client=http,
+            portal_base_url="https://portal.pilot.test",
+            llm_api_key="",
+        )
+    assert no_go_flags.go is False
+    failed_names = {c.name for c in no_go_flags.checks if not c.passed}
+    assert "1. Database PostgreSQL & Schema v2" in failed_names
+    assert "4. Safety Flags & Portal /health" in failed_names
+
+    # 4. CLI main(["--pilot-check"]) returns exit code 1 when NO-GO
+    monkeypatch.setattr(vs, "run_pilot_check", AsyncMock(return_value=no_go_flags))
+    assert await asyncio.to_thread(vs.main, ["--pilot-check"]) == 1
+    monkeypatch.setattr(vs, "run_pilot_check", AsyncMock(return_value=go_report))
+    assert await asyncio.to_thread(vs.main, ["--pilot-check"]) == 0

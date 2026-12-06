@@ -37,15 +37,15 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-from decimal import Decimal
+from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from loguru import logger
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect as sa_inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -54,17 +54,43 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.core.config import settings
 from src.core.crypto import decrypt, encrypt, get_encryption_key
+from src.core.pricing import calculate_min_sell_price
 from src.db.models import (
     DigisellerListing,
+    InventoryLot,
     MSAccount,
     MSAccountStatus,
     Order,
     SteamBonusKey,
     SystemSetting,
+    XboxGame,
 )
 from src.db.session import create_configured_async_engine
 from src.modules.digiseller_client.auth import DIGISELLER_API_BASE, DigisellerAuth
 from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.market_scanner.repricer import (
+    LISTING_FLOOR_PREFIX,
+    calculate_breakeven_sell_price,
+    listing_floor_key,
+    parse_competitor_id_list,
+    parse_listing_floor,
+)
+from src.modules.market_scanner.scanner_service import resolve_listing_cost_and_rate
+
+EXPECTED_PHASE2_TABLES: tuple[str, ...] = (
+    "inventory_lots",
+    "competitor_price_history",
+)
+
+EXPECTED_PHASE2_DIGISELLER_COLUMNS: tuple[str, ...] = (
+    "fulfillment_mode",
+    "cost_basis_usd",
+    "inventory_lot_id",
+    "pinned_competitor_ids",
+    "excluded_competitor_ids",
+    "pinned_plati_id_cb",
+    "pinned_plati_id_c",
+)
 
 REQUIRED_ENV_KEYS: tuple[str, ...] = (
     "ENCRYPTION_KEY",
@@ -1105,6 +1131,437 @@ async def probe_llm_endpoint(
             await client.aclose()
 
 
+@dataclass(frozen=True, slots=True)
+class PilotListingRow:
+    """Single active tracked listing row for the Phase 4 pilot checklist."""
+
+    digiseller_product_id: int
+    xbox_product_id: str
+    title: str
+    fulfillment_mode: str
+    lot_remaining: Optional[int]
+    current_price_usd: Decimal
+    hard_floor_usd: Decimal
+    custom_floor_usd: Optional[Decimal]
+    pinned_count: int
+    excluded_count: int
+
+
+@dataclass(slots=True)
+class PilotCheckReport:
+    """Complete Go/No-Go pilot cutover readiness report."""
+
+    checks: list[CheckResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    listings: list[PilotListingRow] = field(default_factory=list)
+    database_dialect: str = "unknown"
+    database_target: str = "unset"
+    schema_version: Optional[str] = None
+    dry_run: bool = True
+    panic_stop: Optional[bool] = None
+    ms_active_count: int = 0
+    ms_total_balance_usd: Decimal = Decimal("0.00")
+    ms_min_rate: Optional[float] = None
+    ms_max_rate: Optional[float] = None
+    ignored_partners_count: int = 0
+    llm_configured: bool = False
+    llm_base_url: str = ""
+    llm_model: str = ""
+    go: bool = False
+    _secret_to_redact: str = ""
+
+
+async def run_pilot_check(
+    *,
+    database_url: Optional[str] = None,
+    dotenv_path: Optional[Path] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    portal_base_url: Optional[str] = None,
+    llm_api_key: Optional[str] = None,
+) -> PilotCheckReport:
+    """Run the Phase 4 Go/No-Go pilot cutover readiness checklist."""
+    env_file = dotenv_path if dotenv_path is not None else (PROJECT_ROOT / ".env")
+    dotenv_vals = _parse_dotenv(env_file)
+
+    resolved_db_url = (
+        database_url
+        if database_url is not None
+        else (
+            os.environ.get("DATABASE_URL")
+            or dotenv_vals.get("DATABASE_URL")
+            or settings.DATABASE_URL
+            or ""
+        )
+    ).strip()
+
+    dialect_res = check_database_dialect(database_url=resolved_db_url)
+    dialect_name = detect_database_dialect(resolved_db_url)
+    masked_db = mask_database_target(resolved_db_url)
+
+    llm_base = (
+        os.environ.get("LLM_API_BASE_URL")
+        or dotenv_vals.get("LLM_API_BASE_URL")
+        or settings.LLM_API_BASE_URL
+        or ""
+    ).strip()
+    llm_model = (
+        os.environ.get("LLM_MODEL")
+        or dotenv_vals.get("LLM_MODEL")
+        or settings.LLM_MODEL
+        or ""
+    ).strip()
+    resolved_llm_key = (
+        llm_api_key
+        if llm_api_key is not None
+        else (
+            os.environ.get("LLM_API_KEY")
+            or dotenv_vals.get("LLM_API_KEY")
+            or settings.LLM_API_KEY
+            or ""
+        )
+    ).strip()
+    llm_configured = bool(llm_base and resolved_llm_key and llm_model)
+
+    report = PilotCheckReport(
+        database_dialect=dialect_name,
+        database_target=masked_db,
+        dry_run=bool(settings.DRY_RUN),
+        llm_configured=llm_configured,
+        llm_base_url=llm_base,
+        llm_model=llm_model,
+        _secret_to_redact=resolved_llm_key,
+    )
+
+    schema_version: Optional[str] = None
+    missing_tables: list[str] = []
+    missing_cols: list[str] = []
+    db_error: Optional[str] = None
+    panic_stop: Optional[bool] = None
+    ms_active_count = 0
+    ms_total_balance = Decimal("0.00")
+    ms_min_rate: Optional[float] = None
+    ms_max_rate: Optional[float] = None
+    ignored_partners_count = 0
+    listing_rows: list[PilotListingRow] = []
+
+    engine = create_configured_async_engine(resolved_db_url)
+    try:
+        async with engine.connect() as conn:
+            def _inspect_schema(sync_conn: Any) -> tuple[set[str], set[str]]:
+                insp = sa_inspect(sync_conn)
+                tables = set(insp.get_table_names())
+                cols: set[str] = set()
+                if "digiseller_listings" in tables:
+                    cols = {c["name"] for c in insp.get_columns("digiseller_listings")}
+                return tables, cols
+
+            tables, digi_cols = await conn.run_sync(_inspect_schema)
+            missing_tables = [t for t in EXPECTED_PHASE2_TABLES if t not in tables]
+            missing_cols = [c for c in EXPECTED_PHASE2_DIGISELLER_COLUMNS if c not in digi_cols]
+            await conn.rollback()
+
+        maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+        async with maker() as session:
+            await session.execute(text("SELECT 1"))
+            schema_row = await session.get(SystemSetting, "SCHEMA_VERSION")
+            schema_version = schema_row.value.strip() if schema_row is not None else None
+
+            panic_row = await session.get(SystemSetting, "PANIC_STOP")
+            panic_stop = (
+                panic_row is not None
+                and panic_row.value.strip().lower() == "true"
+            )
+
+            default_rate_row = await session.get(SystemSetting, "DEFAULT_FUNDING_RATE")
+            default_rate = settings.default_funding_rate_decimal
+            if default_rate_row is not None:
+                try:
+                    rv = Decimal(default_rate_row.value.strip())
+                    if Decimal("0") < rv <= Decimal("1"):
+                        default_rate = rv
+                except Exception:
+                    pass
+
+            active_accounts = (
+                await session.scalars(
+                    select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                )
+            ).all()
+            ms_active_count = len(active_accounts)
+            if active_accounts:
+                ms_total_balance = sum(
+                    (Decimal(str(a.balance_usd)) for a in active_accounts),
+                    Decimal("0.00"),
+                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                ms_min_rate = min(float(a.funding_rate) for a in active_accounts)
+                ms_max_rate = max(float(a.funding_rate) for a in active_accounts)
+
+            ignored_rows = (
+                await session.scalars(
+                    select(SystemSetting).where(
+                        SystemSetting.key.like(f"{IGNORED_PARTNER_PREFIX}%")
+                    )
+                )
+            ).all()
+            ignored_partners_count = sum(
+                1 for row in ignored_rows if row.value.strip().lower() == "true"
+            )
+
+            active_db_rows = (
+                await session.execute(
+                    select(DigisellerListing, XboxGame, InventoryLot)
+                    .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                    .outerjoin(
+                        InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+                    )
+                    .where(DigisellerListing.is_active.is_(True))
+                    .order_by(DigisellerListing.id.asc())
+                )
+            ).all()
+
+            floor_rows: dict[int, Decimal] = {}
+            if active_db_rows:
+                floor_keys = [
+                    listing_floor_key(listing.digiseller_product_id)
+                    for listing, _, _ in active_db_rows
+                ]
+                for frow in (
+                    await session.scalars(
+                        select(SystemSetting).where(SystemSetting.key.in_(floor_keys))
+                    )
+                ).all():
+                    raw_pid = frow.key[len(LISTING_FLOOR_PREFIX) :]
+                    if raw_pid.isdigit():
+                        parsed_f = parse_listing_floor(frow.value)
+                        if parsed_f is not None:
+                            floor_rows[int(raw_pid)] = parsed_f
+
+            min_profit = settings.min_net_profit_decimal
+            total_fee = settings.total_fee_decimal
+            for listing, game, lot in active_db_rows:
+                xbox_cost, eff_rate, is_stocked = resolve_listing_cost_and_rate(
+                    listing,
+                    game,
+                    active_accounts,
+                    inventory_lot=lot,
+                    default_rate=default_rate,
+                )
+                breakeven = calculate_breakeven_sell_price(
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    total_fee_pct=total_fee,
+                )
+                auto_floor = calculate_min_sell_price(
+                    xbox_us_price_usd=xbox_cost,
+                    funding_rate=eff_rate,
+                    min_profit_usd=min_profit,
+                    total_fee_pct=total_fee,
+                )
+                custom_floor = floor_rows.get(listing.digiseller_product_id)
+                hard_floor = (
+                    max(custom_floor, breakeven) if custom_floor is not None else auto_floor
+                )
+                curr_price = Decimal(str(listing.current_price_usd)).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                pinned_cnt = len(parse_competitor_id_list(listing.pinned_competitor_ids))
+                excl_cnt = len(parse_competitor_id_list(listing.excluded_competitor_ids))
+
+                listing_rows.append(
+                    PilotListingRow(
+                        digiseller_product_id=int(listing.digiseller_product_id),
+                        xbox_product_id=str(game.product_id),
+                        title=str(game.title),
+                        fulfillment_mode="stocked" if is_stocked else "on_demand",
+                        lot_remaining=(
+                            int(lot.quantity_remaining) if is_stocked and lot is not None else None
+                        ),
+                        current_price_usd=curr_price,
+                        hard_floor_usd=hard_floor,
+                        custom_floor_usd=custom_floor,
+                        pinned_count=pinned_cnt,
+                        excluded_count=excl_cnt,
+                    )
+                )
+    except Exception as exc:
+        db_error = str(exc)
+    finally:
+        await engine.dispose()
+
+    report.schema_version = schema_version
+    report.panic_stop = panic_stop
+    report.ms_active_count = ms_active_count
+    report.ms_total_balance_usd = ms_total_balance
+    report.ms_min_rate = ms_min_rate
+    report.ms_max_rate = ms_max_rate
+    report.ignored_partners_count = ignored_partners_count
+    report.listings = listing_rows
+
+    # 1. PostgreSQL + SCHEMA_VERSION == "2" + Phase 2 tables/columns
+    schema_ok = (
+        db_error is None
+        and dialect_res.passed
+        and schema_version == "2"
+        and not missing_tables
+        and not missing_cols
+    )
+    if db_error is not None:
+        db_detail = f"DB connection/inspection failed: {db_error}"
+    elif not dialect_res.passed:
+        db_detail = dialect_res.detail
+    elif schema_version != "2" or missing_tables or missing_cols:
+        db_detail = (
+            f"dialect=postgresql ({masked_db}), SCHEMA_VERSION={schema_version!r} (expected '2'), "
+            f"missing_tables={missing_tables}, missing_cols={missing_cols}"
+        )
+    else:
+        db_detail = f"dialect=postgresql ({masked_db}), SCHEMA_VERSION='2', all Phase 2 tables/columns present"
+    report.checks.append(
+        CheckResult(name="1. Database PostgreSQL & Schema v2", passed=schema_ok, detail=db_detail)
+    )
+
+    # 2. Active MSAccount count, total USD balance & funding rates
+    all_stocked = bool(listing_rows) and all(
+        row.fulfillment_mode == "stocked" for row in listing_rows
+    )
+    ms_ok = db_error is None and (ms_active_count > 0 or all_stocked)
+    rate_str = (
+        f"{ms_min_rate:.4f}".rstrip("0").rstrip(".")
+        + ".."
+        + f"{ms_max_rate:.4f}".rstrip("0").rstrip(".")
+        if ms_min_rate is not None and ms_max_rate is not None
+        else "N/A"
+    )
+    ms_detail = (
+        f"active={ms_active_count}, total_balance=${ms_total_balance:.2f}, funding_rates={rate_str}"
+        if db_error is None
+        else "DB unavailable"
+    )
+    report.checks.append(
+        CheckResult(name="2. Active MSAccount Fleet", passed=ms_ok, detail=ms_detail)
+    )
+
+    # 3. Active DigisellerListing table + 0-pinned warning
+    for row in listing_rows:
+        if row.pinned_count == 0:
+            report.warnings.append(
+                f"Active listing #{row.digiseller_product_id} ({row.title}) has 0 pinned competitors (use /pin_comp)"
+            )
+    if db_error is None and not listing_rows:
+        report.warnings.append("No active DigisellerListing rows tracked.")
+    report.checks.append(
+        CheckResult(
+            name="3. Active Tracked Listings",
+            passed=(db_error is None),
+            detail=(
+                f"{len(listing_rows)} active listing(s) inspected"
+                if db_error is None
+                else "DB unavailable"
+            ),
+        )
+    )
+
+    # 4. PANIC_STOP == false, PORTAL_BASE_URL /health HTTP 200 & DRY_RUN flag
+    health_res = await check_portal_health(
+        http_client=http_client,
+        portal_base_url=portal_base_url,
+    )
+    safety_ok = (db_error is None) and (panic_stop is False) and health_res.passed
+    report.checks.append(
+        CheckResult(
+            name="4. Safety Flags & Portal /health",
+            passed=safety_ok,
+            detail=(
+                f"PANIC_STOP={panic_stop}, DRY_RUN={bool(settings.DRY_RUN)}, "
+                f"portal_health={'200 OK' if health_res.passed else health_res.detail}"
+            ),
+        )
+    )
+
+    # 5. Partner safety (AUTO_SYNC_IGNORED:*)
+    report.checks.append(
+        CheckResult(
+            name="5. Partner Safety (AUTO_SYNC_IGNORED)",
+            passed=(db_error is None),
+            detail=(
+                f"{ignored_partners_count} ignored partner listing(s) active"
+                if db_error is None
+                else "DB unavailable"
+            ),
+        )
+    )
+
+    # 6. Groq LLM config presence (without printing key)
+    llm_detail = (
+        f"configured (base_url={llm_base}, model={llm_model}, api_key=PRESENT [redacted])"
+        if llm_configured
+        else f"LLM_API_KEY missing (base_url={llm_base or 'unset'}, model={llm_model or 'unset'})"
+    )
+    if not llm_configured:
+        report.warnings.append("Groq LLM API key is not set (Winner Finder LLM fallback disabled).")
+    report.checks.append(
+        CheckResult(name="6. Groq LLM Config Presence", passed=True, detail=llm_detail)
+    )
+
+    report.go = all(c.passed for c in report.checks)
+    return report
+
+
+def format_pilot_check_report(report: PilotCheckReport) -> str:
+    """Format the Phase 4 Go/No-Go pilot cutover checklist."""
+    verdict = "GO — READY FOR PILOT CUTOVER" if report.go else "NO-GO — BLOCKERS PRESENT"
+    lines = [
+        "=== Plati Arbitrage Platform — Phase 4 Pilot Cutover Readiness (--pilot-check) ===",
+        f"Verdict      : {verdict}",
+        f"Database     : dialect={report.database_dialect} | target={report.database_target} | SCHEMA_VERSION={report.schema_version}",
+        f"Safety Flags : DRY_RUN={report.dry_run} | PANIC_STOP={report.panic_stop}",
+        "",
+        "--- Go/No-Go Checklist ---",
+    ]
+    for item in report.checks:
+        lines.append(item.format_line())
+
+    lines.append("")
+    lines.append("--- Active Tracked DigisellerListings ---")
+    if not report.listings:
+        lines.append("  (none)")
+    else:
+        lines.append(
+            "  ID       | Title                          | Mode                | Price   | Floor (Custom)     | Pinned | Excl"
+        )
+        lines.append(
+            "  ---------+--------------------------------+---------------------+---------+--------------------+--------+-----"
+        )
+        for row in report.listings:
+            mode_str = (
+                f"stocked({row.lot_remaining if row.lot_remaining is not None else '?'})"
+                if row.fulfillment_mode == "stocked"
+                else "on_demand"
+            )
+            floor_str = (
+                f"${row.hard_floor_usd:.2f} (C:${row.custom_floor_usd:.2f})"
+                if row.custom_floor_usd is not None
+                else f"${row.hard_floor_usd:.2f} (auto)"
+            )
+            title_short = row.title[:30]
+            lines.append(
+                f"  #{row.digiseller_product_id:<7} | {title_short:<30} | {mode_str:<19} | "
+                f"${row.current_price_usd:<6.2f} | {floor_str:<18} | {row.pinned_count:<6} | {row.excluded_count}"
+            )
+
+    if report.warnings:
+        lines.append("")
+        lines.append("--- Warnings ---")
+        for warn in report.warnings:
+            lines.append(f"  [WARN] {warn}")
+
+    passed_count = sum(1 for c in report.checks if c.passed)
+    lines.append("")
+    lines.append(f"Checklist Summary: {passed_count}/{len(report.checks)} critical gates passed | Verdict: {verdict}")
+    rendered = "\n".join(lines)
+    return _sanitize_secret(rendered, report._secret_to_redact)
+
+
 async def run_verification(
     *,
     probe_plati_api: bool = False,
@@ -1200,6 +1657,11 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Send one minimal JSON-mode classification probe to LLM_API_BASE_URL using LLM_MODEL.",
     )
+    parser.add_argument(
+        "--pilot-check",
+        action="store_true",
+        help="Print Phase 4 Go/No-Go pilot cutover readiness checklist.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1213,6 +1675,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     logger.add(sys.stderr, level="WARNING")
 
     args = _parse_args(argv)
+    if args.pilot_check:
+        pilot_report = asyncio.run(run_pilot_check())
+        print(format_pilot_check_report(pilot_report))
+        return 0 if pilot_report.go else 1
+
     results, meta, probes = asyncio.run(
         run_verification(
             probe_plati_api=bool(args.probe_plati_api),

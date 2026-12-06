@@ -21,12 +21,13 @@ import asyncio
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
+import json
 import math
 import os
 import re
 import shlex
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -65,9 +66,14 @@ from src.modules.market_scanner.repricer import (
     RepricerService,
     build_reprice_alert_keyboard,
     calculate_breakeven_sell_price,
+    dump_competitor_id_list,
     format_reprice_summary,
     listing_floor_key,
+    parse_competitor_id_list,
     parse_listing_floor,
+    parse_plati_comp_cache,
+    plati_comp_cache_key,
+    record_repricer_audit,
     save_plati_comp_cache,
     save_reprice_signatures,
 )
@@ -585,6 +591,8 @@ async def cmd_start_or_help(
         f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
         f"• /set_floor <id> <price|auto> — Set custom stop-loss floor USD (or 'auto') | تعيين حد السعر الأدنى\n"
         f"• /set_stock <id> <qty> <unit_cost_usd> [on_demand] — Set stocked key lot & unit cost | تعيين مخزون المفاتيح\n"
+        f"• /pin_comp <pid> <comp_id...|clear> — Pin trusted competitors | تثبيت المنافسين الموثوقين\n"
+        f"• /exclude_comp <pid> <comp_id...|clear> — Exclude competitors from repricing | استبعاد منافس\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
         f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
         f"• /unignore <id...> — Remove listing ID(s) from /auto_sync ignore list | إزالة من التجاهل\n"
@@ -2490,10 +2498,12 @@ async def cmd_listings(
         else:
             mode_badge = "[ON-DEMAND]"
 
+        pinned_cnt = len(parse_competitor_id_list(listing.pinned_competitor_ids))
+        excl_cnt = len(parse_competitor_id_list(listing.excluded_competitor_ids))
         lines.append(
             f"• #{listing.digiseller_product_id} | {game.title} ({game.product_id}) {mode_badge}\n"
             f"  Price: ${curr_price:.2f} | Floor: {floor_display} | "
-            f"Net Profit: ${net_profit:.2f} | {status_label}\n"
+            f"Net Profit: ${net_profit:.2f} | Pinned: {pinned_cnt} | Excl: {excl_cnt} | {status_label}\n"
             f"  🔗 https://plati.market/itm/{listing.digiseller_product_id}"
         )
 
@@ -2638,6 +2648,13 @@ async def cmd_set_floor(
             if existing is not None:
                 await session.delete(existing)
                 await session.flush()
+            if removed or row is not None:
+                await record_repricer_audit(
+                    session,
+                    digi_pid,
+                    "clear_floor",
+                    {"mode": "auto", "removed": removed},
+                )
 
             lines = [
                 "♻️ Custom Floor Cleared (Auto Mode) | تم إلغاء الحد المخصص والعودة للوضع التلقائي",
@@ -2680,6 +2697,15 @@ async def cmd_set_floor(
             return
 
         await upsert_system_setting(session, key, f"{custom_floor:.2f}")
+        await record_repricer_audit(
+            session,
+            digi_pid,
+            "set_floor",
+            {
+                "custom_floor_usd": f"{custom_floor:.2f}",
+                "breakeven_floor_usd": f"{breakeven_floor:.2f}",
+            },
+        )
         await session.flush()
 
     lines = [
@@ -2803,6 +2829,12 @@ async def cmd_set_stock(
             listing.fulfillment_mode = "on_demand"
             listing.cost_basis_usd = None
             listing.inventory_lot_id = None
+            await record_repricer_audit(
+                session,
+                digi_pid,
+                "set_stock",
+                {"mode": "on_demand"},
+            )
             await session.flush()
 
             extra_line = ""
@@ -2857,6 +2889,17 @@ async def cmd_set_stock(
         listing.fulfillment_mode = "stocked"
         listing.cost_basis_usd = float(unit_cost_dec)
         listing.inventory_lot_id = lot.id
+        await record_repricer_audit(
+            session,
+            digi_pid,
+            "set_stock",
+            {
+                "mode": "stocked",
+                "qty": qty,
+                "unit_cost_usd": f"{unit_cost_dec:.2f}",
+                "lot_id": lot.id,
+            },
+        )
         await session.flush()
 
         lot_id = lot.id
@@ -2929,7 +2972,9 @@ async def cmd_reprice(
                             bot=None,
                         )
             if result.outcomes and (
-                result.updated_count > 0 or result.stop_loss_count > 0
+                result.updated_count > 0
+                or result.stop_loss_count > 0
+                or result.anomaly_count > 0
             ):
                 await save_reprice_signatures(session, result)
     except Exception as exc:
@@ -4749,6 +4794,315 @@ async def cb_pause_listing(
     )
 
 
+def _parse_comp_override_args(raw_args: str) -> tuple[int, list[int], bool]:
+    """
+    Parse ``<digiseller_pid> <comp_id1> [comp_id2 ...] | clear`` arguments
+    into ``(digiseller_pid, comp_ids, clear_flag)``.
+    """
+    if not raw_args or not raw_args.strip():
+        raise ValueError("Missing arguments.")
+
+    tokens = [tok.strip().lstrip("#") for tok in re.split(r"[\s,]+", raw_args.strip()) if tok.strip()]
+    if len(tokens) < 2:
+        raise ValueError("Expected: <digiseller_pid> <comp_id1> [comp_id2 ...] | clear")
+
+    if not tokens[0].isdigit() or int(tokens[0]) <= 0:
+        raise ValueError(f"Invalid Digiseller product ID: {tokens[0]!r}")
+    digi_pid = int(tokens[0])
+
+    if len(tokens) == 2 and tokens[1].lower() == "clear":
+        return digi_pid, [], True
+
+    comp_ids: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens[1:]:
+        if tok.lower() == "clear":
+            raise ValueError("Cannot mix 'clear' with competitor IDs.")
+        if not tok.isdigit() or int(tok) <= 0:
+            raise ValueError(f"Invalid competitor product ID: {tok!r}")
+        cid = int(tok)
+        if cid not in seen:
+            seen.add(cid)
+            comp_ids.append(cid)
+    return digi_pid, comp_ids, False
+
+
+async def _mutate_listing_competitors(
+    session: AsyncSession,
+    *,
+    digi_pid: int,
+    mode: str,
+    comp_ids: Sequence[int],
+    clear: bool,
+    event_type: str,
+) -> tuple[Optional[DigisellerListing], list[int], list[int]]:
+    """
+    Atomically update ``pinned_competitor_ids`` / ``excluded_competitor_ids``
+    on ``DigisellerListing`` and append an audit event to ``AUDIT_REPRICER_OVERRIDES``.
+    """
+    listing = await session.scalar(
+        select(DigisellerListing)
+        .where(DigisellerListing.digiseller_product_id == digi_pid)
+        .with_for_update()
+    )
+    if listing is None:
+        return None, [], []
+
+    pinned = parse_competitor_id_list(listing.pinned_competitor_ids)
+    excluded = parse_competitor_id_list(listing.excluded_competitor_ids)
+    target_set = {int(cid) for cid in comp_ids if int(cid) > 0}
+
+    if mode == "pin":
+        if clear:
+            pinned = []
+        else:
+            for cid in comp_ids:
+                cid_i = int(cid)
+                if cid_i > 0 and cid_i not in pinned:
+                    pinned.append(cid_i)
+            excluded = [cid for cid in excluded if cid not in target_set]
+            # Also remove explicitly pinned IDs from PLATI_COMP_CACHE excluded_pids
+            cache_key = plati_comp_cache_key(listing.xbox_product_id)
+            cache_row = await session.get(SystemSetting, cache_key)
+            if cache_row is not None:
+                parsed_cache = parse_plati_comp_cache(cache_row.value)
+                if parsed_cache is not None and isinstance(parsed_cache.get("excluded_pids"), list):
+                    cleaned_excl = [
+                        int(p)
+                        for p in parsed_cache["excluded_pids"]
+                        if isinstance(p, int) and p > 0 and p not in target_set
+                    ]
+                    parsed_cache["excluded_pids"] = cleaned_excl
+                    cache_row.value = json.dumps(parsed_cache, separators=(",", ":"))
+    else:
+        if clear:
+            excluded = []
+        else:
+            for cid in comp_ids:
+                cid_i = int(cid)
+                if cid_i > 0 and cid_i not in excluded:
+                    excluded.append(cid_i)
+            pinned = [cid for cid in pinned if cid not in target_set]
+
+    listing.pinned_competitor_ids = dump_competitor_id_list(pinned)
+    listing.excluded_competitor_ids = dump_competitor_id_list(excluded)
+
+    detail_key = "pinned_ids" if mode == "pin" else "excluded_ids"
+    detail_val = pinned if mode == "pin" else excluded
+    await record_repricer_audit(
+        session,
+        listing.digiseller_product_id,
+        event_type,
+        {
+            "action": "clear" if clear else "add",
+            "changed_ids": list(comp_ids),
+            detail_key: detail_val,
+        },
+    )
+    await session.flush()
+    return listing, pinned, excluded
+
+
+async def _handle_comp_override_command(
+    message: Message,
+    command: Optional[CommandObject],
+    *,
+    mode: str,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    raw_args = _extract_command_args(message, command)
+    cmd_name = "pin_comp" if mode == "pin" else "exclude_comp"
+    try:
+        digi_pid, comp_ids, clear = _parse_comp_override_args(raw_args)
+    except ValueError as exc:
+        await message.answer(
+            f"❌ {exc}\n"
+            f"Usage: /{cmd_name} <digiseller_pid> <comp_id1> [comp_id2 ...] | clear\n"
+            f"Example: /{cmd_name} 6420751 6424225 6424300"
+        )
+        return
+
+    if mode == "pin" and not clear and digi_pid in comp_ids:
+        await message.answer(
+            f"❌ Cannot pin listing #{digi_pid} as its own competitor."
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        listing, pinned, excluded = await _mutate_listing_competitors(
+            session,
+            digi_pid=digi_pid,
+            mode=mode,
+            comp_ids=comp_ids,
+            clear=clear,
+            event_type=cmd_name,
+        )
+
+    if listing is None:
+        await message.answer(
+            f"❌ Listing #{digi_pid} is not tracked in DigisellerListing.\n"
+            "Run /auto_sync or /sync_listings first."
+        )
+        return
+
+    if mode == "pin":
+        active_str = ", ".join(f"#{cid}" for cid in pinned) if pinned else "None (cleared)"
+        await message.answer(
+            f"📌 Pinned Competitors Updated | تم تحديث المنافسين المثبتين\n"
+            f"• Listing: #{digi_pid}\n"
+            f"• Active pinned ({len(pinned)}): {active_str}\n"
+            f"• Excluded count: {len(excluded)}"
+        )
+    else:
+        active_str = ", ".join(f"#{cid}" for cid in excluded) if excluded else "None (cleared)"
+        await message.answer(
+            f"🚫 Excluded Competitors Updated | تم تحديث المنافسين المستبعدين\n"
+            f"• Listing: #{digi_pid}\n"
+            f"• Active excluded ({len(excluded)}): {active_str}\n"
+            f"• Pinned count: {len(pinned)}"
+        )
+
+
+async def cmd_pin_comp(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/pin_comp <digiseller_pid> <comp_id1> [comp_id2 ...] | clear."""
+    await _handle_comp_override_command(
+        message, command, mode="pin", session_factory=session_factory
+    )
+
+
+async def cmd_exclude_comp(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/exclude_comp <digiseller_pid> <comp_id1> [comp_id2 ...] | clear."""
+    await _handle_comp_override_command(
+        message, command, mode="exclude", session_factory=session_factory
+    )
+
+
+async def _handle_reprice_comp_callback(
+    callback: CallbackQuery,
+    *,
+    mode: str,
+    prefix: str,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot)
+    raw_data = callback.data or ""
+    parts = raw_data.split(":")
+    if len(parts) != 3 or f"{parts[0]}:" != prefix:
+        await _answer_callback_safe(callback, bot_obj, "Invalid payload.", show_alert=True)
+        return
+    if not parts[1].strip().isdigit() or not parts[2].strip().isdigit():
+        await _answer_callback_safe(callback, bot_obj, "Invalid IDs.", show_alert=True)
+        return
+
+    listing_pid = int(parts[1].strip())
+    comp_pid = int(parts[2].strip())
+    if listing_pid <= 0 or comp_pid <= 0:
+        await _answer_callback_safe(callback, bot_obj, "Invalid IDs.", show_alert=True)
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    async with sf() as session:
+        listing, pinned, excluded = await _mutate_listing_competitors(
+            session,
+            digi_pid=listing_pid,
+            mode=mode,
+            comp_ids=[comp_pid],
+            clear=False,
+            event_type="inline_pin_comp" if mode == "pin" else "inline_exclude_comp",
+        )
+
+    if listing is None:
+        await _answer_callback_safe(
+            callback, bot_obj, f"Listing #{listing_pid} not found.", show_alert=True
+        )
+        return
+
+    # Remove only the buttons belonging to this handled (listing_pid, comp_pid) pair
+    if (
+        target_msg is not None
+        and getattr(target_msg, "reply_markup", None) is not None
+        and hasattr(target_msg, "edit_reply_markup")
+        and getattr(target_msg, "bot", None) is not None
+    ):
+        suffix = f":{listing_pid}:{comp_pid}"
+        kept_rows = [
+            [
+                btn
+                for btn in row
+                if not (btn.callback_data and btn.callback_data.endswith(suffix))
+            ]
+            for row in target_msg.reply_markup.inline_keyboard
+        ]
+        kept_rows = [row for row in kept_rows if row]
+        try:
+            await target_msg.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kept_rows)
+                if kept_rows
+                else None
+            )
+        except Exception:
+            pass
+
+    if mode == "pin":
+        await _answer_callback_safe(callback, bot_obj, f"Pinned #{comp_pid}")
+        await _send_wizard_message(
+            target_msg,
+            f"📌 Competitor #{comp_pid} pinned for listing #{listing_pid} ({len(pinned)} pinned).\n"
+            f"تم تثبيت المنافس #{comp_pid} للإعلان #{listing_pid}.",
+            bot=bot_obj,
+            chat_id=target_chat,
+        )
+    else:
+        await _answer_callback_safe(callback, bot_obj, f"Excluded #{comp_pid}")
+        await _send_wizard_message(
+            target_msg,
+            f"🚫 Competitor #{comp_pid} excluded for listing #{listing_pid} ({len(excluded)} excluded).\n"
+            f"تم استبعاد المنافس #{comp_pid} من الإعلان #{listing_pid}.",
+            bot=bot_obj,
+            chat_id=target_chat,
+        )
+
+
+async def cb_reprice_exclude(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle [🚫 استبعاد] (reprice_exclude:{listing_pid}:{comp_pid}) callback."""
+    await _handle_reprice_comp_callback(
+        callback,
+        mode="exclude",
+        prefix="reprice_exclude:",
+        bot=bot,
+        session_factory=session_factory,
+    )
+
+
+async def cb_reprice_pin(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle [📌 تثبيت كمنافس] (reprice_pin:{listing_pid}:{comp_pid}) callback."""
+    await _handle_reprice_comp_callback(
+        callback,
+        mode="pin",
+        prefix="reprice_pin:",
+        bot=bot,
+        session_factory=session_factory,
+    )
+
+
 # ------------------------------------------------------------------ #
 #  Router Builder                                                      #
 # ------------------------------------------------------------------ #
@@ -4778,6 +5132,8 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_listings, Command("listings"))
     router.message.register(cmd_set_floor, Command("set_floor"))
     router.message.register(cmd_set_stock, Command("set_stock"))
+    router.message.register(cmd_pin_comp, Command("pin_comp"))
+    router.message.register(cmd_exclude_comp, Command("exclude_comp"))
     router.message.register(cmd_auto_sync, Command("auto_sync"))
     router.message.register(cmd_unignore, Command("unignore"))
     router.message.register(cmd_ignore_partner, Command("ignore_partner"))
@@ -4811,6 +5167,8 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     )
     router.callback_query.register(cb_add_acc_skip, F.data.startswith("add_acc_skip:"))
     router.callback_query.register(cb_pause_listing, F.data.startswith("pause_listing:"))
+    router.callback_query.register(cb_reprice_exclude, F.data.startswith("reprice_exclude:"))
+    router.callback_query.register(cb_reprice_pin, F.data.startswith("reprice_pin:"))
     router.callback_query.register(cb_autosync_track, F.data.startswith("autosync_track:"))
     router.callback_query.register(cb_autosync_ignore, F.data.startswith("autosync_ignore:"))
     router.callback_query.register(cb_autosync_unignore, F.data.startswith("autosync_unignore:"))

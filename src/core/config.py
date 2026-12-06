@@ -88,6 +88,9 @@ class Settings(BaseSettings):
     REPRICER_INTERVAL_MINUTES: int = 5
     REPRICER_UNDERCUT_USD: float = 0.02
     REPRICER_MIN_CHANGE_USD: float = 0.02
+    REPRICER_MAX_CACHE_AGE_HOURS: int = 24
+    REPRICER_ANOMALY_COST_RATIO: float = 0.45
+    REPRICER_ANOMALY_PEER_RATIO: float = 0.60
 
     # ------------------------------------------------------------------ #
     #  Fulfillment Portal                                                  #
@@ -194,6 +197,14 @@ class Settings(BaseSettings):
     @property
     def repricer_min_change_decimal(self) -> Decimal:
         return Decimal(str(self.REPRICER_MIN_CHANGE_USD))
+
+    @property
+    def repricer_anomaly_cost_ratio_decimal(self) -> Decimal:
+        return Decimal(str(self.REPRICER_ANOMALY_COST_RATIO))
+
+    @property
+    def repricer_anomaly_peer_ratio_decimal(self) -> Decimal:
+        return Decimal(str(self.REPRICER_ANOMALY_PEER_RATIO))
 
     @property
     def winner_low_ticket_max_price_decimal(self) -> Decimal:

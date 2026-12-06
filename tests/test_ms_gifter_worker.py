@@ -1405,3 +1405,159 @@ async def test_complete_order_delivery_auto_retires_account_below_one_dollar(
 
     assert "Auto-Retired" in bot.sent_messages[-1]
     assert "retired_zeroed" in bot.sent_messages[-1]
+
+
+async def test_complete_order_delivery_stocked_lot_decrement_and_exhausted_notice(
+    db_setup, configured_settings
+):
+    from src.core.crypto import encrypt
+    from src.db.models import DigisellerListing, InventoryLot, MSAccountStatus
+    from src.modules.digiseller_client.client import DigisellerClient
+    from src.modules.ms_gifter_worker.assisted_fulfillment import complete_order_delivery
+
+    fernet_key = configured_settings
+    bot = RecordingBot()
+    digiseller = MagicMock(spec=DigisellerClient)
+    digiseller.reply_to_chat = AsyncMock(return_value=None)
+
+    async with db_setup() as session:
+        acc = MSAccount(
+            email="untouched@outlook.com",
+            encrypted_password=encrypt("Pass!1", key=fernet_key),
+            encrypted_totp_secret=encrypt('{"type": "manual"}', key=fernet_key),
+            proxy_url="direct://untouched@outlook.com",
+            balance_usd=100.00,
+            funding_rate=0.85,
+            gifts_sent_24h=0,
+            status=MSAccountStatus.active.value,
+        )
+        game = XboxGame(
+            product_id="9NSTOCKLOT01",
+            title="Stocked Lot Game",
+            edition="Standard",
+            us_list_price_usd=59.99,
+            us_sale_price_usd=29.99,
+            is_on_sale=True,
+        )
+        session.add_all([acc, game])
+        await session.flush()
+
+        lot = InventoryLot(
+            xbox_product_id="9NSTOCKLOT01",
+            digiseller_product_id=777001,
+            supplier_channel="manual_stock",
+            quantity_total=2,
+            quantity_remaining=2,
+            unit_cost_usd=24.00,
+        )
+        session.add(lot)
+        await session.flush()
+
+        listing = DigisellerListing(
+            digiseller_product_id=777001,
+            xbox_product_id="9NSTOCKLOT01",
+            current_price_usd=34.99,
+            is_active=True,
+            fulfillment_mode="stocked",
+            cost_basis_usd=24.00,
+            inventory_lot_id=lot.id,
+        )
+        session.add(listing)
+
+        o1 = Order(
+            invoice_id="INV-STK-1",
+            unique_code="UC-STK-1",
+            digiseller_product_id=777001,
+            xbox_product_id="9NSTOCKLOT01",
+            sell_price_usd=34.99,
+            assigned_ms_account_id=None,
+            status=OrderStatus.new.value,
+        )
+        o2 = Order(
+            invoice_id="INV-STK-2",
+            unique_code="UC-STK-2",
+            digiseller_product_id=777001,
+            xbox_product_id="9NSTOCKLOT01",
+            sell_price_usd=34.99,
+            assigned_ms_account_id=None,
+            status=OrderStatus.new.value,
+        )
+        o3 = Order(
+            invoice_id="INV-STK-3",
+            unique_code="UC-STK-3",
+            digiseller_product_id=777001,
+            xbox_product_id="9NSTOCKLOT01",
+            sell_price_usd=34.99,
+            assigned_ms_account_id=None,
+            status=OrderStatus.new.value,
+        )
+        session.add_all([o1, o2, o3])
+        await session.flush()
+        acc_id, lot_id = acc.id, lot.id
+        o1_id, o2_id, o3_id = o1.id, o2.id, o3.id
+        await session.commit()
+
+    # 1. First stocked order: 2 -> 1 remaining, MSAccount untouched, no exhausted notice
+    async with db_setup() as session:
+        ok1 = await complete_order_delivery(
+            session,
+            o1_id,
+            "AAAAA-BBBBB-CCCCC-DDDDD-11111",
+            digiseller,
+            bot,  # type: ignore[arg-type]
+            chat_id=ADMIN_ID,
+        )
+        await session.commit()
+    assert ok1 is True
+
+    async with db_setup() as session:
+        lot_after_1 = await session.get(InventoryLot, lot_id)
+        acc_after_1 = await session.get(MSAccount, acc_id)
+        assert lot_after_1 is not None and lot_after_1.quantity_remaining == 1
+        assert acc_after_1 is not None and acc_after_1.balance_usd == pytest.approx(100.00)
+        assert acc_after_1.gifts_sent_24h == 0
+
+    msg1 = bot.sent_messages[-1]
+    assert "Pre-purchased Stock" in msg1
+    assert "Remaining: 1/2" in msg1
+    assert "Lot Exhausted" not in msg1
+
+    # 2. Second stocked order: 1 -> 0 remaining, triggers clear lot-exhausted notice!
+    async with db_setup() as session:
+        ok2 = await complete_order_delivery(
+            session,
+            o2_id,
+            "AAAAA-BBBBB-CCCCC-DDDDD-22222",
+            digiseller,
+            bot,  # type: ignore[arg-type]
+            chat_id=ADMIN_ID,
+        )
+        await session.commit()
+    assert ok2 is True
+
+    async with db_setup() as session:
+        lot_after_2 = await session.get(InventoryLot, lot_id)
+        acc_after_2 = await session.get(MSAccount, acc_id)
+        assert lot_after_2 is not None and lot_after_2.quantity_remaining == 0
+        assert acc_after_2 is not None and acc_after_2.balance_usd == pytest.approx(100.00)
+
+    msg2 = bot.sent_messages[-1]
+    assert "Remaining: 0/2" in msg2
+    assert "Lot Exhausted" in msg2
+    assert "/set_stock 777001 on_demand" in msg2
+
+    # 3. Third order when already 0 clamps safely at 0 (never negative)
+    async with db_setup() as session:
+        ok3 = await complete_order_delivery(
+            session,
+            o3_id,
+            "AAAAA-BBBBB-CCCCC-DDDDD-33333",
+            digiseller,
+            bot,  # type: ignore[arg-type]
+            chat_id=ADMIN_ID,
+        )
+        await session.commit()
+    assert ok3 is True
+    async with db_setup() as session:
+        lot_after_3 = await session.get(InventoryLot, lot_id)
+        assert lot_after_3 is not None and lot_after_3.quantity_remaining == 0
