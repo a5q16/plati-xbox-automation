@@ -52,6 +52,7 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="exclude_comp", description="Exclude competitor IDs from repricing (or 'clear')"),
     BotCommand(command="sync_listings", description="List live Plati products and tracking status"),
     BotCommand(command="auto_sync", description="Auto-sync active Plati listings with Xbox US Store"),
+    BotCommand(command="link", description="Link a Plati listing by ID + US price or Xbox URL"),
     BotCommand(command="unignore", description="Remove listing ID(s) from /auto_sync ignore list"),
     BotCommand(command="ignore_partner", description="Bulk-ignore partner listing IDs and deactivate"),
     BotCommand(command="reprice", description="Run immediate competitive auto-repricing"),

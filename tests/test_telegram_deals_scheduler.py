@@ -1164,3 +1164,147 @@ async def test_preview_and_publish_always_use_settings_portal_url_and_warn_on_ex
     assert ok is True
     assert "WARNING" in summary
     assert "example.com" in summary
+
+
+async def test_publish_retry_reuses_created_pid_and_nonfatal_activation_option(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify:
+      1. Partial publish failure after create_uniquefixed_product stores PUBLISH_CREATED_PID:{opp_id}.
+      2. Retry reuses that product_id without creating a duplicate listing.
+      3. create_activation_help_option errors are non-fatal (publish succeeds + admin warned).
+    """
+    from src.modules.telegram_bot.deal_cards import (
+        PUBLISH_CREATED_PID_PREFIX,
+        publish_opportunity_listing,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(
+        db_setup, product_id="9NRETRY00001", title="Retry Guard Game"
+    )
+
+    mock_digi = build_mock_digiseller(product_id=777555)
+    mock_digi.upload_preview_image = AsyncMock(side_effect=RuntimeError("CDN temporary glitch"))
+    mock_digi.create_activation_help_option = AsyncMock(
+        side_effect=RuntimeError("Option API temporarily unavailable")
+    )
+
+    # First attempt creates product 777555, fails on preview upload
+    ok1, msg1 = await publish_opportunity_listing(
+        opp_id,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    assert ok1 is False
+    assert "Failed to publish" in msg1
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+
+    async with db_setup() as session:
+        saved_pid = await session.get(SystemSetting, f"{PUBLISH_CREATED_PID_PREFIX}{opp_id}")
+        assert saved_pid is not None and saved_pid.value == "777555"
+
+    # Second attempt succeeds on upload_preview_image, fails non-fatally on option endpoint
+    mock_digi.upload_preview_image = AsyncMock(return_value=None)
+    ok2, msg2 = await publish_opportunity_listing(
+        opp_id,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    assert ok2 is True
+    # Must NOT have called create_uniquefixed_product a second time!
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    mock_digi.create_activation_help_option.assert_awaited_once_with(
+        777555, extra_price_usd=Decimal("2.00")
+    )
+    assert "777555" in msg2
+    assert "non-fatal" in msg2.lower()
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{PUBLISH_CREATED_PID_PREFIX}{opp_id}") is None
+        listing = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.digiseller_product_id == 777555
+            )
+        )
+        assert listing is not None
+
+
+async def test_draft_preview_and_edits_survive_serverless_cold_start_restart(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Simulate Vercel Serverless cold start (new Dispatcher + fresh empty MemoryStorage)
+    between preview -> draft_edit_title -> text input -> confirm_pub, AND test /cancel cleanup.
+    """
+    from src.modules.telegram_bot.deal_cards import (
+        ADMIN_DRAFT_EDIT_PREFIX,
+        PUBLISH_DRAFT_PREFIX,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    opp_id = await seed_game_and_opportunity(
+        db_setup, product_id="9NSRVR000001", title="Serverless Draft Game"
+    )
+    mock_digi = build_mock_digiseller(product_id=777888)
+    mock_digi.create_activation_help_option = AsyncMock(return_value={"retval": 0})
+    bot = RecordingBot()
+
+    # Invocation 1: admin clicks Preview, then clicks Edit Title
+    _, dp1 = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+    await dp1.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=101))  # type: ignore[arg-type]
+    await dp1.feed_update(bot, make_callback_update(f"draft_edit_title:{opp_id}", update_id=102))  # type: ignore[arg-type]
+
+    # Invocation 2 (COLD START): brand new Dispatcher & wiped MemoryStorage()!
+    _, dp2 = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+    await dp2.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("Cold-Start Edited Title US Key", update_id=103),
+    )
+    assert "Cold-Start Edited Title US Key" in bot.sent_messages[-1]
+
+    # Invocation 3 (ANOTHER COLD START): admin clicks confirm_pub:{opp_id}
+    _, dp3 = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+    await dp3.feed_update(bot, make_callback_update(f"confirm_pub:{opp_id}", update_id=104))  # type: ignore[arg-type]
+
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    kwargs = mock_digi.create_uniquefixed_product.await_args.kwargs
+    assert kwargs["name"] == "Cold-Start Edited Title US Key"
+    assert kwargs["name_ru"] == "Cold-Start Edited Title US Key"
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{PUBLISH_DRAFT_PREFIX}{opp_id}") is None
+        assert await session.get(SystemSetting, f"{ADMIN_DRAFT_EDIT_PREFIX}{ADMIN_ID}") is None
+
+    # Verify /cancel clears persisted ADMIN_DRAFT_EDIT across cold starts
+    opp2_id = await seed_game_and_opportunity(
+        db_setup, product_id="9NSRVR000002", title="Cancel Cold Start Game"
+    )
+    await dp1.feed_update(bot, make_callback_update(f"preview:{opp2_id}", update_id=105))  # type: ignore[arg-type]
+    await dp1.feed_update(bot, make_callback_update(f"draft_edit_price:{opp2_id}", update_id=106))  # type: ignore[arg-type]
+    _, dp4 = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        enable_scheduler=False,
+    )
+    await dp4.feed_update(bot, make_message_update("/cancel", update_id=107))  # type: ignore[arg-type]
+    assert "Operation cancelled" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{ADMIN_DRAFT_EDIT_PREFIX}{ADMIN_ID}") is None

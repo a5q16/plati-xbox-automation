@@ -22,14 +22,18 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
+import re
 import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, AsyncGenerator, Awaitable, Callable, Optional
+from urllib.parse import quote
 
 import httpx
 from aiogram import F, Router
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.filters import BaseFilter, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -85,8 +89,20 @@ XBOX_STORE_URL_TEMPLATE = "https://www.xbox.com/en-US/games/store/-/{product_id}
 MS_ORDER_HISTORY_URL = "https://account.microsoft.com/billing/orders"
 DEFAULT_PULL_TIMEOUT_SECONDS = 180.0
 DEFAULT_PULL_INTERVAL_SECONDS = 10.0
+ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
+_ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
+MANUAL_CODE_TTL_SECONDS = 3600
 
 _ACTIVE_PULL_ORDERS: set[int] = set()
+_REAL_XBOX_ID_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9]{12}$")
+
+
+def is_real_xbox_product_id(xbox_product_id: Optional[str]) -> bool:
+    """Return True for a real 12-char Microsoft Store ID (not synthetic MANUAL/M... placeholders)."""
+    cleaned = (xbox_product_id or "").strip().upper()
+    if not cleaned or cleaned.startswith("MANUAL") or re.fullmatch(r"M\d{11}", cleaned):
+        return False
+    return bool(_REAL_XBOX_ID_RE.fullmatch(cleaned))
 
 
 class FulfillmentStates(StatesGroup):
@@ -168,8 +184,17 @@ def normalize_and_validate_xbox_key(raw_key: str) -> str:
     return normalized
 
 
-def build_xbox_store_url(xbox_product_id: str) -> str:
-    return XBOX_STORE_URL_TEMPLATE.format(product_id=xbox_product_id.strip())
+def build_xbox_store_url(
+    xbox_product_id: str,
+    *,
+    game_title: Optional[str] = None,
+) -> str:
+    """Build direct Xbox Store URL for real 12-char IDs, else Microsoft Store search link."""
+    cleaned_id = (xbox_product_id or "").strip()
+    if is_real_xbox_product_id(cleaned_id):
+        return XBOX_STORE_URL_TEMPLATE.format(product_id=cleaned_id)
+    query = (game_title or cleaned_id or "Xbox").strip()
+    return f"https://www.xbox.com/en-US/games/search?q={quote(query[:120])}"
 
 
 def _get_account_auth_type(
@@ -197,23 +222,31 @@ def build_fulfillment_keyboard(
     account_id: int,
     *,
     xbox_product_id: Optional[str] = None,
+    game_title: Optional[str] = None,
     is_manual: Optional[bool] = None,
     auth_type: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     """
     Build the mobile-first inline keyboard for an Admin Fulfillment Card:
-      - Top direct URL buttons: Xbox US Store + Microsoft Order History
+      - Top direct URL buttons: Xbox US Store (or search link) + Microsoft Order History
       - Primary actions for all accounts: manual code entry & switch account
       - Secondary Outlook OAuth2 actions: only when account auth_type == 'outlook_oauth2'
     """
     rows: list[list[InlineKeyboardButton]] = []
 
-    if xbox_product_id and xbox_product_id.strip():
+    if (xbox_product_id and xbox_product_id.strip()) or game_title:
+        is_real = is_real_xbox_product_id(xbox_product_id)
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🎮 فتح صفحة اللعبة على Xbox US",
-                    url=build_xbox_store_url(xbox_product_id),
+                    text=(
+                        "🎮 فتح صفحة اللعبة على Xbox US"
+                        if is_real
+                        else "🔍 بحث عن اللعبة على Xbox US Store"
+                    ),
+                    url=build_xbox_store_url(
+                        xbox_product_id or "", game_title=game_title
+                    ),
                 )
             ]
         )
@@ -272,7 +305,12 @@ def format_fulfillment_card(
     is_manual: Optional[bool] = None,
 ) -> str:
     """Render the HTML-formatted Admin Fulfillment Card with tap-to-copy credentials."""
-    store_url = build_xbox_store_url(order.xbox_product_id)
+    store_url = build_xbox_store_url(order.xbox_product_id, game_title=game.title)
+    store_label = (
+        "🔗 <b>Xbox Store URL:</b>"
+        if is_real_xbox_product_id(order.xbox_product_id)
+        else "🔍 <b>Microsoft Store Search:</b>"
+    )
     mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
     edition_label = f" ({html.escape(game.edition)})" if game.edition else ""
     manual_mode = _is_manual_account(account) if is_manual is None else is_manual
@@ -294,7 +332,7 @@ def format_fulfillment_card(
         f"📄 <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
         f"🎮 <b>Game:</b> {html.escape(game.title)}{edition_label}\n"
         f"💵 <b>Xbox US Price:</b> ${xbox_price_usd:.2f}\n"
-        f"🔗 <b>Xbox Store URL:</b> {html.escape(store_url)}\n\n"
+        f"{store_label} {html.escape(store_url)}\n\n"
         f"👤 <b>Assigned MS Account:</b> #{account.id}\n"
         f"📧 <b>Email:</b> <code>{html.escape(account.email)}</code>\n"
         f"🔑 <b>Password:</b> <code>{html.escape(decrypted_password)}</code>\n"
@@ -579,6 +617,7 @@ async def dispatch_assisted_order(
         order.id,
         best_account.id,
         xbox_product_id=order.xbox_product_id,
+        game_title=game.title,
         is_manual=is_manual,
         auth_type=auth_type,
     )
@@ -1057,6 +1096,68 @@ async def cb_pull_code(
         )
 
 
+def _extract_actor_user_id(obj: Any) -> Optional[int]:
+    from_user = getattr(obj, "from_user", None)
+    uid = getattr(from_user, "id", None) if from_user is not None else None
+    if isinstance(uid, int) and uid > 0:
+        return uid
+    if settings.TELEGRAM_ADMIN_ID > 0:
+        return int(settings.TELEGRAM_ADMIN_ID)
+    return None
+
+
+async def _save_manual_code_intent(
+    session: AsyncSession,
+    admin_id: int,
+    order_id: int,
+) -> None:
+    payload = json.dumps(
+        {"order_id": int(order_id), "expires_at": time.time() + MANUAL_CODE_TTL_SECONDS}
+    )
+    key = f"{ADMIN_MANUAL_CODE_PREFIX}{admin_id}"
+    row = await session.get(SystemSetting, key)
+    if row is None:
+        session.add(SystemSetting(key=key, value=payload))
+    else:
+        row.value = payload
+    stale_edit = await session.get(SystemSetting, f"{_ADMIN_DRAFT_EDIT_PREFIX}{admin_id}")
+    if stale_edit is not None:
+        await session.delete(stale_edit)
+
+
+async def _load_manual_code_intent(
+    session: AsyncSession,
+    admin_id: Optional[int],
+) -> Optional[int]:
+    if admin_id is None:
+        return None
+    row = await session.get(SystemSetting, f"{ADMIN_MANUAL_CODE_PREFIX}{admin_id}")
+    if row is None or not row.value:
+        return None
+    try:
+        data = json.loads(row.value)
+        expires_at = float(data.get("expires_at") or 0.0)
+        order_id = int(data.get("order_id") or 0)
+    except Exception:
+        await session.delete(row)
+        return None
+    if expires_at < time.time() or order_id <= 0:
+        await session.delete(row)
+        return None
+    return order_id
+
+
+async def _clear_manual_code_intent(
+    session: AsyncSession,
+    admin_id: Optional[int],
+) -> None:
+    if admin_id is None:
+        return
+    row = await session.get(SystemSetting, f"{ADMIN_MANUAL_CODE_PREFIX}{admin_id}")
+    if row is not None:
+        await session.delete(row)
+
+
 async def cb_manual_code(
     callback: CallbackQuery,
     state: Optional[FSMContext] = None,
@@ -1071,6 +1172,7 @@ async def cb_manual_code(
         )
         return
 
+    actor_uid = _extract_actor_user_id(callback)
     sf = resolve_session_factory(session_factory)
     async with sf() as session:
         order = await session.get(Order, order_id)
@@ -1089,6 +1191,9 @@ async def cb_manual_code(
                 bot=bot,
             )
             return
+        if actor_uid is not None:
+            await _save_manual_code_intent(session, actor_uid, order_id)
+            await session.flush()
 
     if state is not None:
         await state.clear()
@@ -1111,29 +1216,39 @@ async def fsm_manual_code_input(
     bot: Any = None,
     session_factory: Optional[SessionFactory] = None,
     digiseller_client: Optional[DigisellerClient] = None,
-) -> None:
+) -> Any:
     """Validate pasted 25-char Xbox code and complete order delivery."""
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_user_id(message)
+
+    data = await state.get_data() if state is not None else {}
+    order_id = data.get("order_id")
+    if not isinstance(order_id, int) or order_id <= 0:
+        async with sf() as session:
+            order_id = await _load_manual_code_intent(session, actor_uid)
+            await session.flush()
+
+    if not isinstance(order_id, int) or order_id <= 0:
+        if state is not None:
+            await state.clear()
+        await message.answer("❌ Manual delivery session expired. Click the button again.")
+        return None
+
     if not message.text:
         await message.answer(
             "❌ Please send the 25-char Xbox code as text (or /cancel)."
         )
-        return
+        return None
 
     try:
         normalized_key = normalize_and_validate_xbox_key(message.text)
     except ValueError as exc:
         await message.answer(f"❌ {exc}\nTry again or send /cancel.")
-        return
+        return None
 
-    data = await state.get_data()
-    order_id = data.get("order_id")
-    if not isinstance(order_id, int) or order_id <= 0:
+    if state is not None:
         await state.clear()
-        await message.answer("❌ Manual delivery session expired. Click the button again.")
-        return
 
-    await state.clear()
-    sf = resolve_session_factory(session_factory)
     bot_obj = bot or getattr(message, "bot", None)
     target_chat_id = (
         int(message.chat.id)
@@ -1152,6 +1267,8 @@ async def fsm_manual_code_input(
                     bot_obj,
                     chat_id=target_chat_id,
                 )
+            await _clear_manual_code_intent(session, actor_uid)
+            await session.flush()
         if not delivered:
             await message.answer(
                 f"ℹ️ Order #{order_id} was already delivered; no duplicate changes made."
@@ -1159,6 +1276,31 @@ async def fsm_manual_code_input(
     except (OrderNotFoundError, OrderAlreadyProcessedError, Exception) as exc:
         logger.error("Manual code delivery failed for Order #{}: {}", order_id, exc)
         await message.answer(f"❌ Failed to deliver Order #{order_id}: {exc}")
+    return None
+
+
+async def fsm_manual_code_fallback(
+    message: Message,
+    state: FSMContext,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> Any:
+    """Recover manual code delivery from DB intent if FSM RAM reset after cold start."""
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_user_id(message)
+    async with sf() as session:
+        order_id = await _load_manual_code_intent(session, actor_uid)
+        await session.flush()
+    if order_id is None:
+        return UNHANDLED
+    return await fsm_manual_code_input(
+        message,
+        state,
+        bot=bot,
+        session_factory=session_factory,
+        digiseller_client=digiseller_client,
+    )
 
 
 async def cb_get_otp(
@@ -1281,6 +1423,7 @@ async def cb_switch_acc(
         order.id,
         next_acc.id,
         xbox_product_id=order.xbox_product_id,
+        game_title=game.title,
         is_manual=is_manual,
         auth_type=auth_type,
     )
@@ -1344,6 +1487,11 @@ def build_fulfillment_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(
         fsm_manual_code_input,
         StateFilter(FulfillmentStates.waiting_for_manual_code),
+        non_cmd,
+    )
+    router.message.register(
+        fsm_manual_code_fallback,
+        StateFilter(None),
         non_cmd,
     )
 

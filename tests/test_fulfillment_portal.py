@@ -1058,3 +1058,188 @@ async def test_vercel_cold_start_skips_init_db_and_scan_replies_immediately(
     assert bot.sent_messages == [
         "💻 الفحص الشامل مفعّل على الحاسوب لتفادي مهلة السيرفر. شغّل الأمر التالي على جهازك لسحب العروض فوراً:\npython scripts/local_scan.py"
     ]
+
+
+async def test_sales_poller_dispatches_on_demand_orders_idempotently_and_respects_dry_run_and_stocked(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Verify:
+      1. Active tracked on_demand listing sale triggers Order creation + Telegram Fulfillment Card
+         (with MS Store search link for MANUAL642075), zero .vercel.app reply_to_chat spam.
+      2. Re-polling identical invoice/unique_code across a fresh BotScheduler is strictly idempotent.
+      3. Manual key entry completes delivery even across a serverless cold-start MemoryStorage reset.
+      4. Active tracked stocked listing skips manual purchase fulfillment card & chat spam.
+      5. DRY_RUN=True simulates without creating Order rows or mutating external state.
+    """
+    async with db_setup() as session:
+        session.add(
+            XboxGame(
+                product_id="MANUAL642075",
+                title="Grand Theft Auto VI",
+                edition="Standard",
+                us_list_price_usd=99.99,
+                us_sale_price_usd=99.99,
+                is_on_sale=False,
+            )
+        )
+        session.add(
+            XboxGame(
+                product_id="9NSTOCKED001",
+                title="Stocked Game",
+                edition="Standard",
+                us_list_price_usd=29.99,
+                us_sale_price_usd=19.99,
+                is_on_sale=True,
+            )
+        )
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=6420751,
+                xbox_product_id="MANUAL642075",
+                current_price_usd=109.99,
+                is_active=True,
+                fulfillment_mode="on_demand",
+            )
+        )
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=6420888,
+                xbox_product_id="9NSTOCKED001",
+                current_price_usd=25.99,
+                is_active=True,
+                fulfillment_mode="stocked",
+            )
+        )
+        session.add(
+            MSAccount(
+                email="gta6buyer@outlook.com",
+                encrypted_password=encrypt_account_credentials(
+                    parse_account_line("gta6buyer@outlook.com|SecretPass!|manual"),
+                    key=configured_settings,
+                )[0],
+                encrypted_totp_secret=encrypt_account_credentials(
+                    parse_account_line("gta6buyer@outlook.com|SecretPass!|manual"),
+                    key=configured_settings,
+                )[1],
+                proxy_url="direct://gta6buyer@outlook.com",
+                balance_usd=250.0,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.list_seller_sales = AsyncMock(
+        return_value={
+            "retval": 0,
+            "rows": [
+                {
+                    "invoice_id": "INV-GTA-1",
+                    "product_id": 6420751,
+                    "unique_code": "UC-GTA-1",
+                    "returned": 0,
+                },
+                {
+                    "invoice_id": "INV-STK-1",
+                    "product_id": 6420888,
+                    "unique_code": "UC-STK-1",
+                    "returned": 0,
+                },
+            ],
+        }
+    )
+    digiseller.reply_to_chat = AsyncMock(return_value=None)
+
+    # 1. DRY_RUN=True simulates without creating Order rows or calling reply_to_chat
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    sched_dry = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        admin_id=ADMIN_ID,
+    )
+    dry_res = await sched_dry.run_chat_redirect_worker()
+    assert dry_res["dry_run_simulated"] == 1
+    assert dry_res["skipped_stocked"] == 1
+    assert dry_res["dispatched"] == 0
+    assert digiseller.reply_to_chat.await_count == 0
+    async with db_setup() as session:
+        assert (await session.scalars(select(Order))).all() == []
+
+    # 2. Live dispatch (DRY_RUN=False): creates Order + sends Fulfillment Card to Telegram
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    sched_live = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        admin_id=ADMIN_ID,
+    )
+    res1 = await sched_live.run_chat_redirect_worker()
+    assert res1["dispatched"] == 1
+    assert res1["skipped_stocked"] == 1
+    assert res1["welcomed"] == 0
+    # Zero suspicious .vercel.app links sent into Digiseller order chat
+    assert digiseller.reply_to_chat.await_count == 0
+
+    assert len(bot.sent_payloads) == 1
+    card_payload = bot.sent_payloads[-1]
+    assert "Order Fulfillment Card" in card_payload["text"]
+    assert "xbox.com/en-US/games/search?q=Grand%20Theft%20Auto%20VI" in card_payload["text"]
+    assert "gta6buyer@outlook.com" in card_payload["text"]
+    btn_texts = [
+        btn.text for row in card_payload["reply_markup"].inline_keyboard for btn in row
+    ]
+    assert any("إدخال الكود يدوياً" in t for t in btn_texts)
+    assert any("Order History" in t for t in btn_texts)
+
+    # 3. Idempotent re-poll across fresh BotScheduler sends ZERO duplicate cards
+    sched_repeat = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        admin_id=ADMIN_ID,
+    )
+    res2 = await sched_repeat.run_chat_redirect_worker()
+    assert res2["dispatched"] == 0
+    assert len(bot.sent_payloads) == 1
+
+    async with db_setup() as session:
+        orders = (await session.scalars(select(Order))).all()
+        assert len(orders) == 1
+        order_id = orders[0].id
+        assert orders[0].digiseller_product_id == 6420751
+        assert orders[0].xbox_product_id == "MANUAL642075"
+
+    # 4. Cold-start resilient manual_code flow completes delivery to Digiseller order chat
+    from tests.test_telegram_deals_scheduler import make_callback_update, make_message_update
+
+    _, dp1 = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        enable_scheduler=False,
+    )
+    await dp1.feed_update(bot, make_callback_update(f"manual_code:{order_id}", update_id=9101))  # type: ignore[arg-type]
+
+    # Wipe MemoryStorage with a fresh Dispatcher before admin pastes the 25-digit key
+    _, dp2 = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        enable_scheduler=False,
+    )
+    await dp2.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("AAAAA-BBBBB-CCCCC-DDDDD-EEEEE", update_id=9102),
+    )
+
+    digiseller.reply_to_chat.assert_awaited_once()
+    chat_inv, chat_msg = digiseller.reply_to_chat.await_args.args
+    assert chat_inv == "INV-GTA-1"
+    assert "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE" in chat_msg
+    async with db_setup() as session:
+        delivered_order = await session.get(Order, order_id)
+        assert delivered_order is not None
+        assert delivered_order.status == OrderStatus.delivered.value

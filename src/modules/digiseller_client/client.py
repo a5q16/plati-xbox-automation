@@ -30,6 +30,30 @@ from src.core.schemas import DigisellerProduct
 from src.modules.digiseller_client.auth import DIGISELLER_API_BASE, DigisellerAuth
 
 _TWO_DP = Decimal("0.01")
+_MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _normalize_delivery_address(raw_url: str) -> str:
+    """Ensure delivery form address is clean and starts strictly with http:// or https://."""
+    cleaned = (raw_url or "").strip().strip("'\"")
+    if not cleaned:
+        raise DigisellerAPIError(
+            -1, "configure_delivery_form: delivery address URL must not be empty."
+        )
+    if not cleaned.lower().startswith(("http://", "https://")):
+        if "://" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise DigisellerAPIError(
+                -1,
+                f"configure_delivery_form: address must start with http:// or https:// (got {cleaned!r}).",
+            )
+        cleaned = f"https://{cleaned.lstrip('/')}"
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise DigisellerAPIError(
+            -1,
+            f"configure_delivery_form: invalid HTTP(S) delivery address {cleaned!r}.",
+        )
+    return cleaned
 
 
 def _first_not_none(*values: Any) -> Any:
@@ -249,24 +273,20 @@ class DigisellerClient:
         auto_redirect: bool = True,
     ) -> None:
         """
-        Configure buyer delivery redirect URL on purchase.
-        POST /api/product/content/update/form
+        Configure buyer delivery form on purchase.
+        POST /api/product/content/update/form (requires product_id, address, method, encoding, options, answer).
         """
+        del auto_redirect
         await self._ensure_not_panic_stopped()
+        clean_address = _normalize_delivery_address(redirect_url)
 
         payload = {
-            "product_id": product_id,
-            "address": redirect_url,
-            "redirect_url": redirect_url,
-            "method": "GET",
-            "auto_redirect": auto_redirect,
-            "content": [
-                {
-                    "serial": "DigisellerCode",
-                    "value": redirect_url,
-                    "id_v": 0,
-                }
-            ],
+            "product_id": int(product_id),
+            "address": clean_address,
+            "method": "JSON",
+            "encoding": "UTF8",
+            "options": True,
+            "answer": False,
         }
         if self._is_dry_run("configure_delivery_form", payload):
             return None
@@ -277,6 +297,60 @@ class DigisellerClient:
             json_body=payload,
             context="configure_delivery_form",
         )
+
+    async def create_activation_help_option(
+        self,
+        product_id: int,
+        extra_price_usd: Decimal = Decimal("2.00"),
+    ) -> dict[str, Any]:
+        """
+        Create optional paid activation assistance checkbox (+$2.00 USD) on a Digiseller product.
+        POST /api/products/options
+        """
+        await self._ensure_not_panic_stopped()
+
+        rate_val = Decimal(str(extra_price_usd)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        payload: dict[str, Any] = {
+            "product_id": int(product_id),
+            "name": [
+                {
+                    "locale": "en-US",
+                    "value": "Need help activating the key on your account?",
+                },
+                {
+                    "locale": "ru-RU",
+                    "value": "Нужна помощь с активацией ключа на ваш аккаунт?",
+                },
+            ],
+            "comment": None,
+            "type": "checkbox",
+            "separate_content": False,
+            "required": False,
+            "modifier_visible": True,
+            "order": 1,
+            "variants": [
+                {
+                    "name": [
+                        {"locale": "en-US", "value": "YES"},
+                        {"locale": "ru-RU", "value": "ДА"},
+                    ],
+                    "type": "priceplus",
+                    "rate": float(rate_val),
+                    "default": False,
+                    "order": 1,
+                }
+            ],
+        }
+        if self._is_dry_run("create_activation_help_option", payload):
+            return {"dry_run": True, "product_id": int(product_id)}
+
+        data = await self._request(
+            "POST",
+            "/api/products/options",
+            json_body=payload,
+            context="create_activation_help_option",
+        )
+        return data if isinstance(data, dict) else {"retval": 0, "result": data}
 
     async def update_delivery_form(
         self,
@@ -518,8 +592,12 @@ class DigisellerClient:
         now_utc = datetime.now(timezone.utc)
         start_dt = date_start or (now_utc - timedelta(days=7))
         finish_dt = date_finish or now_utc
-        start_str = start_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        finish_str = finish_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        if finish_dt.tzinfo is None:
+            finish_dt = finish_dt.replace(tzinfo=timezone.utc)
+        start_str = start_dt.astimezone(_MSK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        finish_str = finish_dt.astimezone(_MSK_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
         payload: dict[str, Any] = {
             "id_seller": self._auth.seller_id,

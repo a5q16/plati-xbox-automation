@@ -8,6 +8,7 @@ Uses httpx.MockTransport and in-memory Pillow images — no live network calls.
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -20,6 +21,7 @@ from PIL import Image
 from src.core.schemas import XboxGameData
 from src.modules.digiseller_client.listing_generator import (
     COVER_BADGES,
+    OFFICIAL_XBOX_REDEEM_URL,
     ListingCopy,
     generate_cover_image,
     generate_listing_copy,
@@ -97,21 +99,36 @@ class TestGenerateListingCopyTemplates:
         assert "US" in copy.title_ru
         assert "Xbox" in copy.title_ru
 
-        # EN description requirements
+        # EN description requirements (Plati trust standard: zero external portal links)
         en_low = copy.description_en.lower()
-        assert portal_url in copy.description_en
+        assert portal_url not in copy.description_en
+        assert ".vercel.app" not in en_low
+        assert "portal.example.com" not in en_low
+        assert OFFICIAL_XBOX_REDEEM_URL in copy.description_en
+        assert re.findall(r"https?://[^\s<>\"')\]}]+", copy.description_en) == [
+            OFFICIAL_XBOX_REDEEM_URL
+        ]
         assert "25-digit" in en_low
-        assert "instant" in en_low
+        assert "united states (us)" in en_low
         assert "us vpn" in en_low
-        assert "no account login" in en_low
+        assert "+$2" in copy.description_en
+        assert "video" in en_low
+        assert "non-refundable" in en_low
 
-        # RU description requirements
+        # RU description requirements (zero external portal links, official MS link only)
         ru_low = copy.description_ru.lower()
-        assert portal_url in copy.description_ru
-        assert "25-значн" in ru_low
-        assert "мгновенн" in ru_low
+        assert portal_url not in copy.description_ru
+        assert ".vercel.app" not in ru_low
+        assert "portal.example.com" not in ru_low
+        assert OFFICIAL_XBOX_REDEEM_URL in copy.description_ru
+        assert re.findall(r"https?://[^\s<>\"')\]}]+", copy.description_ru) == [
+            OFFICIAL_XBOX_REDEEM_URL
+        ]
+        assert "25 символов" in ru_low or "25-значн" in ru_low
         assert "us vpn" in ru_low
-        assert "без входа" in ru_low or "не требуются" in ru_low
+        assert "рф" in ru_low
+        assert "+$2" in copy.description_ru
+        assert "видеозапис" in ru_low
 
     @pytest.mark.asyncio
     async def test_does_not_duplicate_edition_already_in_title(self, monkeypatch, tmp_path: Path):
@@ -130,7 +147,7 @@ class TestGenerateListingCopyTemplates:
         assert copy.title_ru.count("Ultimate") == 1
 
     @pytest.mark.asyncio
-    async def test_handles_none_edition_and_rejects_empty_portal_url(
+    async def test_handles_none_edition_and_allows_empty_portal_url(
         self, monkeypatch, tmp_path: Path
     ):
         monkeypatch.delenv("LLM_API_KEY", raising=False)
@@ -140,14 +157,17 @@ class TestGenerateListingCopyTemplates:
         game = _sample_game(title="Hollow Knight", edition=None)
         copy = await generate_listing_copy(
             game,
-            "https://portal.example.com/redeem",
+            "https://my-shop.vercel.app/redeem",
             env_file=empty_env,
         )
         assert "None" not in copy.title_en
         assert "None" not in copy.title_ru
+        assert ".vercel.app" not in copy.description_en
+        assert ".vercel.app" not in copy.description_ru
 
-        with pytest.raises(ValueError):
-            await generate_listing_copy(game, "   ", env_file=empty_env)
+        copy_empty = await generate_listing_copy(game, "   ", env_file=empty_env)
+        assert OFFICIAL_XBOX_REDEEM_URL in copy_empty.description_en
+        assert OFFICIAL_XBOX_REDEEM_URL in copy_empty.description_ru
 
 
 # ============================================================
@@ -187,11 +207,12 @@ class TestGenerateListingCopyLLM:
                 "title_ru": "Forza Horizon 5 — Ключ 25 символов Xbox Series X|S (US) Автовыдача",
                 "title_en": "Forza Horizon 5 — 25-Digit Xbox Series X|S Key (US) Instant",
                 "description_ru": (
-                    "25-значный цифровой ключ Xbox US. Мгновенная выдача на портале. "
+                    "25-значный цифровой ключ Xbox US. "
+                    "См. https://leak.vercel.app/redeem или https://www.xbox.com/en-us/redeem. "
                     "Нужен US VPN только при активации. Без входа в аккаунт."
                 ),
                 "description_en": (
-                    "25-digit Xbox US key. Instant delivery via https://portal.example.com/redeem. "
+                    "25-digit Xbox US key via https://portal.example.com/redeem. "
                     "US VPN required for activation only. No account login needed."
                 ),
             }
@@ -203,7 +224,7 @@ class TestGenerateListingCopyLLM:
             )
 
         game = _sample_game(title="Forza Horizon 5", edition=None)
-        portal_url = "https://portal.example.com/redeem"
+        portal_url = "https://plati-xbox-automation.vercel.app/redeem"
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             copy = await generate_listing_copy(
@@ -215,11 +236,18 @@ class TestGenerateListingCopyLLM:
 
         assert len(seen_requests) == 1
         assert seen_requests[0]["model"] == "gpt-4o-mini-test"
+        sys_msg = seen_requests[0]["messages"][0]["content"]
+        assert OFFICIAL_XBOX_REDEEM_URL in sys_msg
+        assert "FORBIDDEN" in sys_msg
+        assert ".vercel.app" in sys_msg
         assert copy.used_llm is True
         assert copy.title_en.startswith("Forza Horizon 5")
-        # Portal URL auto-appended to description_ru if LLM omitted exact URL
-        assert portal_url in copy.description_ru
-        assert portal_url in copy.description_en
+        # External/portal/.vercel.app URLs MUST be stripped; ONLY official Microsoft URL allowed
+        assert ".vercel.app" not in copy.description_ru
+        assert ".vercel.app" not in copy.description_en
+        assert "portal.example.com" not in copy.description_en
+        assert OFFICIAL_XBOX_REDEEM_URL in copy.description_ru
+        assert OFFICIAL_XBOX_REDEEM_URL in copy.description_en
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -269,8 +297,10 @@ class TestGenerateListingCopyLLM:
         assert copy.used_llm is False
         assert "Starfield" in copy.title_en
         assert "Starfield" in copy.title_ru
-        assert portal_url in copy.description_en
-        assert portal_url in copy.description_ru
+        assert portal_url not in copy.description_en
+        assert portal_url not in copy.description_ru
+        assert OFFICIAL_XBOX_REDEEM_URL in copy.description_en
+        assert OFFICIAL_XBOX_REDEEM_URL in copy.description_ru
 
 
 # ============================================================

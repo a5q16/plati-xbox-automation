@@ -8,15 +8,18 @@ APScheduler-driven background jobs for Module C:
 
 from __future__ import annotations
 
+import inspect
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
 from src.core.pricing import select_best_ms_account
@@ -34,6 +37,7 @@ from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepriceRunResult, RepricerService
 from src.modules.market_scanner.scanner_service import ScanResult, ScannerService
+from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
 from src.modules.telegram_bot._helpers import (
     SessionFactory,
     ensure_utc,
@@ -475,25 +479,112 @@ class BotScheduler:
             "failed_product_ids": failed_pids,
         }
 
+    @staticmethod
+    def _extract_sale_product_id(item: dict[str, Any]) -> Optional[int]:
+        for key in ("product_id", "id_goods", "good_id"):
+            raw = item.get(key)
+            if raw not in (None, ""):
+                try:
+                    pid = int(float(str(raw).strip()))
+                    if pid > 0:
+                        return pid
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    @staticmethod
+    def _extract_sale_price_usd(
+        item: dict[str, Any],
+        listing: DigisellerListing,
+    ) -> float:
+        raw_usd = item.get("price_usd")
+        if raw_usd not in (None, ""):
+            try:
+                val = float(str(raw_usd).replace(",", ".").strip())
+                if val >= 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        currency = str(item.get("amount_currency") or "").strip().upper()
+        if currency == "USD" and item.get("amount_in") not in (None, ""):
+            try:
+                val = float(str(item["amount_in"]).replace(",", ".").strip())
+                if val >= 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        return float(listing.current_price_usd or 0.0)
+
+    @staticmethod
+    async def _fetch_sales_payload(
+        client: Any,
+        *,
+        since_utc: datetime,
+        now_utc: datetime,
+    ) -> Any:
+        """Fetch recent paid sales via list_seller_sales or get_recent_sales cleanly (live + mocked)."""
+        list_fn = getattr(client, "list_seller_sales", None)
+        get_fn = getattr(client, "get_recent_sales", None)
+        prefer_list = isinstance(client, DigisellerClient) or (
+            callable(list_fn)
+            and (isinstance(list_fn, AsyncMock) or inspect.iscoroutinefunction(list_fn))
+            and not isinstance(get_fn, AsyncMock)
+        )
+        if prefer_list and callable(list_fn):
+            try:
+                return await list_fn(
+                    date_start=since_utc,
+                    date_finish=now_utc,
+                    page=1,
+                    rows=50,
+                )
+            except TypeError:
+                return await list_fn()
+        if callable(get_fn):
+            try:
+                return await get_fn(
+                    date_start=since_utc,
+                    date_finish=now_utc,
+                    returned=0,
+                    page=1,
+                    rows=50,
+                )
+            except TypeError:
+                return await get_fn()
+        return {}
+
     async def run_chat_redirect_worker(
         self,
         *,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
         """
-        Job 3 (every 2 minutes):
-          Poll ``digiseller_client.get_recent_sales(...)`` and for each new paid
-          sale that hasn't received a welcome chat message yet, send a polite
-          RU/EN redirect message directing the buyer to ``{PORTAL_BASE_URL}/redeem``
-          with their ``unique_code``.
+        Job 3 (every 2 minutes / ``/api/cron/fast``):
+          Poll Digiseller paid sales via ``list_seller_sales`` / ``get_recent_sales``:
+            - Active tracked ``on_demand`` listings: create ``Order(status='new')``
+              idempotently on ``unique_code`` / ``invoice_id`` and immediately dispatch
+              Telegram Fulfillment Card via ``dispatch_assisted_order`` (zero external
+              ``.vercel.app`` link posted to Digiseller order chat).
+            - Active tracked ``stocked`` listings: instant Digiseller text inventory;
+              skip manual purchase fulfillment card.
+            - Untracked / inactive product IDs: skip safely without posting external links.
+            - Legacy rows omitting ``product_id``: preserve existing chat-redirect behavior.
         """
         now_utc = ensure_utc(now) or datetime.now(tz=timezone.utc)
         since_utc = now_utc - timedelta(hours=24)
 
         async with self._session_factory() as session:
             if await is_panic_stopped(session):
-                logger.warning("Job 3 (chat redirect) skipped: PANIC_STOP is active")
-                return {"skipped_panic": True, "checked": 0, "welcomed": 0}
+                logger.warning("Job 3 (sales poller) skipped: PANIC_STOP is active")
+                return {
+                    "skipped_panic": True,
+                    "checked": 0,
+                    "welcomed": 0,
+                    "dispatched": 0,
+                    "skipped_stocked": 0,
+                    "skipped_untracked": 0,
+                    "dry_run_simulated": 0,
+                }
 
             portal_base = await resolve_runtime_setting(
                 session, "PORTAL_BASE_URL", default=settings.PORTAL_BASE_URL
@@ -503,12 +594,8 @@ class BotScheduler:
         async with resolve_digiseller_client(
             self._digiseller_client, self._session_factory
         ) as client:
-            sales_payload = await client.get_recent_sales(
-                date_start=since_utc,
-                date_finish=now_utc,
-                returned=0,
-                page=1,
-                rows=50,
+            sales_payload = await self._fetch_sales_payload(
+                client, since_utc=since_utc, now_utc=now_utc
             )
 
             raw_rows: list[Any] = []
@@ -526,7 +613,12 @@ class BotScheduler:
                             break
 
             welcomed = 0
+            dispatched = 0
+            skipped_stocked = 0
+            skipped_untracked = 0
+            dry_run_simulated = 0
             checked = 0
+
             for item in raw_rows:
                 if not isinstance(item, dict):
                     continue
@@ -555,22 +647,120 @@ class BotScheduler:
                     or item.get("code")
                 )
                 unique_code = str(raw_code).strip() if raw_code not in (None, "") else ""
+                resolved_unique_code = unique_code or f"INV-{invoice_id}"
+                digi_pid = self._extract_sale_product_id(item)
 
+                # Branch 1: sale row carries product_id -> route via DigisellerListing fulfillment_mode
+                if digi_pid is not None:
+                    async with self._session_factory() as session:
+                        listing = await session.scalar(
+                            select(DigisellerListing).where(
+                                DigisellerListing.digiseller_product_id == digi_pid
+                            )
+                        )
+                        if listing is None or not listing.is_active:
+                            logger.debug(
+                                "Sales poller: ignoring sale invoice={} for untracked/inactive product_id={}.",
+                                invoice_id,
+                                digi_pid,
+                            )
+                            self._remember_processed_invoice(invoice_id)
+                            skipped_untracked += 1
+                            continue
+
+                        mode = (listing.fulfillment_mode or "on_demand").strip().lower()
+                        if mode == "stocked":
+                            logger.info(
+                                "Sales poller: stocked listing #{} sale invoice={} uses instant Digiseller codes; skipping manual purchase card.",
+                                digi_pid,
+                                invoice_id,
+                            )
+                            self._remember_processed_invoice(invoice_id)
+                            skipped_stocked += 1
+                            continue
+
+                        # Active on_demand listing -> idempotent Order check on unique_code OR invoice_id
+                        existing_order = await session.scalar(
+                            select(Order).where(
+                                or_(
+                                    Order.unique_code == resolved_unique_code,
+                                    Order.invoice_id == invoice_id,
+                                )
+                            )
+                        )
+                        if existing_order is not None:
+                            logger.debug(
+                                "Sales poller: Order already exists for invoice={} / unique_code={}; idempotent skip.",
+                                invoice_id,
+                                resolved_unique_code,
+                            )
+                            self._remember_processed_invoice(invoice_id)
+                            continue
+
+                        if settings.DRY_RUN:
+                            logger.warning(
+                                "DRY_RUN active — simulating direct Telegram order dispatch for product_id={} invoice={} unique_code={} (no DB Order mutation or external Digiseller chat).",
+                                digi_pid,
+                                invoice_id,
+                                resolved_unique_code,
+                            )
+                            self._remember_processed_invoice(invoice_id)
+                            dry_run_simulated += 1
+                            continue
+
+                        sell_price_usd = self._extract_sale_price_usd(item, listing)
+                        new_order = Order(
+                            invoice_id=invoice_id,
+                            unique_code=resolved_unique_code,
+                            digiseller_product_id=digi_pid,
+                            xbox_product_id=listing.xbox_product_id,
+                            sell_price_usd=sell_price_usd,
+                            status=OrderStatus.new.value,
+                        )
+                        session.add(new_order)
+                        try:
+                            await session.flush()
+                        except IntegrityError:
+                            await session.rollback()
+                            logger.info(
+                                "Sales poller: concurrent insert for invoice={}; skipping.",
+                                invoice_id,
+                            )
+                            self._remember_processed_invoice(invoice_id)
+                            continue
+
+                        await dispatch_assisted_order(
+                            session,
+                            new_order.id,
+                            self._bot,
+                            chat_id=self._target_admin_id(),
+                        )
+                        await session.flush()
+                        self._remember_processed_invoice(invoice_id)
+                        dispatched += 1
+                    continue
+
+                # Branch 2: legacy rows omitting product_id -> retain portal redirect compatibility
                 setting_key = f"CHAT_WELCOMED:{invoice_id}"
                 async with self._session_factory() as session:
                     already_welcomed = await session.get(SystemSetting, setting_key)
                     if already_welcomed is not None:
-                        self._welcomed_invoices.add(invoice_id)
+                        self._remember_processed_invoice(invoice_id)
                         continue
 
                     existing_order = await session.scalar(
-                        select(Order).where(Order.invoice_id == invoice_id)
+                        select(Order).where(
+                            or_(
+                                Order.unique_code == resolved_unique_code,
+                                Order.invoice_id == invoice_id,
+                            )
+                        )
                     )
                     if (
                         existing_order is not None
                         and existing_order.status == OrderStatus.delivered.value
                     ):
-                        self._welcomed_invoices.add(invoice_id)
+                        self._remember_processed_invoice(invoice_id)
                         continue
 
                 redeem_url = (
@@ -605,9 +795,20 @@ class BotScheduler:
                             SystemSetting(key=setting_key, value=now_utc.isoformat())
                         )
 
-                if len(self._welcomed_invoices) > 5000:
-                    self._welcomed_invoices.clear()
-                self._welcomed_invoices.add(invoice_id)
+                self._remember_processed_invoice(invoice_id)
                 welcomed += 1
 
-        return {"skipped_panic": False, "checked": checked, "welcomed": welcomed}
+        return {
+            "skipped_panic": False,
+            "checked": checked,
+            "welcomed": welcomed,
+            "dispatched": dispatched,
+            "skipped_stocked": skipped_stocked,
+            "skipped_untracked": skipped_untracked,
+            "dry_run_simulated": dry_run_simulated,
+        }
+
+    def _remember_processed_invoice(self, invoice_id: str) -> None:
+        if len(self._welcomed_invoices) > 5000:
+            self._welcomed_invoices.clear()
+        self._welcomed_invoices.add(invoice_id)

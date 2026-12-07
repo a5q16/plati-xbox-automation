@@ -43,6 +43,9 @@ DEFAULT_LLM_TIMEOUT_S = 15.0
 DEFAULT_COVER_TIMEOUT_S = 15.0
 DEFAULT_COVER_SIZE: tuple[int, int] = (800, 800)
 MAX_TITLE_LENGTH = 200
+OFFICIAL_XBOX_REDEEM_URL = "https://www.xbox.com/en-us/redeem"
+_URL_REGEX = re.compile(r"https?://[^\s<>\"')\]}]+", re.IGNORECASE)
+_VERCEL_DOMAIN_REGEX = re.compile(r"\b[a-z0-9.-]+\.vercel\.app(?:/[^\s<>\"')\]}]*)?", re.IGNORECASE)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -197,12 +200,30 @@ def _truncate_title(text: str, max_length: int = MAX_TITLE_LENGTH) -> str:
     return f"{clipped}…" if clipped else clean[:max_length]
 
 
-def build_template_listing_copy(game: XboxGameData, portal_url: str) -> ListingCopy:
-    """Build deterministic, SEO-optimized RU + EN listing copy."""
-    clean_portal_url = portal_url.strip()
-    if not clean_portal_url:
-        raise ValueError("portal_url must not be empty")
+def _sanitize_public_urls(text: str) -> str:
+    """Remove any URL other than Microsoft's official redemption link (no external portals/.vercel.app)."""
+    def _replace_url(match: re.Match[str]) -> str:
+        cand = match.group(0).rstrip(".,;:!?")
+        if cand.rstrip("/").lower() == OFFICIAL_XBOX_REDEEM_URL.lower():
+            trailing = match.group(0)[len(cand) :]
+            return f"{OFFICIAL_XBOX_REDEEM_URL}{trailing}"
+        return ""
 
+    cleaned = _URL_REGEX.sub(_replace_url, text)
+    cleaned = _VERCEL_DOMAIN_REGEX.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def build_template_listing_copy(game: XboxGameData, portal_url: str = "") -> ListingCopy:
+    """
+    Build deterministic, trust-compliant RU + EN Plati listing copy.
+
+    Zero external portal / ``.vercel.app`` URLs are embedded in public descriptions;
+    only Microsoft's official ``https://www.xbox.com/en-us/redeem`` link is included.
+    """
+    del portal_url
     display_name = _format_display_title(game.title, game.edition)
 
     title_en = _truncate_title(
@@ -213,35 +234,39 @@ def build_template_listing_copy(game: XboxGameData, portal_url: str) -> ListingC
     )
 
     description_en = (
-        f"🎮 {display_name} — Official 25-Digit Xbox Digital Key (US Region)\n\n"
-        "✅ Key Format: Official 25-digit Microsoft Store digital key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)\n"
-        "✅ Platform: Xbox Series X|S / Xbox One\n"
-        "✅ Region & Activation: United States (US) — requires a US VPN only during activation\n"
-        "✅ No Account Login Needed: We never ask for your password — activate directly on your own personal Microsoft / Xbox account\n"
-        f"⚡ Instant Delivery: Receive your key automatically 24/7 via our fulfillment portal right after payment:\n"
-        f"👉 {clean_portal_url}\n\n"
+        f"🎮 {display_name}\n\n"
+        "✅ Type: Digital Activation Key — 25-digit\n"
+        "✅ Region: United States (US) — region change / US VPN required ONLY during activation\n"
+        "✅ Platforms: Xbox One, Xbox Series X|S\n"
+        "✅ Delivery & Binding: Permanent activation directly on your own personal Microsoft / Xbox account (no account password needed)\n\n"
         "📋 How to Redeem:\n"
-        f"1. Open your instant delivery link at {clean_portal_url} immediately after purchase.\n"
-        "2. Connect to a US VPN server (needed only at the moment of redemption).\n"
-        "3. Visit https://redeem.microsoft.com, sign in to your own Microsoft account, and enter the 25-digit key.\n"
-        "4. Turn off VPN after activation — the game stays bound to your account permanently and works worldwide.\n\n"
-        "💬 Support: Need help? Message us anytime in the order chat."
+        "1. Turn on a US VPN (required only while redeeming the key).\n"
+        f"2. Open Microsoft's official redemption page: {OFFICIAL_XBOX_REDEEM_URL}\n"
+        "3. Sign in to your personal Microsoft / Xbox account and enter the 25-digit key.\n"
+        "4. Disable VPN after activation — the game is bound permanently to your library.\n\n"
+        "🛠️ Optional Activation Help: Need help activating the key on your account? "
+        "Select the optional paid checkbox (+$2) above before checkout.\n\n"
+        "🛡️ Guarantee & Terms: Replacement or refund is guaranteed if the key fails to activate. "
+        "Please record a continuous, unedited video from purchase start until activation attempt is completed. "
+        "Digital goods of proper quality are non-refundable once delivered."
     )
 
     description_ru = (
-        f"🎮 {display_name} — Официальный 25-значный цифровой ключ Xbox (Регион US)\n\n"
-        "✅ Формат товара: Официальный 25-значный цифровой ключ Microsoft Store (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)\n"
-        "✅ Платформа: Xbox Series X|S / Xbox One\n"
-        "✅ Регион активации: США (US) — для активации требуется US VPN (только на момент погашения ключа)\n"
-        "✅ Без входа в аккаунт: Логин и пароль от вашего аккаунта НЕ требуются — активация выполняется самостоятельно на ваш личный аккаунт Xbox / Microsoft\n"
-        "⚡ Мгновенная доставка: Автоматическая выдача ключа 24/7 через портал доставки сразу после оплаты:\n"
-        f"👉 {clean_portal_url}\n\n"
+        f"🎮 {display_name}\n\n"
+        "✅ Тип товара: Цифровой ключ активации — 25 символов\n"
+        "✅ Регион активации: США (US) — смена региона / US VPN требуются ТОЛЬКО во время активации\n"
+        "✅ Платформы: Xbox One, Xbox Series X|S\n"
+        "✅ Активация: На ваш личный аккаунт Microsoft / Xbox (логин и пароль не требуются — игра привязывается навсегда)\n\n"
         "📋 Инструкция по активации:\n"
-        f"1. После оплаты сразу получите ваш 25-значный ключ на портале доставки: {clean_portal_url}\n"
-        "2. Включите VPN с регионом США (US) — он нужен только на время активации.\n"
-        "3. Перейдите на https://redeem.microsoft.com, войдите в свой личный аккаунт Microsoft и введите полученный 25-значный код.\n"
-        "4. После успешной активации отключите VPN — игра навсегда привязывается к вашей библиотеке и работает без ограничений.\n\n"
-        "💬 Поддержка: Если возникнут вопросы, напишите нам в чат заказа."
+        "1. Включите US VPN (нужен только на момент погашения ключа).\n"
+        f"2. Перейдите на официальную страницу активации Microsoft: {OFFICIAL_XBOX_REDEEM_URL}\n"
+        "3. Войдите в свой личный аккаунт Microsoft / Xbox и введите полученный 25-значный ключ.\n"
+        "4. После активации отключите VPN. Для загрузки игры при необходимости смените регион консоли с РФ на другой.\n\n"
+        "🛠️ Помощь с активацией: Если нужна помощь с активацией ключа на ваш аккаунт, "
+        "отметьте дополнительную платную опцию (+$2) выше перед оплатой.\n\n"
+        "🛡️ Гарантия и условия: Замена или возврат гарантированы, если ключ не сработает. "
+        "Покупатель обязан вести непрерывную видеозапись экрана с момента оплаты до завершения попытки активации. "
+        "Цифровые товары надлежащего качества после доставки возврату не подлежат."
     )
 
     return ListingCopy(
@@ -268,7 +293,8 @@ def _strip_markdown_fences(raw_text: str) -> str:
     return stripped.strip()
 
 
-def _parse_llm_response(raw_content: str, *, portal_url: str) -> ListingCopy:
+def _parse_llm_response(raw_content: str, *, portal_url: str = "") -> ListingCopy:
+    del portal_url
     cleaned = _strip_markdown_fences(raw_content)
     payload = json.loads(cleaned)
     if not isinstance(payload, dict):
@@ -279,16 +305,16 @@ def _parse_llm_response(raw_content: str, *, portal_url: str) -> ListingCopy:
         val = payload.get(field)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"LLM response missing non-empty '{field}'")
-        fields[field] = val.strip()
+        fields[field] = _sanitize_public_urls(val)
 
-    if portal_url not in fields["description_en"]:
+    if OFFICIAL_XBOX_REDEEM_URL not in fields["description_en"]:
         fields["description_en"] = (
-            f"{fields['description_en']}\n\n⚡ Instant Delivery Portal: {portal_url}"
-        )
-    if portal_url not in fields["description_ru"]:
+            f"{fields['description_en']}\n\nRedeem at Microsoft official page: {OFFICIAL_XBOX_REDEEM_URL}"
+        ).strip()
+    if OFFICIAL_XBOX_REDEEM_URL not in fields["description_ru"]:
         fields["description_ru"] = (
-            f"{fields['description_ru']}\n\n⚡ Портал мгновенной выдачи: {portal_url}"
-        )
+            f"{fields['description_ru']}\n\nОфициальная страница активации: {OFFICIAL_XBOX_REDEEM_URL}"
+        ).strip()
 
     return ListingCopy(
         title_ru=_truncate_title(fields["title_ru"]),
@@ -308,25 +334,31 @@ async def _request_llm_copy(
     model: str,
     http: httpx.AsyncClient,
 ) -> ListingCopy:
+    del portal_url
     display_name = _format_display_title(game.title, game.edition)
     url = _build_chat_completions_url(base_url)
 
     system_prompt = (
-        "You write high-converting, SEO-optimized Plati.market / Digiseller marketplace "
+        "You write clean, trustworthy Plati.market / Digiseller marketplace "
         "listings for official 25-digit Xbox US digital game keys. "
         "Return ONLY valid JSON with exact keys: "
         '"title_ru", "title_en", "description_ru", "description_en". '
-        "Every description MUST clearly mention: "
-        "(1) 25-digit Xbox Series X|S / Xbox One digital key, "
-        "(2) instant delivery via the exact portal URL provided, "
-        "(3) US region / US VPN required only during activation, "
-        "(4) no account login or password needed."
+        "STRICT URL POLICY: You are strictly FORBIDDEN from including any URL, "
+        "website, portal, or .vercel.app link OTHER than Microsoft's official "
+        f"redemption URL: {OFFICIAL_XBOX_REDEEM_URL}. "
+        "Every description MUST clearly state: "
+        "(1) 25-digit Xbox One / Xbox Series X|S digital activation key, "
+        "(2) United States (US) region — US VPN / region change required only during activation, "
+        "(3) permanent binding to buyer's own Microsoft account, "
+        f"(4) 4-step redemption using ONLY {OFFICIAL_XBOX_REDEEM_URL}, "
+        "(5) optional paid activation help (+$2 checkbox above checkout), "
+        "(6) continuous video recording required from purchase to activation + digital goods non-refundable once delivered."
     )
     user_prompt = (
         f"Game: {display_name}\n"
         f"Product ID: {game.product_id}\n"
         f"Edition: {game.edition or 'Standard'}\n"
-        f"Delivery Portal URL: {portal_url}\n"
+        f"Allowed URL (the ONLY link permitted): {OFFICIAL_XBOX_REDEEM_URL}\n"
         "Keep titles concise (under 140 chars) and SEO-rich in both Russian and English."
     )
 
@@ -358,12 +390,12 @@ async def _request_llm_copy(
     if not isinstance(content, str) or not content.strip():
         raise ValueError("LLM response missing message content")
 
-    return _parse_llm_response(content, portal_url=portal_url)
+    return _parse_llm_response(content)
 
 
 async def generate_listing_copy(
     game: XboxGameData,
-    portal_url: str,
+    portal_url: str = "",
     *,
     httpx_client: httpx.AsyncClient | None = None,
     env_file: Path | None = None,

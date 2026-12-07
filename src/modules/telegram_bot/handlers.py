@@ -594,6 +594,7 @@ async def cmd_start_or_help(
         f"• /pin_comp <pid> <comp_id...|clear> — Pin trusted competitors | تثبيت المنافسين الموثوقين\n"
         f"• /exclude_comp <pid> <comp_id...|clear> — Exclude competitors from repricing | استبعاد منافس\n"
         f"• /sync_listings — List live Plati products & tracking status | مزامنة إعلانات Plati\n"
+        f"• /link <id> <price|url> — Link listing in 1 step for Fulfillment + Repricer | ربط إعلان بخطوة واحدة\n"
         f"• /auto_sync — Review untracked Plati listings & opt-in track/ignore | مراجعة ومزامنة الإعلانات\n"
         f"• /unignore <id...> — Remove listing ID(s) from /auto_sync ignore list | إزالة من التجاهل\n"
         f"• /ignore_partner <id...> — Bulk-ignore partner listings & pause tracking | تجاهل إعلانات الشريك\n"
@@ -605,11 +606,36 @@ async def cmd_start_or_help(
     await message.answer(text)
 
 
-async def cmd_cancel(message: Message, state: FSMContext) -> None:
-    """/cancel: clear any active FSM state."""
+_ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
+_ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
+
+
+async def cmd_cancel(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/cancel: clear any active FSM state and persisted admin edit/manual-code intent."""
     current = await state.get_state()
     await state.clear()
-    if current is None:
+
+    cleared_db = False
+    uid = getattr(getattr(message, "from_user", None), "id", None)
+    if uid is not None:
+        try:
+            sf = _resolve_session_factory(session_factory)
+            async with sf() as session:
+                for prefix in (_ADMIN_DRAFT_EDIT_PREFIX, _ADMIN_MANUAL_CODE_PREFIX):
+                    row = await session.get(SystemSetting, f"{prefix}{uid}")
+                    if row is not None:
+                        await session.delete(row)
+                        cleared_db = True
+                if cleared_db:
+                    await session.flush()
+        except Exception:
+            pass
+
+    if current is None and not cleared_db:
         await message.answer("ℹ️ No active operation to cancel | لا توجد عملية نشطة.")
     else:
         await message.answer("❎ Operation cancelled | تم إلغاء العملية.")
@@ -4231,9 +4257,9 @@ def _parse_manual_link_input(
     raw_text: str,
 ) -> tuple[Optional[str], Optional[Decimal], Optional[str]]:
     """
-    Parse admin input for manual /auto_sync linking:
+    Parse admin input for manual linking (/link and /auto_sync):
       - ``9NBLGGH537BL`` or full xbox.com URL -> (xbox_id, None, None)
-      - ``9NBLGGH537BL 69.99`` -> (xbox_id, Decimal('69.99'), None)
+      - ``9NBLGGH537BL 69.99`` or URL + price -> (xbox_id, Decimal('69.99'), None)
       - ``69.99`` or ``$69.99`` -> (None, Decimal('69.99'), None)
       - ``69.99 Grand Theft Auto VI Ultimate`` -> (None, Decimal('69.99'), 'Grand Theft Auto VI Ultimate')
     """
@@ -4241,23 +4267,40 @@ def _parse_manual_link_input(
     if not cleaned:
         raise ValueError("Empty input.")
 
-    url_match = re.search(
-        r"xbox\.com/[^/]+/games/[^?#]*/(?=[A-Z0-9]{12}\b)(?=.*[A-Z])([A-Z0-9]{12})\b",
-        cleaned,
-        re.IGNORECASE,
-    )
-    xbox_id_match = url_match or re.search(
-        r"\b(?=[A-Z0-9]{12}\b)(?=.*[A-Z])(?=.*\d)[A-Z0-9]{12}\b",
-        cleaned,
-        re.IGNORECASE,
-    )
-    xbox_id = xbox_id_match.group(1).upper() if url_match else (
-        xbox_id_match.group(0).upper() if xbox_id_match else None
-    )
-
+    xbox_id: Optional[str] = None
     remainder = cleaned
-    if xbox_id_match:
-        remainder = (cleaned[: xbox_id_match.start()] + " " + cleaned[xbox_id_match.end() :]).strip()
+
+    full_url_match = re.search(
+        r"(?:https?://)?(?:www\.)?(?:xbox|microsoft)\.com/\S+",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if full_url_match is not None:
+        url_text = full_url_match.group(0)
+        in_url_id = re.search(
+            r"(?<![A-Z0-9])(?=[A-Z0-9]{12}(?![A-Z0-9]))(?=.*[A-Z])(?=.*\d)([A-Z0-9]{12})(?![A-Z0-9])",
+            url_text,
+            re.IGNORECASE,
+        )
+        if in_url_id is None:
+            raise ValueError(
+                "Could not find a 12-char Xbox Product ID in that URL (e.g. 9PN8DW2WTFF8)."
+            )
+        xbox_id = in_url_id.group(1).upper()
+        remainder = (
+            cleaned[: full_url_match.start()] + " " + cleaned[full_url_match.end() :]
+        ).strip()
+    else:
+        xbox_id_match = re.search(
+            r"\b(?=[A-Z0-9]{12}\b)(?=.*[A-Z])(?=.*\d)[A-Z0-9]{12}\b",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if xbox_id_match is not None:
+            xbox_id = xbox_id_match.group(0).upper()
+            remainder = (
+                cleaned[: xbox_id_match.start()] + " " + cleaned[xbox_id_match.end() :]
+            ).strip()
 
     price_val: Optional[Decimal] = None
     price_match = re.search(r"(?:^|\s)\$?(\d+(?:[.,]\d{1,2})?)(?=\s|$)", remainder)
@@ -4618,6 +4661,386 @@ async def cb_autosync_review(
         bot=bot_obj,
         chat_id=target_chat,
         reply_markup=markup,
+    )
+
+
+_LINK_USAGE_HINT = (
+    "🔗 Usage: /link <digiseller_product_id> <us_price_usd_or_xbox_url> [us_price_usd]\n"
+    "Example: /link 6420751 99.99 (or /link 6420751 https://www.xbox.com/en-us/games/store/-/9PN8DW2WTFF8)"
+)
+
+
+async def _fetch_live_digiseller_listing_info(
+    digi_pid: int,
+    *,
+    sf: SessionFactory,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> tuple[Optional[str], Optional[Decimal]]:
+    """Fetch (title, price_usd) from Digiseller using get_product_data with get_bulk_products_info fallback."""
+    fetched_title: Optional[str] = None
+    fetched_price: Optional[Decimal] = None
+
+    if digiseller_client is not None:
+        get_data_fn = getattr(digiseller_client, "get_product_data", None)
+        if callable(get_data_fn):
+            try:
+                maybe_data = get_data_fn(digi_pid)
+                if inspect.isawaitable(maybe_data):
+                    raw_payload = await maybe_data
+                    if isinstance(raw_payload, dict) and raw_payload:
+                        fetched_title, fetched_price = _parse_digiseller_product_payload(
+                            raw_payload, digi_pid
+                        )
+            except Exception as exc:
+                logger.debug("/link get_product_data fallback for #{}: {}", digi_pid, exc)
+
+        if not fetched_title or fetched_price is None:
+            get_bulk_fn = getattr(digiseller_client, "get_bulk_products_info", None)
+            if callable(get_bulk_fn):
+                try:
+                    maybe_bulk = get_bulk_fn([digi_pid])
+                    if inspect.isawaitable(maybe_bulk):
+                        bulk_map = await maybe_bulk
+                        item = bulk_map.get(digi_pid) if isinstance(bulk_map, dict) else None
+                        if item is not None:
+                            item_name = str(getattr(item, "name", "") or "").strip()
+                            item_price = getattr(item, "price_usd", None)
+                            if not fetched_title and item_name:
+                                fetched_title = item_name
+                            if fetched_price is None and item_price is not None:
+                                cand = Decimal(str(item_price)).quantize(
+                                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                                )
+                                if cand >= Decimal("0.00"):
+                                    fetched_price = cand
+                except Exception as exc:
+                    logger.debug("/link get_bulk_products_info fallback for #{}: {}", digi_pid, exc)
+        return fetched_title, fetched_price
+
+    if http_client is not None:
+        try:
+            raw_payload = await _fetch_live_digiseller_product(
+                digi_pid, sf=sf, http_client=http_client
+            )
+            return _parse_digiseller_product_payload(raw_payload, digi_pid)
+        except Exception as exc:
+            logger.debug("/link http_client product fetch fallback for #{}: {}", digi_pid, exc)
+            return None, None
+
+    try:
+        async with _resolve_digiseller_client(None, sf) as client:
+            try:
+                raw_payload = await client.get_product_data(digi_pid)
+                fetched_title, fetched_price = _parse_digiseller_product_payload(
+                    raw_payload, digi_pid
+                )
+            except Exception as exc:
+                logger.debug("/link client.get_product_data fallback for #{}: {}", digi_pid, exc)
+
+            if not fetched_title or fetched_price is None:
+                try:
+                    bulk_map = await client.get_bulk_products_info([digi_pid])
+                    item = bulk_map.get(digi_pid) if isinstance(bulk_map, dict) else None
+                    if item is not None:
+                        item_name = str(getattr(item, "name", "") or "").strip()
+                        item_price = getattr(item, "price_usd", None)
+                        if not fetched_title and item_name:
+                            fetched_title = item_name
+                        if fetched_price is None and item_price is not None:
+                            cand = Decimal(str(item_price)).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                            if cand >= Decimal("0.00"):
+                                fetched_price = cand
+                except Exception as exc:
+                    logger.debug("/link bulk info fallback for #{}: {}", digi_pid, exc)
+    except Exception as exc:
+        logger.debug("/link Digiseller client open fallback for #{}: {}", digi_pid, exc)
+
+    return fetched_title, fetched_price
+
+
+async def cmd_link(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """
+    /link <digiseller_product_id> <us_price_usd_or_xbox_url> [us_price_usd]:
+    Dead-simple 1-step linker enabling Automatic Order Fulfillment Cards + Repricer
+    for manually created Digiseller listings (such as pre-orders without a 12-char Xbox ID).
+    """
+    raw_args = _extract_command_args(message, command)
+    if not raw_args:
+        await message.answer(_LINK_USAGE_HINT)
+        return
+
+    split_match = re.match(r"^(\S+)(?:\s+(.*))?$", raw_args.strip(), re.DOTALL)
+    pid_token = (split_match.group(1) if split_match else raw_args).strip().lstrip("#")
+    rest_args = (split_match.group(2) or "").strip() if split_match else ""
+
+    if not pid_token.isdigit() or int(pid_token) <= 0 or not rest_args:
+        await message.answer(_LINK_USAGE_HINT)
+        return
+
+    digi_pid = int(pid_token)
+    try:
+        parsed_xbox_id, override_price, custom_title = _parse_manual_link_input(rest_args)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}\n\n{_LINK_USAGE_HINT}")
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    candidate_manual_id = f"MANUAL{digi_pid}"[:12]
+
+    async with sf() as session:
+        existing_by_digi = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.digiseller_product_id == digi_pid
+            )
+        )
+        if parsed_xbox_id is not None:
+            target_xbox_id = parsed_xbox_id
+        elif existing_by_digi is not None and existing_by_digi.xbox_product_id:
+            target_xbox_id = existing_by_digi.xbox_product_id
+        else:
+            candidate_owner = await session.scalar(
+                select(DigisellerListing).where(
+                    DigisellerListing.xbox_product_id == candidate_manual_id
+                )
+            )
+            if candidate_owner is not None and candidate_owner.digiseller_product_id != digi_pid:
+                target_xbox_id = _make_synthetic_xbox_id(digi_pid)
+            else:
+                target_xbox_id = candidate_manual_id
+
+        existing_by_xbox = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.xbox_product_id == target_xbox_id
+            )
+        )
+        existing_game = await session.get(XboxGame, target_xbox_id)
+
+    if existing_by_xbox is not None and existing_by_xbox.digiseller_product_id != digi_pid:
+        await message.answer(
+            f"⚠️ Xbox ID {target_xbox_id} is already linked to Digiseller listing #{existing_by_xbox.digiseller_product_id}."
+        )
+        return
+
+    fetched_title, fetched_price = await _fetch_live_digiseller_listing_info(
+        digi_pid,
+        sf=sf,
+        digiseller_client=digiseller_client,
+        http_client=http_client,
+    )
+    live_price = (
+        fetched_price
+        if fetched_price is not None and fetched_price > Decimal("0.00")
+        else (
+            Decimal(str(existing_by_digi.current_price_usd)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            if existing_by_digi is not None and existing_by_digi.current_price_usd > 0
+            else (fetched_price or Decimal("0.00"))
+        )
+    )
+
+    fetched_xbox: Optional[XboxGameData] = None
+    if parsed_xbox_id is not None:
+        try:
+            if xbox_catalog is not None:
+                if hasattr(xbox_catalog, "fetch_product_metadata_relaxed"):
+                    fetched_xbox = await xbox_catalog.fetch_product_metadata_relaxed(
+                        parsed_xbox_id
+                    )
+                else:
+                    games = await xbox_catalog.fetch_products_by_ids([parsed_xbox_id])
+                    fetched_xbox = games[0] if games else None
+            elif http_client is not None:
+                fetched_xbox = await XboxCatalogClient(
+                    http_client
+                ).fetch_product_metadata_relaxed(parsed_xbox_id)
+            else:
+                async with httpx.AsyncClient(
+                    timeout=10.0, follow_redirects=True
+                ) as tmp_http:
+                    fetched_xbox = await XboxCatalogClient(
+                        tmp_http
+                    ).fetch_product_metadata_relaxed(parsed_xbox_id)
+        except Exception as exc:
+            logger.debug("/link DisplayCatalog lookup fallback for {}: {}", parsed_xbox_id, exc)
+
+        if fetched_xbox is None and override_price is None and existing_game is None:
+            await message.answer(
+                f"⚠️ Xbox Product ID {parsed_xbox_id} returned no US price (e.g. unpriced pre-order).\n"
+                f"Run: /link {digi_pid} {parsed_xbox_id} 99.99"
+            )
+            return
+
+    resolved_title = (
+        custom_title
+        or (fetched_xbox.title if fetched_xbox is not None else None)
+        or fetched_title
+        or (existing_game.title if existing_game is not None else None)
+        or f"Plati Product #{digi_pid}"
+    )
+    resolved_edition = (
+        extract_edition(custom_title)
+        if custom_title
+        else (
+            (fetched_xbox.edition if fetched_xbox is not None else None)
+            or (existing_game.edition if existing_game is not None else None)
+            or extract_edition(resolved_title)
+        )
+    )
+
+    if parsed_xbox_id is None and override_price is not None:
+        manual_title = (
+            custom_title
+            or fetched_title
+            or (existing_game.title if existing_game is not None else None)
+            or f"Plati Product #{digi_pid}"
+        )
+        game_snapshot = XboxGameData(
+            product_id=target_xbox_id,
+            title=manual_title,
+            edition=extract_edition(manual_title),
+            us_list_price_usd=override_price,
+            us_sale_price_usd=override_price,
+            is_on_sale=False,
+            sale_end_at=None,
+            cover_image_url=existing_game.cover_image_url if existing_game is not None else None,
+            is_giftable=True,
+        )
+    elif override_price is not None:
+        game_snapshot = XboxGameData(
+            product_id=target_xbox_id,
+            title=resolved_title,
+            edition=resolved_edition,
+            us_list_price_usd=override_price,
+            us_sale_price_usd=override_price,
+            is_on_sale=False,
+            sale_end_at=None,
+            cover_image_url=(
+                fetched_xbox.cover_image_url
+                if fetched_xbox is not None
+                else (existing_game.cover_image_url if existing_game is not None else None)
+            ),
+            is_giftable=True,
+        )
+    elif fetched_xbox is not None and (
+        fetched_xbox.us_list_price_usd > Decimal("0.00")
+        or (fetched_xbox.us_sale_price_usd or Decimal("0.00")) > Decimal("0.00")
+    ):
+        game_snapshot = fetched_xbox.model_copy(update={"is_giftable": True})
+    elif existing_game is not None:
+        game_snapshot = XboxGameData(
+            product_id=existing_game.product_id,
+            title=existing_game.title,
+            edition=existing_game.edition or resolved_edition,
+            us_list_price_usd=Decimal(str(existing_game.us_list_price_usd)),
+            us_sale_price_usd=(
+                Decimal(str(existing_game.us_sale_price_usd))
+                if existing_game.us_sale_price_usd is not None
+                else None
+            ),
+            is_on_sale=bool(existing_game.is_on_sale),
+            sale_end_at=existing_game.sale_end_at,
+            cover_image_url=existing_game.cover_image_url,
+            is_giftable=True,
+        )
+    else:
+        await message.answer(
+            f"⚠️ Could not determine US USD price for #{digi_pid}.\n"
+            f"Run: /link {digi_pid} 99.99"
+        )
+        return
+
+    async with sf() as session:
+        await upsert_xbox_games(session, [game_snapshot])
+        db_game = await session.get(XboxGame, target_xbox_id)
+        assert db_game is not None
+        game_title = db_game.title
+        game_edition = db_game.edition or "Standard"
+        xbox_cost, sale_tag = _resolve_xbox_match_cost(db_game)
+
+        listing = await session.scalar(
+            select(DigisellerListing)
+            .where(DigisellerListing.digiseller_product_id == digi_pid)
+            .with_for_update()
+        )
+        if listing is None:
+            listing = DigisellerListing(
+                digiseller_product_id=digi_pid,
+                xbox_product_id=target_xbox_id,
+                current_price_usd=float(live_price),
+                is_active=True,
+                fulfillment_mode="on_demand",
+            )
+            session.add(listing)
+        else:
+            listing.xbox_product_id = target_xbox_id
+            if live_price > Decimal("0.00"):
+                listing.current_price_usd = float(live_price)
+            listing.is_active = True
+            listing.fulfillment_mode = "on_demand"
+
+        ignored_setting = await session.get(
+            SystemSetting, f"{_AUTO_SYNC_IGNORE_PREFIX}{digi_pid}"
+        )
+        if ignored_setting is not None:
+            await session.delete(ignored_setting)
+
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = list(
+            (
+                await session.scalars(
+                    select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+                )
+            ).all()
+        )
+        custom_floor_row = await session.get(SystemSetting, listing_floor_key(digi_pid))
+        custom_floor = (
+            parse_listing_floor(custom_floor_row.value)
+            if custom_floor_row is not None
+            else None
+        )
+        await session.flush()
+
+    eff_rate = _resolve_check_funding_rate(accounts, xbox_cost, default_rate)
+    breakeven_price = calculate_breakeven_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=eff_rate,
+        total_fee_pct=settings.total_fee_decimal,
+    )
+    min_floor_price = calculate_min_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=eff_rate,
+        min_profit_usd=settings.min_net_profit_decimal,
+        total_fee_pct=settings.total_fee_decimal,
+    )
+    effective_floor = (
+        max(custom_floor, breakeven_price)
+        if custom_floor is not None
+        else min_floor_price
+    )
+    rate_pct = (eff_rate * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    await message.answer(
+        f"✅ Listing #{digi_pid} Linked | تم ربط الإعلان بنجاح\n"
+        f"⚡ Automatic Order Fulfillment Cards + Repricer active | تفعيل بطاقات التسليم التلقائي والمُسعّر الآلي\n\n"
+        f"• Game: {game_title}\n"
+        f"• Xbox ID: {target_xbox_id} ({game_edition})\n"
+        f"• Fulfillment Mode: on_demand (Active)\n"
+        f"• Current Sell Price: ${live_price:.2f}\n"
+        f"• US Cost: ${xbox_cost:.2f}{sale_tag}\n"
+        f"• Active DB Funding Rate: {eff_rate:.4f} ({rate_pct}%)\n"
+        f"• Breakeven Price: ${breakeven_price:.2f}\n"
+        f"• Stop-Loss Floor: ${effective_floor:.2f}"
     )
 
 
@@ -5138,6 +5561,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_unignore, Command("unignore"))
     router.message.register(cmd_ignore_partner, Command("ignore_partner"))
     router.message.register(cmd_sync_listings, Command("sync_listings"))
+    router.message.register(cmd_link, Command("link"))
     router.message.register(cmd_reprice, Command("reprice"))
     router.message.register(cmd_panic_stop, Command("panic_stop"))
     router.message.register(cmd_resume, Command("resume"))

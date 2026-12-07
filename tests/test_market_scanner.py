@@ -1816,9 +1816,11 @@ async def test_sqlite_wal_pragmas_and_no_write_lock_held_during_http_fetches(
     a SQLite write lock, so concurrent DB writers never hit 'database is locked'.
     """
     from sqlalchemy import event
-    from src.db.session import _connect_args, _sqlite_pragmas
+    from src.db.session import _build_engine_kwargs, _sqlite_pragmas
 
-    assert _connect_args.get("timeout") == 30
+    sqlite_kwargs, is_sqlite = _build_engine_kwargs("sqlite+aiosqlite:///wal_test.db")
+    assert is_sqlite is True
+    assert sqlite_kwargs["connect_args"].get("timeout") == 30
 
     db_file = tmp_path / "concurrent_scan.db"
     db_url = f"sqlite+aiosqlite:///{db_file}"

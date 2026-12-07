@@ -1195,3 +1195,159 @@ async def test_check_command_unprofitable_and_no_match_show_breakdown_without_st
         make_message_update("/check Unknown Nonexistent Game", update_id=21),
     )
     assert "No matching giftable Xbox US game found" in bot.sent_messages[-1]
+
+
+async def test_cmd_link_manual_price_xbox_url_usage_hint_and_dynamic_db_rate(
+    db_setup, configured_settings
+):
+    """Verify 1-step /link for manual listings (price-only, URL, pre-order URL+price, missing arg)."""
+    from src.core.crypto import encrypt
+    from src.core.schemas import DigisellerProduct
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+
+    fernet_key = configured_settings
+    # Seed owner's real active MSAccount at funding_rate=0.70 + an AUTO_SYNC_IGNORED row
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="rate70@outlook.com",
+                encrypted_password=encrypt("Pass!70", key=fernet_key),
+                encrypted_totp_secret=encrypt('{"type": "manual"}', key=fernet_key),
+                proxy_url="direct://rate70@outlook.com",
+                balance_usd=500.0,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add(SystemSetting(key="AUTO_SYNC_IGNORED:6420751", value="1"))
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.get_product_data = AsyncMock(
+        return_value={
+            "retval": 0,
+            "product": {
+                "id": 6420751,
+                "name": "Grand Theft Auto VI Xbox Series X|S Key US",
+                "prices": {"default": {"USD": "109.99"}},
+            },
+        }
+    )
+    mock_digi.get_bulk_products_info = AsyncMock(
+        return_value={
+            6420751: DigisellerProduct(
+                product_id=6420751,
+                name="Grand Theft Auto VI Xbox Series X|S Key US",
+                price_usd=Decimal("109.99"),
+                category_id=20884,
+            )
+        }
+    )
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        return_value=XboxGameData(
+            product_id="9PN8DW2WTFF8",
+            title="Grand Theft Auto VI",
+            edition="Standard",
+            us_list_price_usd=Decimal("89.99"),
+            us_sale_price_usd=None,
+            is_on_sale=False,
+            is_giftable=True,
+        )
+    )
+
+    bot, dp = build_test_app(
+        db_setup,
+        digiseller_client=mock_digi,
+        xbox_catalog=mock_xbox,
+    )
+
+    # 1. Missing price/URL -> 2-line usage hint with exact /link 6420751 99.99 example
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/link 6420751", update_id=50),
+    )
+    hint_msg = bot.sent_messages[-1]
+    assert len(hint_msg.splitlines()) == 2
+    assert "/link 6420751 99.99" in hint_msg
+
+    # 2. Price-only link -> creates MANUAL642075 + clears AUTO_SYNC_IGNORED + uses live DB rate 0.70
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/link 6420751 99.99", update_id=51),
+    )
+    reply_price = bot.sent_messages[-1]
+    assert "#6420751" in reply_price
+    assert "Automatic Order Fulfillment Cards + Repricer" in reply_price
+    assert "MANUAL642075" in reply_price
+    assert "$109.99" in reply_price
+    assert "$99.99" in reply_price
+    assert "0.7000" in reply_price  # live active DB funding rate, NOT 0.85
+    # 99.99 * 0.70 = 69.993 -> breakeven 69.993 / 0.95 = 73.68; floor (69.993 + 3.50)/0.95 = 77.37
+    assert "$73.68" in reply_price
+    assert "$77.37" in reply_price
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, "AUTO_SYNC_IGNORED:6420751") is None
+        game = await session.get(XboxGame, "MANUAL642075")
+        assert game is not None
+        assert game.us_list_price_usd == 99.99
+        assert game.us_sale_price_usd == 99.99
+        listing = await session.scalar(
+            select(DigisellerListing).where(
+                DigisellerListing.digiseller_product_id == 6420751
+            )
+        )
+        assert listing is not None
+        assert listing.is_active is True
+        assert listing.fulfillment_mode == "on_demand"
+        assert listing.xbox_product_id == "MANUAL642075"
+
+    # 3. Xbox URL link -> hydrates via fetch_product_metadata_relaxed and upgrades listing link
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/link 6420751 https://www.xbox.com/en-us/games/store/-/9PN8DW2WTFF8",
+            update_id=52,
+        ),
+    )
+    mock_xbox.fetch_product_metadata_relaxed.assert_awaited_once_with("9PN8DW2WTFF8")
+    reply_url = bot.sent_messages[-1]
+    assert "9PN8DW2WTFF8" in reply_url
+    assert "$89.99" in reply_url
+
+    # 4. Xbox URL with unpriced pre-order falls back to explicit optional price arg
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(return_value=None)
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/link 6420752 https://www.xbox.com/en-us/games/store/-/9PN8DW2WTFF8 99.99",
+            update_id=53,
+        ),
+    )
+    # 9PN8DW2WTFF8 is already linked to 6420751 -> returns explicit conflict guard without crashing
+    assert "already linked" in bot.sent_messages[-1]
+
+    # Clean new pre-order product via bulk fallback (when get_product_data raises)
+    mock_digi.get_product_data = AsyncMock(side_effect=RuntimeError("unlisted"))
+    mock_digi.get_bulk_products_info = AsyncMock(
+        return_value={
+            6420999: DigisellerProduct(
+                product_id=6420999,
+                name="Preorder Title #6420999",
+                price_usd=Decimal("119.99"),
+                category_id=20884,
+            )
+        }
+    )
+    await dp.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/link 6420999 https://www.xbox.com/en-us/games/store/-/9PN8PREORDER 99.99",
+            update_id=54,
+        ),
+    )
+    assert "#6420999" in bot.sent_messages[-1]
+    assert "9PN8PREORDER" in bot.sent_messages[-1]
+    assert "$119.99" in bot.sent_messages[-1]
+    assert "$99.99" in bot.sent_messages[-1]

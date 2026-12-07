@@ -37,9 +37,9 @@
 ## Hybrid Production Topology
 
 - **Vercel Serverless (`src/main.py`, `vercel.json` `maxDuration=60`)**:
-  - **Telegram Webhook (`POST /api/telegram/webhook`, `GET /api/setup-webhook`)**: Handles all 26 admin commands (including `/set_floor`, `/set_stock`, `/pin_comp`, `/exclude_comp`) and inline callbacks (`reprice_exclude:`, `reprice_pin:`, `autosync_unignore:`, `pause_listing:`) without polling.
+  - **Telegram Webhook (`POST /api/telegram/webhook`, `GET /api/setup-webhook`)**: Handles all 27 admin commands (including `/link`, `/set_floor`, `/set_stock`, `/pin_comp`, `/exclude_comp`) and inline callbacks (`reprice_exclude:`, `reprice_pin:`, `autosync_unignore:`, `pause_listing:`) without polling; persists Draft Previews (`PUBLISH_DRAFT:{opp_id}`, 24h TTL), edit intents (`ADMIN_DRAFT_EDIT:{admin_id}`, `ADMIN_MANUAL_CODE:{admin_id}`, 1h TTL), and `PUBLISH_CREATED_PID:{opp_id}` in DB across cold starts.
   - **Fulfillment Portal (`src/modules/fulfillment_portal/routes.py`)**: `/redeem`, `/bonus`, `/api/order-status`, `/api/claim-bonus`.
-  - **Fast Cron (`GET /api/cron/fast`, Bearer `CRON_SECRET`)**: Runs 5-minute `RepricerService` (using `PLATI_COMP_CACHE:{xbox_product_id}` + 1 shared `POST /api/products/list2` batch + lightweight `block_goods_category_2.asp` undercut check in `< 10s`) + `check_expiry_and_profit_guard()`.
+  - **Fast Cron (`GET /api/cron/fast`, Bearer `CRON_SECRET`)**: Runs 5-minute `RepricerService` (using `PLATI_COMP_CACHE:{xbox_product_id}` + 1 shared `POST /api/products/list2` batch + lightweight `block_goods_category_2.asp` undercut check in `< 10s`), direct `on_demand` sales poller dispatch via `dispatch_assisted_order()` (zero `.vercel.app` chat links; skips `stocked` listings), and `check_expiry_and_profit_guard()`.
   - **Guarded Scan Cron (`GET /api/cron/scan`)**: Lightweight 3-game fallback on `VERCEL=1`; Telegram `/scan` intentionally instructs the admin to run the full scanner locally when `VERCEL=1`.
 - **Supabase PostgreSQL (`src/db/session.py`)**: Shared source of truth across Vercel and Local PC (`asyncpg`, SSL required).
 - **Local Windows PC (`scripts/local_scan.py`)**: Full-catalog Xbox US + Plati.market Option C heavy scanner (no 60s timeout; up to 400 catalog candidates / 100 default games, `min_list_price=$14.99`), populating `PLATI_COMP_CACHE:{xbox_product_id}` and pushing Deal Cards directly to Telegram without polling.
@@ -89,15 +89,16 @@
   - [x] `POST /api/product/edit/V2/status` (consume `ScannerService` `listings_to_pause` alerts)
   - [x] `POST /api/product/edit/prices` (bulk price updates)
   - [x] `GET` / `PUT /api/product/content/code/count` (auto-generated `DigisellerCode` count)
-  - [x] `POST /api/product/content/update/form` (buyer redirect URL `?uniquecode=...`)
+  - [x] `POST /api/product/content/update/form` (`configure_delivery_form` / `update_delivery_form`: validated HTTP(S) `address`, `method="JSON"`, `encoding="UTF8"`, `options=True`, `answer=False`)
+  - [x] `POST /api/products/options` (`create_activation_help_option`: optional `+$2.00` bilingual `checkbox` parameter, non-fatal during publish)
   - [x] `POST /api/product/preview/add/images/{product_id}`
   - [x] `GET /api/dictionary/platforms/categories/{id}`, `GET /api/dictionary/platforms/subcategories/{category_id}`, `GET /api/product/platform/category/add/{product_id}/{category_id}`
   - [x] `GET` / `POST /api/debates/v2` (order chat)
-  - [x] `POST /api/seller-sells/v2` (seller sales)
+  - [x] `POST /api/seller-sells/v2` (seller sales formatted in MSK `UTC+3`)
   - [x] `GET /api/purchases/unique-code/{unique_code}` (payment verification)
   - [x] `POST /api/products/list2` (`base_currency=USD` fast bulk info)
   - [x] `POST /api/seller-goods` (`get_seller_goods` existing live listings sync) & `GET /api/products/{id}/data` (`get_product_data`)
-- [x] `src/modules/digiseller_client/listing_generator.py` — `generate_listing_copy()` (bilingual RU/EN SEO templates + optional OpenAI-compatible endpoint via `LLM_API_KEY`) & `generate_cover_image()` (Pillow downloader/dark fallback + `"XBOX SERIES X|S"`, `"25-DIGIT KEY"`, `"US • INSTANT"` badges)
+- [x] `src/modules/digiseller_client/listing_generator.py` — `generate_listing_copy()` (clean Plati trust EN/RU copy modeled on `#6445070` / `#6420751`, zero external portal / `.vercel.app` URLs, `https://www.xbox.com/en-us/redeem` only, `+$2` help note & continuous video notice, plus URL sanitizer on optional LLM output) & `generate_cover_image()` (Pillow downloader/dark fallback + `"XBOX SERIES X|S"`, `"25-DIGIT KEY"`, `"US • INSTANT"` badges)
 - [x] `tests/test_digiseller_client.py` — Unit tests with `DRY_RUN` & mocked Digiseller v1 JSON
 - [x] `tests/test_listing_generator.py` — Offline unit tests for `generate_listing_copy()` and `generate_cover_image()`
 
@@ -108,10 +109,10 @@
 - [x] `src/modules/telegram_bot/__init__.py` — Module public exports
 - [x] `src/modules/telegram_bot/_helpers.py` — Shared async DB/client/Telegram messaging helpers
 - [x] `src/modules/telegram_bot/guards.py` — `AdminGuardMiddleware` & `AdminOnlyFilter` strictly gated by `TELEGRAM_ADMIN_ID`
-- [x] `src/modules/telegram_bot/handlers.py` — 26 admin commands (`/start`, `/help`, `/status`, `/accounts`, `/add_acc` with manual/skip 2FA & direct proxy mode, `/import_accs`, `/add_steam_keys`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`, `/scan` with `SCAN_LOCK_UNTIL` DB lease & `VERCEL=1` redirect to `scripts/local_scan.py`, `/check <game>` saving `PLATI_COMP_CACHE`, `/listings` displaying `[STOCKED qty@cost]` / `[ON-DEMAND]` badges, floors & `Pinned: N | Excl: M`, `/set_floor <id> <price|auto>`, `/set_stock <id> <qty> <unit_cost_usd> [on_demand]`, `/pin_comp <id> <ids...|clear>`, `/exclude_comp <id> <ids...|clear>`, `/sync_listings`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) + inline `reprice_pin:`, `reprice_exclude:`, `pause_listing:`, `autosync_unignore:` callbacks logging `AUDIT_REPRICER_OVERRIDES` *(sub-router refactoring intentionally deferred until post-Pilot)*
-- [x] `src/modules/telegram_bot/deal_cards.py` — `format_deal_card` (Xbox/Plati inspection links), `send_deal_card`, 2-step Draft Preview & Edit flow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`), strict `settings.PORTAL_BASE_URL` wiring + `example.com` warning, RU/EN + Pillow cover publishing via `listing_generator` & `DigisellerClient`, `DRY_RUN` preview summaries
-- [x] `src/modules/telegram_bot/scheduler.py` — `BotScheduler` (`AsyncIOScheduler`): 30m Market Scan & Expiry Guard + hourly 24h quota reset & Low-Balance Guard (skipping `stocked` listings) + 2m Digiseller Sales Chat Redirect Worker + 5m Competitive Auto-Repricer (`REPRICER_INTERVAL_MINUTES`)
-- [x] `src/modules/telegram_bot/bot.py` — `create_bot_and_dispatcher()` & `main()` registering 26 `ADMIN_COMMANDS`, routers & scheduler lifecycle hooks
+- [x] `src/modules/telegram_bot/handlers.py` — 27 admin commands (`/start`, `/help`, `/status`, `/accounts`, `/add_acc` with manual/skip 2FA & direct proxy mode, `/import_accs`, `/add_steam_keys`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`, `/scan` with `SCAN_LOCK_UNTIL` DB lease & `VERCEL=1` redirect to `scripts/local_scan.py`, `/check <game>` saving `PLATI_COMP_CACHE`, `/listings` displaying `[STOCKED qty@cost]` / `[ON-DEMAND]` badges, floors & `Pinned: N | Excl: M`, `/set_floor <id> <price|auto>`, `/set_stock <id> <qty> <unit_cost_usd> [on_demand]`, `/pin_comp <id> <ids...|clear>`, `/exclude_comp <id> <ids...|clear>`, `/sync_listings`, `/link <pid> <price|url>`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) + inline `reprice_pin:`, `reprice_exclude:`, `pause_listing:`, `autosync_unignore:` callbacks logging `AUDIT_REPRICER_OVERRIDES` *(sub-router refactoring intentionally deferred until post-Pilot)*
+- [x] `src/modules/telegram_bot/deal_cards.py` — `format_deal_card` (Xbox/Plati inspection links), `send_deal_card`, 2-step Draft Preview & Edit flow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`) backed by Supabase `SystemSetting` (`PUBLISH_DRAFT`, `ADMIN_DRAFT_EDIT`, `PUBLISH_CREATED_PID`) for Vercel cold-start resilience, normalized `PORTAL_BASE_URL` `/redeem` form wiring + non-fatal `+$2` activation help option, `DRY_RUN` preview summaries
+- [x] `src/modules/telegram_bot/scheduler.py` — `BotScheduler` (`AsyncIOScheduler`): 30m Market Scan & Expiry Guard + hourly 24h quota reset & Low-Balance Guard (skipping `stocked` listings) + 2m Digiseller Sales Poller dispatching active `on_demand` sales directly via `dispatch_assisted_order()` (zero `.vercel.app` chat links; skips `stocked`) + 5m Competitive Auto-Repricer (`REPRICER_INTERVAL_MINUTES`)
+- [x] `src/modules/telegram_bot/bot.py` — `create_bot_and_dispatcher()` & `main()` registering 27 `ADMIN_COMMANDS`, routers & scheduler lifecycle hooks
 - [x] `tests/test_telegram_handlers.py` — Unit tests for admin guards, operational commands, FSM account wizard, and `/panic_stop`
 - [x] `tests/test_telegram_deals_scheduler.py` — Unit tests for Deal Cards, callbacks, custom price FSM, `/scan`, Expiry Guard, quota reset, and Low-Balance Guard
 

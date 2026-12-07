@@ -388,3 +388,87 @@ class TestDigisellerClient:
         assert ("POST", "/api/product/create/uniquefixed") in seen
         assert ("POST", "/api/products/list2") in seen
         assert ("GET", "/api/reviews") in seen
+
+    @pytest.mark.asyncio
+    async def test_configure_delivery_form_payload_msk_sales_tz_and_activation_option(
+        self, monkeypatch
+    ):
+        from datetime import datetime, timezone
+        from src.core.exceptions import DigisellerAPIError
+
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        seen_calls: list[tuple[str, str, dict]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+            seen_calls.append((request.method, path, body))
+
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-form-opt"})
+            if path == "/api/product/content/update/form":
+                assert body == {
+                    "product_id": 6420751,
+                    "address": "https://plati-xbox-automation.vercel.app/redeem",
+                    "method": "JSON",
+                    "encoding": "UTF8",
+                    "options": True,
+                    "answer": False,
+                }
+                return httpx.Response(200, json={"retval": 0})
+            if path == "/api/products/options":
+                assert body["product_id"] == 6420751
+                assert body["type"] == "checkbox"
+                assert body["required"] is False
+                assert body["modifier_visible"] is True
+                assert body["name"] == [
+                    {"locale": "en-US", "value": "Need help activating the key on your account?"},
+                    {"locale": "ru-RU", "value": "Нужна помощь с активацией ключа на ваш аккаунт?"},
+                ]
+                assert body["variants"] == [
+                    {
+                        "name": [
+                            {"locale": "en-US", "value": "YES"},
+                            {"locale": "ru-RU", "value": "ДА"},
+                        ],
+                        "type": "priceplus",
+                        "rate": 2.0,
+                        "default": False,
+                        "order": 1,
+                    }
+                ]
+                return httpx.Response(200, json={"retval": 0, "option_id": 5001})
+            if path == "/api/seller-sells/v2":
+                # UTC 12:00:00 -> MSK (UTC+3) 15:00:00
+                assert body["date_start"] == "2026-12-07 15:00:00"
+                assert body["date_finish"] == "2026-12-07 16:30:00"
+                return httpx.Response(200, json={"retval": 0, "rows": []})
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+
+            # Scheme-less / padded URL normalized cleanly to https://...
+            await client.configure_delivery_form(
+                6420751, "  'plati-xbox-automation.vercel.app/redeem'  "
+            )
+            with pytest.raises(DigisellerAPIError):
+                await client.configure_delivery_form(6420751, "ftp://bad-scheme.example")
+
+            res_opt = await client.create_activation_help_option(6420751, Decimal("2.00"))
+            assert res_opt["option_id"] == 5001
+
+            await client.list_seller_sales(
+                date_start=datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc),
+                date_finish=datetime(2026, 12, 7, 13, 30, 0, tzinfo=timezone.utc),
+            )
+
+        # Verify DRY_RUN=True skips create_activation_help_option network call
+        monkeypatch.setattr(settings, "DRY_RUN", True)
+        seen_calls.clear()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            dry_client = DigisellerClient(auth, http)
+            dry_res = await dry_client.create_activation_help_option(6420751, Decimal("2.00"))
+            assert dry_res["dry_run"] is True
+        assert seen_calls == []

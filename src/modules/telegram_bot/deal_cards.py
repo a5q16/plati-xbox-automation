@@ -9,10 +9,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+import inspect
+import json
+import time
 from typing import Any, Optional
 from urllib.parse import quote
 
 from aiogram import F, Router
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -31,7 +35,13 @@ from src.core.config import settings
 from src.core.exceptions import DigisellerAPIError, PanicStopError
 from src.core.pricing import calculate_min_sell_price, calculate_net_profit
 from src.core.schemas import CompetitorListing, ListingPauseAlert, XboxGameData, XboxGameInfo
-from src.db.models import DigisellerListing, MarketOpportunity, OpportunityStatus, XboxGame
+from src.db.models import (
+    DigisellerListing,
+    MarketOpportunity,
+    OpportunityStatus,
+    SystemSetting,
+    XboxGame,
+)
 from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.digiseller_client.listing_generator import (
     COVER_BADGES,
@@ -53,13 +63,23 @@ _TWO_DP = Decimal("0.01")
 DEFAULT_DIGISELLER_CATEGORY_ID = 20884
 IGNORE_DAYS = 7
 
+PUBLISH_DRAFT_PREFIX = "PUBLISH_DRAFT:"
+PUBLISH_DRAFT_TTL_SECONDS = 86400  # 24 hours
+ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
+ADMIN_DRAFT_EDIT_TTL_SECONDS = 3600  # 1 hour
+PUBLISH_CREATED_PID_PREFIX = "PUBLISH_CREATED_PID:"
+_ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
+
 
 def _resolve_portal_url() -> str:
     """Resolve buyer fulfillment portal URL strictly from settings.PORTAL_BASE_URL."""
-    portal_url = (getattr(settings, "PORTAL_BASE_URL", None) or "").strip()
+    portal_url = (getattr(settings, "PORTAL_BASE_URL", None) or "").strip().strip("'\"")
     if not portal_url:
         logger.warning("settings.PORTAL_BASE_URL is empty; falling back to http://localhost:8000")
         return "http://localhost:8000"
+    if not portal_url.lower().startswith(("http://", "https://")) and "://" not in portal_url:
+        portal_url = f"https://{portal_url.lstrip('/')}"
+    portal_url = portal_url.rstrip("/")
     if "example.com" in portal_url.lower():
         logger.warning(
             "PORTAL_BASE_URL ({}) still contains 'example.com' placeholder! "
@@ -67,6 +87,119 @@ def _resolve_portal_url() -> str:
             portal_url,
         )
     return portal_url
+
+
+def _build_delivery_form_url(portal_url: str) -> str:
+    """Ensure configure_delivery_form address always has HTTP(S) scheme and /redeem path."""
+    clean = (portal_url or "").strip().strip("'\"").rstrip("/")
+    if not clean:
+        clean = _resolve_portal_url()
+    if not clean.lower().startswith(("http://", "https://")) and "://" not in clean:
+        clean = f"https://{clean.lstrip('/')}"
+    if clean.lower().endswith("/redeem"):
+        return clean
+    return f"{clean}/redeem"
+
+
+def _extract_actor_uid(obj: Any) -> Optional[int]:
+    from_user = getattr(obj, "from_user", None)
+    uid = getattr(from_user, "id", None) if from_user is not None else None
+    if isinstance(uid, int) and uid > 0:
+        return uid
+    if settings.TELEGRAM_ADMIN_ID > 0:
+        return int(settings.TELEGRAM_ADMIN_ID)
+    return None
+
+
+async def _upsert_setting_json(
+    session: Any,
+    key: str,
+    payload: dict[str, Any],
+) -> None:
+    raw = json.dumps(payload, ensure_ascii=False)
+    row = await session.get(SystemSetting, key)
+    if row is None:
+        session.add(SystemSetting(key=key, value=raw))
+    else:
+        row.value = raw
+
+
+async def _load_setting_json(
+    session: Any,
+    key: str,
+) -> Optional[dict[str, Any]]:
+    row = await session.get(SystemSetting, key)
+    if row is None or not row.value:
+        return None
+    try:
+        data = json.loads(row.value)
+    except Exception:
+        await session.delete(row)
+        return None
+    if not isinstance(data, dict):
+        await session.delete(row)
+        return None
+    expires_at = float(data.get("expires_at") or 0.0)
+    if expires_at > 0 and expires_at < time.time():
+        await session.delete(row)
+        return None
+    return data
+
+
+async def _delete_setting(session: Any, key: str) -> None:
+    row = await session.get(SystemSetting, key)
+    if row is not None:
+        await session.delete(row)
+
+
+async def _save_publish_draft(
+    session: Any,
+    opp_id: int,
+    draft_data: dict[str, Any],
+) -> None:
+    payload = dict(draft_data)
+    payload["opp_id"] = int(opp_id)
+    payload["expires_at"] = time.time() + PUBLISH_DRAFT_TTL_SECONDS
+    await _upsert_setting_json(session, f"{PUBLISH_DRAFT_PREFIX}{opp_id}", payload)
+
+
+async def _load_publish_draft(
+    session: Any,
+    opp_id: int,
+) -> Optional[dict[str, Any]]:
+    data = await _load_setting_json(session, f"{PUBLISH_DRAFT_PREFIX}{opp_id}")
+    if data is not None and data.get("opp_id") == opp_id:
+        return data
+    return None
+
+
+async def _save_admin_draft_edit(
+    session: Any,
+    admin_id: Optional[int],
+    opp_id: int,
+    action: str,
+) -> None:
+    if admin_id is None:
+        return
+    await _upsert_setting_json(
+        session,
+        f"{ADMIN_DRAFT_EDIT_PREFIX}{admin_id}",
+        {
+            "opp_id": int(opp_id),
+            "action": action,
+            "expires_at": time.time() + ADMIN_DRAFT_EDIT_TTL_SECONDS,
+        },
+    )
+    await _delete_setting(session, f"{_ADMIN_MANUAL_CODE_PREFIX}{admin_id}")
+
+
+async def _load_admin_draft_edit(
+    session: Any,
+    admin_id: Optional[int],
+) -> Optional[dict[str, Any]]:
+    if admin_id is None:
+        return None
+    return await _load_setting_json(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{admin_id}")
 
 
 def _portal_example_warning(portal_url: str) -> Optional[str]:
@@ -640,21 +773,48 @@ async def publish_opportunity_listing(
         game_data.edition,
     )
 
+    delivery_form_url = _build_delivery_form_url(portal_url)
+    created_pid_key = f"{PUBLISH_CREATED_PID_PREFIX}{opp_id}"
+    reused_product_id: Optional[int] = None
+    async with session_factory() as session:
+        saved_pid_row = await session.get(SystemSetting, created_pid_key)
+        if saved_pid_row is not None and str(saved_pid_row.value or "").strip().isdigit():
+            cand_pid = int(str(saved_pid_row.value).strip())
+            if cand_pid > 0:
+                reused_product_id = cand_pid
+
+    option_warning: Optional[str] = None
     try:
         async with resolve_digiseller_client(digiseller_client, session_factory) as client:
-            product_id = await client.create_uniquefixed_product(
-                name=title_en,
-                price_usd=sell_price,
-                category_id=category_id,
-                description=desc_en,
-                subcategory_id=subcategory_id,
-                image_url=game_data.cover_image_url,
-                name_ru=title_ru,
-                description_ru=desc_ru,
-            )
+            if reused_product_id is not None:
+                product_id = reused_product_id
+                logger.info(
+                    "Reusing previously created Digiseller product_id={} for opp #{}",
+                    product_id,
+                    opp_id,
+                )
+            else:
+                product_id = await client.create_uniquefixed_product(
+                    name=title_en,
+                    price_usd=sell_price,
+                    category_id=category_id,
+                    description=desc_en,
+                    subcategory_id=subcategory_id,
+                    image_url=game_data.cover_image_url,
+                    name_ru=title_ru,
+                    description_ru=desc_ru,
+                )
+                if product_id > 0:
+                    async with session_factory() as session:
+                        pid_row = await session.get(SystemSetting, created_pid_key)
+                        if pid_row is None:
+                            session.add(SystemSetting(key=created_pid_key, value=str(product_id)))
+                        else:
+                            pid_row.value = str(product_id)
+
             await client.configure_delivery_form(
                 product_id,
-                portal_url,
+                delivery_form_url,
                 auto_redirect=True,
             )
             await client.set_code_count(product_id, -1)
@@ -664,6 +824,23 @@ async def publish_opportunity_listing(
                 filename="cover.png",
                 content_type="image/png",
             )
+
+            opt_fn = getattr(client, "create_activation_help_option", None)
+            if callable(opt_fn):
+                try:
+                    maybe_opt = opt_fn(product_id, extra_price_usd=Decimal("2.00"))
+                    if inspect.isawaitable(maybe_opt):
+                        await maybe_opt
+                except Exception as opt_exc:
+                    logger.warning(
+                        "Non-fatal create_activation_help_option failure for opp #{} product_id={}: {}",
+                        opp_id,
+                        product_id,
+                        opt_exc,
+                    )
+                    option_warning = (
+                        f"⚠️ Optional +$2 Activation Help parameter failed (non-fatal): {opt_exc}"
+                    )
     except PanicStopError as exc:
         await _revert_opportunity_status(session_factory, opp_id, prev_status)
         return False, f"⛔ PANIC_STOP blocked publishing: {exc}"
@@ -705,6 +882,9 @@ async def publish_opportunity_listing(
         )
         opp.status = OpportunityStatus.published.value
 
+        await _delete_setting(session, created_pid_key)
+        await _delete_setting(session, f"{PUBLISH_DRAFT_PREFIX}{opp_id}")
+
     if settings.DRY_RUN:
         summary = _format_dry_run_preview_summary(
             opp_id=opp_id,
@@ -717,21 +897,24 @@ async def publish_opportunity_listing(
             copy_desc_en=desc_en,
             copy_desc_ru=desc_ru,
             cover_bytes=cover_bytes,
-            portal_url=portal_url,
+            portal_url=delivery_form_url,
             category_id=category_id,
         )
+        if option_warning:
+            summary = f"{option_warning}\n\n{summary}"
         return True, summary
 
     plati_url = build_plati_item_url(stored_product_id)
     portal_warn = _portal_example_warning(portal_url)
-    warn_block = f"{portal_warn}\n\n" if portal_warn else ""
+    warnings = [w for w in (portal_warn, option_warning) if w]
+    warn_block = ("\n".join(warnings) + "\n\n") if warnings else ""
     return (
         True,
         f"✅ Published to Plati | تم النشر على Plati بنجاح\n\n"
         f"{warn_block}"
         f"• Digiseller Product ID: {stored_product_id}\n"
         f"• Plati Listing URL: {plati_url}\n"
-        f"• Delivery Redirect URL: {portal_url}\n"
+        f"• Delivery Redirect URL: {delivery_form_url}\n"
         f"• Opportunity: #{opp_id} → published\n"
         f"• Xbox Store ID: {game_data.product_id}\n"
         f"• Sell Price: ${sell_price:.2f}\n"
@@ -1097,6 +1280,12 @@ async def cb_preview_deal(
         "category_id": category_id,
     }
 
+    actor_uid = _extract_actor_uid(callback)
+    async with sf() as session:
+        await _save_publish_draft(session, opp_id, draft_data)
+        if actor_uid is not None:
+            await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
+
     if state is not None:
         await state.clear()
         await state.set_state(DealDraftStates.reviewing)
@@ -1152,15 +1341,23 @@ async def cb_confirm_publish(
         )
         return
 
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(callback)
     sell_price: Optional[Decimal] = None
     title_en: Optional[str] = None
     title_ru: Optional[str] = None
     desc_en: Optional[str] = None
     desc_ru: Optional[str] = None
 
+    draft: dict[str, Any] = {}
     if state is not None:
         draft = await state.get_data()
-        if draft.get("opp_id") != opp_id:
+    if draft.get("opp_id") != opp_id:
+        async with sf() as session:
+            db_draft = await _load_publish_draft(session, opp_id)
+        if db_draft is not None:
+            draft = db_draft
+        elif state is not None:
             await _safe_answer_callback(
                 callback,
                 "Draft expired or inactive. Tap Preview again.",
@@ -1174,6 +1371,8 @@ async def cb_confirm_publish(
                 bot=bot,
             )
             return
+
+    if draft.get("opp_id") == opp_id:
         if draft.get("sell_price_usd") is not None:
             sell_price = _d2(draft["sell_price_usd"])
         title_en = draft.get("title_en")
@@ -1181,7 +1380,6 @@ async def cb_confirm_publish(
         desc_en = draft.get("description_en")
         desc_ru = draft.get("description_ru")
 
-    sf = resolve_session_factory(session_factory)
     await _safe_answer_callback(callback, "Publishing to Plati...", bot=bot)
 
     ok, reply_text = await publish_opportunity_listing(
@@ -1194,9 +1392,13 @@ async def cb_confirm_publish(
         custom_description_en=desc_en,
         custom_description_ru=desc_ru,
     )
-    if ok and state is not None:
-        await state.clear()
-    elif not ok:
+    if ok:
+        if state is not None:
+            await state.clear()
+        if actor_uid is not None:
+            async with sf() as session:
+                await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
+    else:
         logger.warning("Confirm publish failed for opp #{}: {}", opp_id, reply_text)
     await _reply_callback(callback, reply_text, bot=bot)
 
@@ -1207,29 +1409,38 @@ async def _load_active_draft_for_opp(
     opp_id: Optional[int],
     *,
     bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
 ) -> Optional[dict[str, Any]]:
     if opp_id is None:
         await _safe_answer_callback(
             callback, "Invalid opportunity ID.", show_alert=True, bot=bot
         )
         return None
-    if state is None:
-        return {"opp_id": opp_id}
-    draft = await state.get_data()
+    draft: dict[str, Any] = await state.get_data() if state is not None else {}
     if draft.get("opp_id") != opp_id:
-        await _safe_answer_callback(
-            callback,
-            "Draft session expired. Tap Preview again.",
-            show_alert=True,
-            bot=bot,
-        )
-        await _reply_callback(
-            callback,
-            f"⚠️ Draft session expired for Opportunity #{opp_id}. "
-            "Tap [👁️ معاينة وتعديل قبل النشر] again.",
-            bot=bot,
-        )
-        return None
+        sf = resolve_session_factory(session_factory)
+        async with sf() as session:
+            db_draft = await _load_publish_draft(session, opp_id)
+        if db_draft is not None:
+            draft = db_draft
+            if state is not None:
+                await state.update_data(**db_draft)
+        elif state is None:
+            return {"opp_id": opp_id}
+        else:
+            await _safe_answer_callback(
+                callback,
+                "Draft session expired. Tap Preview again.",
+                show_alert=True,
+                bot=bot,
+            )
+            await _reply_callback(
+                callback,
+                f"⚠️ Draft session expired for Opportunity #{opp_id}. "
+                "Tap [👁️ معاينة وتعديل قبل النشر] again.",
+                bot=bot,
+            )
+            return None
     return draft
 
 
@@ -1241,15 +1452,20 @@ async def cb_draft_edit_price(
 ) -> None:
     """Handle [💰 تعديل السعر] (draft_edit_price:{opp_id})."""
     opp_id = _parse_opp_id_from_callback(callback.data, "draft_edit_price:")
-    draft = await _load_active_draft_for_opp(callback, state, opp_id, bot=bot)
+    draft = await _load_active_draft_for_opp(
+        callback, state, opp_id, bot=bot, session_factory=session_factory
+    )
     if draft is None:
         return
     assert opp_id is not None
 
     sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(callback)
     async with sf() as session:
         opp = await session.get(MarketOpportunity, opp_id)
         game = await session.get(XboxGame, opp.xbox_product_id) if opp is not None else None
+        if opp is not None and game is not None:
+            await _save_admin_draft_edit(session, actor_uid, opp_id, "draft_edit_price")
 
     if opp is None or game is None:
         if state is not None:
@@ -1288,34 +1504,60 @@ async def cb_draft_edit_price(
 
 async def _update_draft_and_reshow_preview(
     message: Message,
-    state: FSMContext,
+    state: Optional[FSMContext],
     session_factory: Optional[SessionFactory],
     updates: dict[str, Any],
 ) -> None:
-    """Persist draft edits in FSM, return to reviewing state, and re-send Draft Preview."""
-    draft = await state.get_data()
+    """Persist draft edits in DB & FSM, clear edit intent, and re-send Draft Preview."""
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(message)
+    draft: dict[str, Any] = await state.get_data() if state is not None else {}
     opp_id = draft.get("opp_id")
+
     if not isinstance(opp_id, int):
-        await state.clear()
+        async with sf() as session:
+            edit_intent = await _load_admin_draft_edit(session, actor_uid)
+            if edit_intent is not None and isinstance(edit_intent.get("opp_id"), int):
+                opp_id = int(edit_intent["opp_id"])
+                db_draft = await _load_publish_draft(session, opp_id)
+                if db_draft is not None:
+                    draft = db_draft
+
+    if not isinstance(opp_id, int):
+        if state is not None:
+            await state.clear()
         await message.answer("❌ Draft session expired. Tap Preview again.")
         return
 
-    sf = resolve_session_factory(session_factory)
     async with sf() as session:
         opp = await session.get(MarketOpportunity, opp_id)
         game = await session.get(XboxGame, opp.xbox_product_id) if opp is not None else None
+        if opp is None or game is None:
+            await _delete_setting(session, f"{PUBLISH_DRAFT_PREFIX}{opp_id}")
+            if actor_uid is not None:
+                await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
+            if state is not None:
+                await state.clear()
+            await message.answer(f"❌ Opportunity #{opp_id} no longer exists.")
+            return
 
-    if opp is None or game is None:
-        await state.clear()
-        await message.answer(f"❌ Opportunity #{opp_id} no longer exists.")
-        return
+        db_draft = await _load_publish_draft(session, opp_id)
+        if db_draft is not None:
+            merged_draft = dict(db_draft)
+            merged_draft.update(draft)
+        else:
+            merged_draft = dict(draft)
+        if updates:
+            merged_draft.update(updates)
+        await _save_publish_draft(session, opp_id, merged_draft)
+        if actor_uid is not None:
+            await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
 
-    if updates:
-        await state.update_data(**updates)
-    await state.set_state(DealDraftStates.reviewing)
-    updated_draft = await state.get_data()
+    if state is not None:
+        await state.update_data(**merged_draft)
+        await state.set_state(DealDraftStates.reviewing)
 
-    preview_text = _format_draft_preview_text(opp=opp, game=game, draft_data=updated_draft)
+    preview_text = _format_draft_preview_text(opp=opp, game=game, draft_data=merged_draft)
     await _answer_or_send_text(
         message,
         preview_text,
@@ -1378,13 +1620,21 @@ async def cb_draft_edit_title(
     callback: CallbackQuery,
     state: Optional[FSMContext] = None,
     bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
 ) -> None:
     """Handle [📝 تعديل العنوان] (draft_edit_title:{opp_id})."""
     opp_id = _parse_opp_id_from_callback(callback.data, "draft_edit_title:")
-    draft = await _load_active_draft_for_opp(callback, state, opp_id, bot=bot)
+    draft = await _load_active_draft_for_opp(
+        callback, state, opp_id, bot=bot, session_factory=session_factory
+    )
     if draft is None:
         return
     assert opp_id is not None
+
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(callback)
+    async with sf() as session:
+        await _save_admin_draft_edit(session, actor_uid, opp_id, "draft_edit_title")
 
     if state is not None:
         await state.set_state(DealDraftStates.waiting_for_title)
@@ -1406,7 +1656,7 @@ async def fsm_draft_title_input(
     state: FSMContext,
     session_factory: Optional[SessionFactory] = None,
 ) -> None:
-    """Update draft EN/RU title in FSM and re-show Draft Preview."""
+    """Update draft EN/RU title in FSM/DB and re-show Draft Preview."""
     await _handle_bilingual_draft_input(
         message,
         state,
@@ -1421,13 +1671,21 @@ async def cb_draft_edit_desc(
     callback: CallbackQuery,
     state: Optional[FSMContext] = None,
     bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
 ) -> None:
     """Handle [📄 تعديل الوصف] (draft_edit_desc:{opp_id})."""
     opp_id = _parse_opp_id_from_callback(callback.data, "draft_edit_desc:")
-    draft = await _load_active_draft_for_opp(callback, state, opp_id, bot=bot)
+    draft = await _load_active_draft_for_opp(
+        callback, state, opp_id, bot=bot, session_factory=session_factory
+    )
     if draft is None:
         return
     assert opp_id is not None
+
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(callback)
+    async with sf() as session:
+        await _save_admin_draft_edit(session, actor_uid, opp_id, "draft_edit_desc")
 
     if state is not None:
         await state.set_state(DealDraftStates.waiting_for_description)
@@ -1447,7 +1705,7 @@ async def fsm_draft_desc_input(
     state: FSMContext,
     session_factory: Optional[SessionFactory] = None,
 ) -> None:
-    """Update draft EN/RU description in FSM and re-show Draft Preview."""
+    """Update draft EN/RU description in FSM/DB and re-show Draft Preview."""
     await _handle_bilingual_draft_input(
         message,
         state,
@@ -1458,12 +1716,59 @@ async def fsm_draft_desc_input(
     )
 
 
+async def fsm_draft_edit_fallback(
+    message: Message,
+    state: FSMContext,
+    session_factory: Optional[SessionFactory] = None,
+) -> Any:
+    """Recover draft edit input from DB SystemSetting when MemoryStorage reset across serverless cold start."""
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(message)
+    async with sf() as session:
+        edit_intent = await _load_admin_draft_edit(session, actor_uid)
+        if edit_intent is None:
+            return UNHANDLED
+        action = str(edit_intent.get("action") or "")
+        opp_id = edit_intent.get("opp_id")
+        db_draft = (
+            await _load_publish_draft(session, int(opp_id))
+            if isinstance(opp_id, int) and opp_id > 0
+            else None
+        )
+
+    if db_draft is not None and state is not None:
+        await state.update_data(**db_draft)
+    elif state is not None and isinstance(opp_id, int) and opp_id > 0:
+        await state.update_data(opp_id=opp_id)
+
+    if action == "draft_edit_price":
+        await fsm_draft_price_input(message, state, session_factory=session_factory)
+        return None
+    if action == "draft_edit_title":
+        await fsm_draft_title_input(message, state, session_factory=session_factory)
+        return None
+    if action == "draft_edit_desc":
+        await fsm_draft_desc_input(message, state, session_factory=session_factory)
+        return None
+    return UNHANDLED
+
+
 async def cb_draft_cancel(
     callback: CallbackQuery,
     state: Optional[FSMContext] = None,
     bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
 ) -> None:
     """Handle [❌ إلغاء] (draft_cancel:{opp_id}) without altering DB opportunity status."""
+    opp_id = _parse_opp_id_from_callback(callback.data, "draft_cancel:")
+    actor_uid = _extract_actor_uid(callback)
+    sf = resolve_session_factory(session_factory)
+    async with sf() as session:
+        if opp_id is not None:
+            await _delete_setting(session, f"{PUBLISH_DRAFT_PREFIX}{opp_id}")
+        if actor_uid is not None:
+            await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
+
     if state is not None:
         await state.clear()
     await _safe_answer_callback(callback, "Draft cancelled.", bot=bot)
@@ -1933,6 +2238,11 @@ def build_deal_cards_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(
         fsm_draft_desc_input,
         StateFilter(DealDraftStates.waiting_for_description),
+        non_cmd,
+    )
+    router.message.register(
+        fsm_draft_edit_fallback,
+        StateFilter(None),
         non_cmd,
     )
 
