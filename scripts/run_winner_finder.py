@@ -56,7 +56,7 @@ from src.modules.winner_finder.engine import WinnerFinderEngine
 from src.modules.winner_finder.evidence_card import format_evidence_card, send_evidence_card
 from src.modules.winner_finder.schemas import WinnerFinderReport
 
-DEFAULT_MAX_CANDIDATES = 40
+DEFAULT_MAX_CANDIDATES = int(settings.WINNER_DEFAULT_MAX_CANDIDATES)
 DEFAULT_OUTPUT_JSON = "reports/winner_finder_latest.json"
 
 
@@ -90,6 +90,8 @@ def format_cli_report_summary(report: WinnerFinderReport) -> str:
         f"  Source A (Popular Cataloguer): {ds.source_a_popular_items} items",
         f"  Source B (Seed + Auto Spy): {ds.source_b_seed_sellers_queried} seed(s) + "
         f"{ds.source_b_auto_sellers_discovered} auto-discovered seller(s) -> {ds.source_b_seller_items} items",
+        f"  Source D (Xbox US Deals Cross-Feed): {ds.source_d_xbox_deals} items | "
+        f"Store-owned excluded: {ds.store_owned_excluded_count}",
         f"  Pre-cluster noise filtered: {ds.noise_filtered_pre_cluster} | Clusters formed: {ds.clusters_formed}",
         f"  Xbox US matched (giftable): {ds.xbox_matched_giftable}/{ds.clusters_evaluated} "
         f"(unmatched/non-giftable: {ds.xbox_unmatched_or_nongiftable})",

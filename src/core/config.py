@@ -132,6 +132,10 @@ class Settings(BaseSettings):
     WINNER_SEED_SELLERS: str = (
         "NeMeNi,LMAO_94,FreshKeys,Gamesfor_Xbox,ossis,xboxigri,GamesSales,GamingParadise"
     )
+    WINNER_DEFAULT_MAX_CANDIDATES: int = 100
+    WINNER_CATALOGUER_PAGES: int = 6
+    WINNER_SELLER_SPY_LIMIT: int = 15
+    WINNER_SELLER_ROWS_LIMIT: int = 200
 
     # ------------------------------------------------------------------ #
     #  Logging                                                             #

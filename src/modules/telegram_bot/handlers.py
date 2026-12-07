@@ -63,17 +63,20 @@ from src.modules.market_scanner._editions import extract_edition
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import (
     LISTING_FLOOR_PREFIX,
+    REPRICE_PAUSED_PREFIX,
     RepricerService,
     build_reprice_alert_keyboard,
     calculate_breakeven_sell_price,
     dump_competitor_id_list,
     format_reprice_summary,
+    is_reprice_paused_value,
     listing_floor_key,
     parse_competitor_id_list,
     parse_listing_floor,
     parse_plati_comp_cache,
     plati_comp_cache_key,
     record_repricer_audit,
+    reprice_paused_key,
     save_plati_comp_cache,
     save_reprice_signatures,
 )
@@ -599,6 +602,8 @@ async def cmd_start_or_help(
         f"• /unignore <id...> — Remove listing ID(s) from /auto_sync ignore list | إزالة من التجاهل\n"
         f"• /ignore_partner <id...> — Bulk-ignore partner listings & pause tracking | تجاهل إعلانات الشريك\n"
         f"• /reprice — Run competitive auto-repricer now | تحديث الأسعار الآن\n"
+        f"• /reprice_off <pid> — Pause auto-repricer for a listing (keep fulfillment active) | إيقاف التسعير الآلي\n"
+        f"• /reprice_on <pid> — Resume auto-repricer for a listing | استئناف التسعير الآلي\n"
         f"• /panic_stop [reason] — Halt operations & pause active listings | إيقاف طارئ\n"
         f"• /resume — Clear PANIC_STOP (does not re-enable old listings) | استئناف التشغيل\n"
         f"• /cancel — Cancel active /add_acc wizard | إلغاء الإدخال الحالي"
@@ -2435,23 +2440,34 @@ async def cmd_listings(
             or 0
         )
         custom_floors: dict[int, Decimal] = {}
+        paused_repricer_pids: set[int] = set()
         if active_rows:
             floor_keys = [
                 listing_floor_key(listing.digiseller_product_id)
                 for listing, _, _ in active_rows
             ]
-            floor_rows = (
+            pause_keys = [
+                reprice_paused_key(listing.digiseller_product_id)
+                for listing, _, _ in active_rows
+            ]
+            setting_rows = (
                 await session.scalars(
-                    select(SystemSetting).where(SystemSetting.key.in_(floor_keys))
+                    select(SystemSetting).where(
+                        SystemSetting.key.in_([*floor_keys, *pause_keys])
+                    )
                 )
             ).all()
-            for row in floor_rows:
+            for row in setting_rows:
                 if row.key.startswith(LISTING_FLOOR_PREFIX):
                     raw_pid = row.key[len(LISTING_FLOOR_PREFIX) :]
                     if raw_pid.isdigit():
                         parsed_floor = parse_listing_floor(row.value)
                         if parsed_floor is not None:
                             custom_floors[int(raw_pid)] = parsed_floor
+                elif row.key.startswith(REPRICE_PAUSED_PREFIX):
+                    raw_pid = row.key[len(REPRICE_PAUSED_PREFIX) :]
+                    if raw_pid.isdigit() and is_reprice_paused_value(row.value):
+                        paused_repricer_pids.add(int(raw_pid))
 
     if not active_rows:
         await message.answer(
@@ -2523,6 +2539,8 @@ async def cmd_listings(
             mode_badge = f"[STOCKED {qty_label}@{xbox_cost:.2f}]"
         else:
             mode_badge = "[ON-DEMAND]"
+        if listing.digiseller_product_id in paused_repricer_pids:
+            mode_badge = f"{mode_badge} [REPRICER PAUSED]"
 
         pinned_cnt = len(parse_competitor_id_list(listing.pinned_competitor_ids))
         excl_cnt = len(parse_competitor_id_list(listing.excluded_competitor_ids))
@@ -3019,6 +3037,91 @@ async def cmd_reprice(
         )
         return
     await message.answer(summary, reply_markup=markup)
+
+
+async def _toggle_listing_repricer(
+    message: Message,
+    command: Optional[CommandObject],
+    *,
+    pause: bool,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Shared handler for /reprice_off <pid> and /reprice_on <pid>."""
+    cmd_name = "reprice_off" if pause else "reprice_on"
+    raw_args = _extract_command_args(message, command)
+    tokens = [tok.strip().lstrip("#") for tok in raw_args.split() if tok.strip()]
+    if not tokens or any(not tok.isdigit() or int(tok) <= 0 for tok in tokens):
+        await message.answer(
+            f"❌ Usage: /{cmd_name} <digiseller_pid>\nExample: /{cmd_name} 6420751"
+        )
+        return
+
+    pids = list(dict.fromkeys(int(tok) for tok in tokens))
+    sf = _resolve_session_factory(session_factory)
+    details: list[str] = []
+
+    async with sf() as session:
+        for pid in pids:
+            await upsert_system_setting(
+                session, reprice_paused_key(pid), "true" if pause else "false"
+            )
+            await record_repricer_audit(
+                session,
+                pid,
+                cmd_name,
+                {"paused": pause},
+            )
+            listing = await session.scalar(
+                select(DigisellerListing).where(
+                    DigisellerListing.digiseller_product_id == pid
+                )
+            )
+            if listing is None:
+                details.append(f"• #{pid} (not yet linked in DB; flag saved)")
+            else:
+                game = await session.get(XboxGame, listing.xbox_product_id)
+                title = game.title if game is not None else listing.xbox_product_id
+                details.append(
+                    f"• #{pid} | {title} (listing active={listing.is_active}, mode={listing.fulfillment_mode})"
+                )
+        await session.flush()
+
+    joined = "\n".join(details)
+    if pause:
+        await message.answer(
+            f"⏸️ Auto-Repricer PAUSED | تم إيقاف التسعير الآلي\n\n"
+            f"{joined}\n\n"
+            "✅ Auto-Repricer will skip updating price (external sniper / manual pricing protected).\n"
+            "⚡ Order Fulfillment Cards remain ACTIVE for incoming sales."
+        )
+    else:
+        await message.answer(
+            f"▶️ Auto-Repricer RESUMED | تم استئناف التسعير الآلي\n\n"
+            f"{joined}\n\n"
+            "✅ Listing is back under competitive Auto-Repricer control."
+        )
+
+
+async def cmd_reprice_off(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/reprice_off <digiseller_pid>: pause repricing for a listing while keeping sales fulfillment active."""
+    await _toggle_listing_repricer(
+        message, command, pause=True, session_factory=session_factory
+    )
+
+
+async def cmd_reprice_on(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """/reprice_on <digiseller_pid>: resume auto-repricer for a listing."""
+    await _toggle_listing_repricer(
+        message, command, pause=False, session_factory=session_factory
+    )
 
 
 def _extract_command_args(message: Message, command: Optional[CommandObject]) -> str:
@@ -5563,6 +5666,8 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_sync_listings, Command("sync_listings"))
     router.message.register(cmd_link, Command("link"))
     router.message.register(cmd_reprice, Command("reprice"))
+    router.message.register(cmd_reprice_off, Command("reprice_off"))
+    router.message.register(cmd_reprice_on, Command("reprice_on"))
     router.message.register(cmd_panic_stop, Command("panic_stop"))
     router.message.register(cmd_resume, Command("resume"))
 

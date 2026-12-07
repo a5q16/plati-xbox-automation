@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+import inspect
 import json
 import math
 from typing import Any, Optional, Sequence
@@ -53,6 +54,10 @@ from src.modules.market_scanner.scanner_service import (
     compute_effective_funding_rate,
     is_panic_stopped,
     upsert_xbox_games,
+)
+from src.modules.market_scanner.store_inventory import (
+    StoreOwnedIndex,
+    load_live_store_owned_index,
 )
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 from src.modules.winner_finder.classifier import (
@@ -314,6 +319,7 @@ class WinnerFinderEngine:
         *,
         discovery: Optional[PlatiFirstDiscovery] = None,
         classifier: Optional[FourLayerClassifier] = None,
+        digiseller_client: Optional[Any] = None,
         use_llm: bool = True,
         undercut_usd: Decimal = DEFAULT_WINNER_UNDERCUT_USD,
         reviews_probe_top_n: int = 3,
@@ -328,6 +334,7 @@ class WinnerFinderEngine:
             timeout_s=12.0,
         )
         self._discovery = discovery or PlatiFirstDiscovery(httpx_client)
+        self._digiseller_client = digiseller_client
         if classifier is not None:
             self._classifier = classifier
         else:
@@ -347,6 +354,7 @@ class WinnerFinderEngine:
         pending_opp_by_pid: dict[str, MarketOpportunity],
         review_cache: dict[tuple[int, int], tuple[int, Optional[datetime]]],
         now_utc: datetime,
+        store_index: Optional[StoreOwnedIndex] = None,
     ) -> Optional[WinnerCandidateEvaluation]:
         game = cluster.xbox_game
         if game is None:
@@ -385,10 +393,17 @@ class WinnerFinderEngine:
 
         verified_raw.sort(key=lambda item: (item.price_usd, -max(0, item.sales_count)))
 
-        # Gate checks for DB exclusion (Gate 5)
+        # Gate checks for DB + live storefront exclusion (Gate 5)
         db_skip_reason: Optional[str] = None
         if game.product_id in active_listing_pids:
             db_skip_reason = "already_listed_in_digiseller"
+        elif store_index is not None and store_index.is_game_owned(
+            xbox_product_id=game.product_id,
+            title=game.title,
+            edition=target_edition,
+            competitor_pids=[item.product_id for item in cluster.competitor_listings],
+        ):
+            db_skip_reason = "already_in_live_store"
         elif game.product_id in skip_opp_pids:
             db_skip_reason = "ignored_or_already_approved_or_published"
 
@@ -641,8 +656,10 @@ class WinnerFinderEngine:
         self,
         session: Optional[AsyncSession],
         *,
-        max_candidates: int = 40,
+        max_candidates: Optional[int] = None,
         seed_sellers: Optional[Sequence[str]] = None,
+        digiseller_client: Optional[Any] = None,
+        fetch_live_store: bool = True,
         now: Optional[datetime] = None,
     ) -> WinnerFinderReport:
         """
@@ -651,6 +668,14 @@ class WinnerFinderEngine:
         """
         started_at = _ensure_utc(now) or datetime.now(tz=timezone.utc)
         db_dialect = _detect_db_dialect(settings.DATABASE_URL)
+        resolved_max_candidates = max(
+            1,
+            int(
+                max_candidates
+                if max_candidates is not None
+                else settings.WINNER_DEFAULT_MAX_CANDIDATES
+            ),
+        )
 
         if session is not None and await is_panic_stopped(session):
             logger.warning("PANIC_STOP is active — aborting Winner Finder run")
@@ -664,14 +689,35 @@ class WinnerFinderEngine:
                 database_dialect=db_dialect,
             )
 
-        clusters, discovery_stats = await self._discovery.discover_candidates(
-            session=session,
-            max_candidates=max_candidates,
-            seed_sellers=seed_sellers,
+        resolved_digi = digiseller_client if digiseller_client is not None else self._digiseller_client
+        store_index = await load_live_store_owned_index(
+            session,
+            http_client=self._http if fetch_live_store else None,
+            digiseller_client=resolved_digi if fetch_live_store else None,
+            allow_mock_http=True,
         )
 
+        disc_kwargs: dict[str, Any] = {
+            "session": session,
+            "max_candidates": resolved_max_candidates,
+            "seed_sellers": seed_sellers,
+        }
+        try:
+            sig = inspect.signature(self._discovery.discover_candidates)
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_kwargs or "excluded_xbox_pids" in sig.parameters:
+                disc_kwargs["excluded_xbox_pids"] = set(store_index.active_xbox_pids)
+            if accepts_kwargs or "owned_store_title_keys" in sig.parameters:
+                disc_kwargs["owned_store_title_keys"] = set(store_index.owned_title_keys)
+        except (TypeError, ValueError):
+            pass
+
+        clusters, discovery_stats = await self._discovery.discover_candidates(**disc_kwargs)
+
         accounts: list[MSAccount] = []
-        active_listing_pids: set[str] = set()
+        active_listing_pids: set[str] = set(store_index.active_xbox_pids)
         skip_opp_pids: set[str] = set()
         pending_opp_by_pid: dict[str, MarketOpportunity] = {}
 
@@ -687,7 +733,7 @@ class WinnerFinderEngine:
                 c.xbox_game.product_id for c in clusters if c.xbox_game is not None
             ]
             if matched_pids:
-                active_listing_pids = set(
+                active_listing_pids |= set(
                     (
                         await session.scalars(
                             select(DigisellerListing.xbox_product_id).where(
@@ -727,6 +773,7 @@ class WinnerFinderEngine:
         rejection_counts: dict[str, int] = {}
         llm_calls_total = 0
 
+        gate5_store_owned_excluded = 0
         for cluster in clusters:
             if cluster.xbox_game is None:
                 continue
@@ -740,6 +787,7 @@ class WinnerFinderEngine:
                     pending_opp_by_pid=pending_opp_by_pid,
                     review_cache=review_cache,
                     now_utc=started_at,
+                    store_index=store_index,
                 )
             except Exception as exc:
                 logger.exception(
@@ -752,6 +800,8 @@ class WinnerFinderEngine:
 
             if ev is None:
                 continue
+            if ev.gate_failure_reason == "gate5_already_in_live_store":
+                gate5_store_owned_excluded += 1
 
             total_classified += len(ev.all_verdicts)
             total_rejected_comps += len(ev.rejected_verdicts)
@@ -764,6 +814,9 @@ class WinnerFinderEngine:
                 raw_winners.append(ev)
             else:
                 rejected_candidates.append(ev)
+
+        if gate5_store_owned_excluded > 0:
+            discovery_stats.store_owned_excluded_count += gate5_store_owned_excluded
 
         if session is not None:
             await session.commit()
@@ -795,15 +848,17 @@ async def run_winner_finder(
     session: Optional[AsyncSession],
     httpx_client: httpx.AsyncClient,
     *,
-    max_candidates: int = 40,
+    max_candidates: Optional[int] = None,
     use_llm: bool = True,
     undercut_usd: Decimal = DEFAULT_WINNER_UNDERCUT_USD,
     seed_sellers: Optional[Sequence[str]] = None,
+    digiseller_client: Optional[Any] = None,
     now: Optional[datetime] = None,
 ) -> WinnerFinderReport:
     """Convenience entrypoint running ``WinnerFinderEngine`` end-to-end."""
     engine = WinnerFinderEngine(
         httpx_client,
+        digiseller_client=digiseller_client,
         use_llm=use_llm,
         undercut_usd=undercut_usd,
     )
@@ -811,5 +866,6 @@ async def run_winner_finder(
         session,
         max_candidates=max_candidates,
         seed_sellers=seed_sellers,
+        digiseller_client=digiseller_client,
         now=now,
     )

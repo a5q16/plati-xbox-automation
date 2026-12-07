@@ -472,3 +472,38 @@ class TestDigisellerClient:
             dry_res = await dry_client.create_activation_help_option(6420751, Decimal("2.00"))
             assert dry_res["dry_run"] is True
         assert seen_calls == []
+
+    @pytest.mark.asyncio
+    async def test_update_prices_bulk_and_edits_handle_non_json_http_200(self, monkeypatch):
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        price_responses = iter(
+            [
+                httpx.Response(200, text=""),
+                httpx.Response(200, text="<response><retval>0</retval></response>"),
+                httpx.Response(200, text="OK"),
+                httpx.Response(200, text="<response><retval>-1</retval><retdesc>Bad</retdesc></response>"),
+                httpx.Response(200, text="<html><body><h1>500 Error</h1></body></html>"),
+            ]
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-nonjson"})
+            if path in ("/api/product/edit/prices", "/api/product/edit/V2/status"):
+                return next(price_responses)
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+
+            await client.update_prices_bulk({6420751: Decimal("29.99")})
+            await client.update_prices_bulk({6420751: Decimal("30.99")})
+            await client.set_product_active(6420751, True)
+
+            with pytest.raises(DigisellerAPIError):
+                await client.update_prices_bulk({6420751: Decimal("31.99")})
+
+            with pytest.raises(DigisellerAPIError):
+                await client.update_prices_bulk({6420751: Decimal("32.99")})

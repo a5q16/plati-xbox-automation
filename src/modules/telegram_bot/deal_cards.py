@@ -7,6 +7,7 @@ Digiseller publishing / pause alert helpers for Module C (CONTRACTS.md §5 & §1
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
@@ -69,6 +70,106 @@ ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
 ADMIN_DRAFT_EDIT_TTL_SECONDS = 3600  # 1 hour
 PUBLISH_CREATED_PID_PREFIX = "PUBLISH_CREATED_PID:"
 _ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
+DIGISELLER_CREATE_INDEX_WAIT_SECONDS = 1.5
+DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS = 2.0
+
+
+def _is_product_not_found_error(exc: Exception) -> bool:
+    """Return True when Digiseller returns ``product-0`` / Product not found indexing lag."""
+    msg = str(exc or "").lower()
+    return (
+        "product-0" in msg
+        or "product not found" in msg
+        or "товар не найден" in msg
+    )
+
+
+async def _verify_digiseller_product_exists(client: Any, product_id: int) -> bool:
+    """
+    Verify a cached ``PUBLISH_CREATED_PID`` still exists on Digiseller before reusing it.
+    If neither lookup method returns an explicit dict response or raises (e.g. unconfigured
+    test mocks), treat as unprobed and return True so idempotent retries reuse the ID.
+    """
+    if product_id <= 0:
+        return False
+
+    saw_live_probe = False
+    get_data_fn = getattr(client, "get_product_data", None)
+    if callable(get_data_fn):
+        try:
+            maybe_data = get_data_fn(product_id)
+            if inspect.isawaitable(maybe_data):
+                payload = await maybe_data
+                if isinstance(payload, dict):
+                    saw_live_probe = True
+                    retval = payload.get("retval")
+                    prod = (
+                        payload.get("product")
+                        if isinstance(payload.get("product"), dict)
+                        else payload
+                    )
+                    has_info = isinstance(prod, dict) and bool(
+                        prod.get("name") or prod.get("title") or prod.get("id")
+                    )
+                    if (retval is None or str(retval) == "0") and has_info:
+                        return True
+        except Exception as exc:
+            saw_live_probe = True
+            logger.debug(
+                "Cached Digiseller product_id={} get_product_data probe failed: {}",
+                product_id,
+                exc,
+            )
+
+    get_bulk_fn = getattr(client, "get_bulk_products_info", None)
+    if callable(get_bulk_fn):
+        try:
+            maybe_bulk = get_bulk_fn([int(product_id)])
+            if inspect.isawaitable(maybe_bulk):
+                bulk_map = await maybe_bulk
+                if isinstance(bulk_map, dict):
+                    saw_live_probe = True
+                    return int(product_id) in bulk_map
+        except Exception as exc:
+            saw_live_probe = True
+            logger.debug(
+                "Cached Digiseller product_id={} get_bulk_products_info probe failed: {}",
+                product_id,
+                exc,
+            )
+            return False
+
+    return not saw_live_probe
+
+
+async def _call_with_product0_retry(
+    action_name: str,
+    fn: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Invoke a Digiseller follow-up call, retrying once after 2.0s on ``product-0`` lag."""
+    try:
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+    except PanicStopError:
+        raise
+    except Exception as exc:
+        if not _is_product_not_found_error(exc):
+            raise
+        logger.warning(
+            "{} hit Digiseller product-0 / indexing lag ({}); retrying once after {:.1f}s...",
+            action_name,
+            exc,
+            DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS,
+        )
+        await asyncio.sleep(DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS)
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
 
 
 def _resolve_portal_url() -> str:
@@ -783,13 +884,26 @@ async def publish_opportunity_listing(
             if cand_pid > 0:
                 reused_product_id = cand_pid
 
+    delivery_form_warning: Optional[str] = None
     option_warning: Optional[str] = None
     try:
         async with resolve_digiseller_client(digiseller_client, session_factory) as client:
             if reused_product_id is not None:
+                exists = await _verify_digiseller_product_exists(client, reused_product_id)
+                if not exists:
+                    logger.warning(
+                        "Cached PUBLISH_CREATED_PID product_id={} no longer exists on Digiseller for opp #{}; clearing and creating fresh listing.",
+                        reused_product_id,
+                        opp_id,
+                    )
+                    async with session_factory() as session:
+                        await _delete_setting(session, created_pid_key)
+                    reused_product_id = None
+
+            if reused_product_id is not None:
                 product_id = reused_product_id
                 logger.info(
-                    "Reusing previously created Digiseller product_id={} for opp #{}",
+                    "Reusing verified Digiseller product_id={} for opp #{}",
                     product_id,
                     opp_id,
                 )
@@ -811,14 +925,40 @@ async def publish_opportunity_listing(
                             session.add(SystemSetting(key=created_pid_key, value=str(product_id)))
                         else:
                             pid_row.value = str(product_id)
+                    if DIGISELLER_CREATE_INDEX_WAIT_SECONDS > 0:
+                        await asyncio.sleep(DIGISELLER_CREATE_INDEX_WAIT_SECONDS)
 
-            await client.configure_delivery_form(
+            try:
+                await _call_with_product0_retry(
+                    "configure_delivery_form",
+                    client.configure_delivery_form,
+                    product_id,
+                    delivery_form_url,
+                    auto_redirect=True,
+                )
+            except PanicStopError:
+                raise
+            except Exception as df_exc:
+                logger.warning(
+                    "Non-fatal configure_delivery_form failure for opp #{} product_id={}: {}",
+                    opp_id,
+                    product_id,
+                    df_exc,
+                )
+                delivery_form_warning = (
+                    "⚠️ Delivery form webhook skipped (non-fatal; orders dispatch directly via Telegram + chat): "
+                    f"{df_exc}"
+                )
+
+            await _call_with_product0_retry(
+                "set_code_count",
+                client.set_code_count,
                 product_id,
-                delivery_form_url,
-                auto_redirect=True,
+                -1,
             )
-            await client.set_code_count(product_id, -1)
-            await client.upload_preview_image(
+            await _call_with_product0_retry(
+                "upload_preview_image",
+                client.upload_preview_image,
                 product_id,
                 image_bytes=cover_bytes,
                 filename="cover.png",
@@ -828,9 +968,14 @@ async def publish_opportunity_listing(
             opt_fn = getattr(client, "create_activation_help_option", None)
             if callable(opt_fn):
                 try:
-                    maybe_opt = opt_fn(product_id, extra_price_usd=Decimal("2.00"))
-                    if inspect.isawaitable(maybe_opt):
-                        await maybe_opt
+                    await _call_with_product0_retry(
+                        "create_activation_help_option",
+                        opt_fn,
+                        product_id,
+                        extra_price_usd=Decimal("2.00"),
+                    )
+                except PanicStopError:
+                    raise
                 except Exception as opt_exc:
                     logger.warning(
                         "Non-fatal create_activation_help_option failure for opp #{} product_id={}: {}",
@@ -900,13 +1045,14 @@ async def publish_opportunity_listing(
             portal_url=delivery_form_url,
             category_id=category_id,
         )
-        if option_warning:
-            summary = f"{option_warning}\n\n{summary}"
+        nonfatal_notes = [w for w in (delivery_form_warning, option_warning) if w]
+        if nonfatal_notes:
+            summary = "\n".join(nonfatal_notes) + f"\n\n{summary}"
         return True, summary
 
     plati_url = build_plati_item_url(stored_product_id)
     portal_warn = _portal_example_warning(portal_url)
-    warnings = [w for w in (portal_warn, option_warning) if w]
+    warnings = [w for w in (portal_warn, delivery_form_warning, option_warning) if w]
     warn_block = ("\n".join(warnings) + "\n\n") if warnings else ""
     return (
         True,

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 import html
+import inspect
 import re
 from typing import Any, Optional, Sequence
 import xml.etree.ElementTree as ET
@@ -41,7 +42,6 @@ from src.modules.market_scanner._editions import (
     editions_match,
     extract_edition,
     normalize_title_punctuation,
-    strip_edition_markers,
 )
 from src.modules.market_scanner._http import RateLimitedHttpClient
 from src.modules.market_scanner.plati_analyzer import (
@@ -49,18 +49,29 @@ from src.modules.market_scanner.plati_analyzer import (
     XBOX_PLATFORM_ATTRIBUTE,
     PlatiAnalyzer,
     _COLLECTION_OR_BUNDLE_RE,
-    _DIGIT_TO_ROMAN,
     _DLC_OR_SUB_RE,
     _NEGATED_PLATFORM_RE,
     _OTHER_PLATFORM_TITLE_RE,
-    _ROMAN_TO_DIGIT,
     _XBOX_PLATFORM_RE,
     _extract_price_usd,
-    _normalize_match_numbers,
     _strip_html,
     _to_decimal_2dp,
     _to_int,
     parse_product_data_payload,
+)
+from src.modules.market_scanner.store_inventory import (
+    _ALNUM_SPLIT_RE,
+    _DIGIT_TO_ROMAN,
+    _EMOJI_SYMBOL_RE,
+    _PAREN_NUMBER_ONLY_RE,
+    _PRE_CLUSTER_NOISE_PHRASES_RE,
+    _ROMAN_TO_DIGIT,
+    _STOPWORDS,
+    _TOKEN_RE,
+    _TRAILING_ALIAS_NOISE_RE,
+    canonical_store_key,
+    normalize_canonical_cluster_key,
+    _normalize_match_numbers,
 )
 from src.modules.market_scanner.xbox_catalog import (
     XboxCatalogClient,
@@ -101,24 +112,7 @@ _NON_GAME_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_TRAILING_ALIAS_NOISE_RE = re.compile(
-    r"(?:\s*[-–—/|:]?\s*(?:gta\s*(?:6|vi|5|v)|rdr\s*2)\s*(?:6|vi|5|v)?)+$",
-    re.IGNORECASE,
-)
-_PRE_CLUSTER_NOISE_PHRASES_RE = re.compile(
-    r"(?:"
-    r"\bselect\s+(?:an?\s+)?edition\b|\bвыбор\w*\s+издани\w*\b|"
-    r"\ball\s+regions?\b|\bregion\s+free\b|\bglobal\b|\bkey\s+in\b|\bkey\s+immediately\b|"
-    r"\binstant\b|\bauto\s*delivery\b|\bавтодоставка\b|\bавтовыдача\b|"
-    r"\+\s*gift\b|\+\s*подарок\b|\bfor\s+your\s+account\b"
-    r")",
-    re.IGNORECASE,
-)
-_PAREN_NUMBER_ONLY_RE = re.compile(r"[\(\[]\s*\d+\s*[\)\]]")
-_EMOJI_SYMBOL_RE = re.compile(r"[^\w\s:'\-&.,!?/()\[\]]+", re.UNICODE)
-_ALNUM_SPLIT_RE = re.compile(r"([a-z])(\d)", re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
-_STOPWORDS = frozenset({"the", "a", "an", "of", "and", "or", "for", "in", "on", "to", "with"})
+_STOPWORDS_COMPAT = _STOPWORDS
 
 
 def _expand_query_tokens(text: str) -> set[str]:
@@ -127,7 +121,7 @@ def _expand_query_tokens(text: str) -> set[str]:
     raw_tokens = _TOKEN_RE.findall(cleaned)
     tokens: set[str] = set()
     for tok in raw_tokens:
-        if tok in _STOPWORDS:
+        if tok in _STOPWORDS_COMPAT:
             continue
         tokens.add(tok)
         if tok in _ROMAN_TO_DIGIT:
@@ -146,6 +140,8 @@ def _shares_game_tokens(xbox_title: str, candidate_title: str) -> bool:
     Loose same-game gate keeping accounts, bots, activations, and DLCs for the target
     game in play for 4-layer classification while filtering completely unrelated games.
     """
+    from src.modules.market_scanner._editions import strip_edition_markers
+
     target_base = strip_edition_markers(_clean_autosuggest_query(xbox_title)) or xbox_title
     target_toks = _expand_query_tokens(target_base)
     if not target_toks:
@@ -189,69 +185,6 @@ def _is_precluster_xbox_game_candidate(title: str, alt_titles: Sequence[str] = (
         if _DLC_OR_SUB_RE.search(t):
             return False
     return True
-
-
-def normalize_canonical_cluster_key(
-    title: str,
-    alt_titles: Sequence[str] = (),
-) -> tuple[str, str, str]:
-    """
-    Normalize a raw Plati listing title into ``(cluster_key, canonical_title, edition)``
-    so listings like ``"GTA VI - GTA 6 Ultimate Edition XBOX KEY"`` and
-    ``"Grand Theft Auto VI Ultimate Edition"`` collapse into one cluster.
-    """
-    # Prefer English alt_title when primary title is mostly Cyrillic
-    candidates = [t.strip() for t in (*alt_titles, title) if t and t.strip()]
-    chosen = title.strip()
-    for cand in candidates:
-        latin_count = sum(1 for ch in cand if "a" <= ch.lower() <= "z")
-        cyr_count = sum(1 for ch in cand if "\u0400" <= ch <= "\u04ff")
-        if latin_count >= cyr_count:
-            chosen = cand
-            break
-
-    edition = extract_edition(chosen)
-    if edition == "Standard":
-        for cand in candidates:
-            ed_alt = extract_edition(cand)
-            if ed_alt != "Standard":
-                edition = ed_alt
-                break
-
-    cleaned = _EMOJI_SYMBOL_RE.sub(" ", chosen)
-    cleaned = _PAREN_NUMBER_ONLY_RE.sub(" ", cleaned)
-    cleaned = _PRE_CLUSTER_NOISE_PHRASES_RE.sub(" ", cleaned)
-    cleaned = _clean_autosuggest_query(cleaned)
-    base = strip_edition_markers(cleaned) or cleaned
-
-    # Canonicalize common franchise shorthands & remove redundant trailing shorthand aliases
-    base = re.sub(r"\bgta\s*(?:6|vi)\b", "Grand Theft Auto VI", base, flags=re.IGNORECASE)
-    base = re.sub(r"\bgta\s*(?:5|v)\b", "Grand Theft Auto V", base, flags=re.IGNORECASE)
-    base = re.sub(r"\brdr\s*2\b", "Red Dead Redemption 2", base, flags=re.IGNORECASE)
-    base = re.sub(
-        r"\b(grand\s+theft\s+auto\s+(?:vi|6|v|5))\b.*?\b(?:grand\s+theft\s+auto\s+(?:vi|6|v|5)|gta\s*(?:vi|6|v|5))\b.*$",
-        r"\1",
-        base,
-        flags=re.IGNORECASE,
-    )
-    base = _TRAILING_ALIAS_NOISE_RE.sub("", base).strip(" :-–—|/,&.+")
-    # Remove any leftover standalone Cyrillic marketing words if Latin base exists
-    if re.search(r"[A-Za-z]{2,}", base):
-        base = re.sub(r"[\u0400-\u04FF]+", " ", base)
-    base = re.sub(r"\s+", " ", base).strip(" :-–—|/,&.+")
-    if not base:
-        base = re.sub(r"\s+", " ", chosen).strip()
-
-    norm_cleaned = _ALNUM_SPLIT_RE.sub(r"\1 \2", _normalize_match_numbers(base).lower())
-    norm_toks = _TOKEN_RE.findall(norm_cleaned)
-    # Normalize trailing Roman numerals to Arabic in cluster_key only so VI == 6
-    key_toks = [
-        _ROMAN_TO_DIGIT.get(tok, tok) if tok in _ROMAN_TO_DIGIT else tok
-        for tok in norm_toks
-        if tok not in _STOPWORDS
-    ] or norm_toks
-    cluster_key = f"{' '.join(key_toks)}::{edition.lower()}"
-    return cluster_key, base, edition
 
 
 def _parse_cataloguer_popular_items(payload: Any) -> list[PlatiRawListing]:
@@ -492,10 +425,12 @@ class PlatiFirstDiscovery:
         *,
         xbox_catalog: Optional[XboxCatalogClient] = None,
         plati_analyzer: Optional[PlatiAnalyzer] = None,
-        popular_pages: int = 3,
+        popular_pages: Optional[int] = None,
         popular_page_size: int = 100,
-        seller_rows: int = 80,
-        max_auto_sellers: int = 6,
+        seller_rows: int = 100,
+        seller_pages: Optional[int] = None,
+        max_auto_sellers: Optional[int] = None,
+        max_total_sellers: Optional[int] = None,
         max_detail_fetches: int = 12,
         prehydrate_limit: int = 40,
         min_delay_s: float = 0.2,
@@ -528,16 +463,35 @@ class PlatiFirstDiscovery:
             max_retries=2,
             timeout_s=15.0,
         )
-        self._popular_pages = max(1, popular_pages)
+        cfg_pages = max(1, int(settings.WINNER_CATALOGUER_PAGES))
+        cfg_seller_limit = max(1, int(settings.WINNER_SELLER_SPY_LIMIT))
+        cfg_rows_limit = max(10, int(settings.WINNER_SELLER_ROWS_LIMIT))
+
+        self._popular_pages = max(1, popular_pages if popular_pages is not None else cfg_pages)
         self._popular_page_size = max(10, min(popular_page_size, 100))
         self._seller_rows = max(10, min(seller_rows, 100))
-        self._max_auto_sellers = max(0, max_auto_sellers)
+        self._seller_pages = max(
+            1,
+            seller_pages
+            if seller_pages is not None
+            else (cfg_rows_limit + self._seller_rows - 1) // self._seller_rows,
+        )
+        self._max_total_sellers = max(
+            1,
+            max_total_sellers if max_total_sellers is not None else cfg_seller_limit,
+        )
+        self._max_auto_sellers = max(
+            0,
+            max_auto_sellers
+            if max_auto_sellers is not None
+            else max(7, self._max_total_sellers - 8),
+        )
         self._max_detail_fetches = max(1, max_detail_fetches)
         self._prehydrate_limit = max(1, prehydrate_limit)
 
     async def fetch_popular_xbox_catalog(self) -> list[PlatiRawListing]:
         """
-        Source A: Query popularity-sorted Plati Xbox catalog (top 200-300 products) via
+        Source A: Query Plati Xbox catalog up to ``self._popular_pages`` pages (default 6 = 600 items) via
         ``GET https://api.digiseller.com/api/cataloguer/front/products``.
         """
         collected: dict[int, PlatiRawListing] = {}
@@ -583,26 +537,51 @@ class PlatiFirstDiscovery:
         source_tag: str = "seed_seller",
     ) -> tuple[Optional[int], str, list[PlatiRawListing]]:
         """
-        Source B helper: Fetch a seller's catalog via verified
-        ``POST https://plati.market/xml/seller_goods.asp``.
+        Source B helper: Fetch up to ``self._seller_pages * self._seller_rows`` (default 200)
+        products from a seller via ``POST https://plati.market/xml/seller_goods.asp``.
         """
-        xml_body = (
-            "<digiseller.request>"
-            f"<id_seller>{int(seller_id)}</id_seller>"
-            f"<rows>{self._seller_rows}</rows>"
-            "<page>1</page>"
-            "<currency>USD</currency>"
-            "</digiseller.request>"
-        )
-        try:
-            resp = await self._post_xml(PLATI_SELLER_GOODS_XML_URL, xml_body)
-        except httpx.HTTPError as exc:
-            logger.warning("Seller goods XML fetch failed for seller_id={}: {}", seller_id, exc)
-            return None, "", []
+        parsed_sid: Optional[int] = None
+        parsed_name = ""
+        all_rows: dict[int, PlatiRawListing] = {}
 
-        parsed_sid, parsed_name, rows = _parse_seller_goods_xml(resp.text)
-        tagged = [row.model_copy(update={"sources": [source_tag]}) for row in rows]
-        return parsed_sid, parsed_name, tagged
+        for page in range(1, self._seller_pages + 1):
+            xml_body = (
+                "<digiseller.request>"
+                f"<id_seller>{int(seller_id)}</id_seller>"
+                f"<rows>{self._seller_rows}</rows>"
+                f"<page>{page}</page>"
+                "<currency>USD</currency>"
+                "</digiseller.request>"
+            )
+            try:
+                resp = await self._post_xml(PLATI_SELLER_GOODS_XML_URL, xml_body)
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Seller goods XML fetch failed for seller_id={} page={}: {}",
+                    seller_id,
+                    page,
+                    exc,
+                )
+                break
+
+            pg_sid, pg_name, rows = _parse_seller_goods_xml(resp.text)
+            if parsed_sid is None and pg_sid is not None:
+                parsed_sid = pg_sid
+            if not parsed_name and pg_name:
+                parsed_name = pg_name
+            if not rows:
+                break
+
+            new_on_page = 0
+            for row in rows:
+                tagged_row = row.model_copy(update={"sources": [source_tag]})
+                if row.product_id not in all_rows:
+                    all_rows[row.product_id] = tagged_row
+                    new_on_page += 1
+            if len(rows) < self._seller_rows or new_on_page == 0:
+                break
+
+        return parsed_sid, parsed_name, list(all_rows.values())
 
     async def _post_xml(self, url: str, xml_body: str) -> httpx.Response:
         async with self._http._semaphore:  # noqa: SLF001
@@ -1034,20 +1013,32 @@ class PlatiFirstDiscovery:
         self,
         *,
         session: Optional[AsyncSession] = None,
-        max_candidates: int = 40,
+        max_candidates: Optional[int] = None,
         seed_sellers: Optional[Sequence[str]] = None,
+        excluded_xbox_pids: Optional[set[str]] = None,
+        owned_store_title_keys: Optional[set[str]] = None,
     ) -> tuple[list[DiscoveredCandidateCluster], DiscoveryStats]:
         """
         Execute the complete Plati-First discovery pipeline:
-          1. Source A: popularity-sorted Xbox catalog (top 200-300)
-          2. Source B (Wave 1): seed sellers + high-volume Source A auto-discovered sellers
-          3. Cluster & rank candidate ``(base_title, edition)`` tuples
-          4. Source C: Xbox US Store resolution + batch DisplayCatalog lookup + Option C
-             competitor collection
-          5. Source B (Wave 2): auto-discover lowest-priced/high-volume sellers appearing in
-             top Xbox Code facets, spy their catalogs, and resolve any newly uncovered
-             candidates up to ``max_candidates``
+          1. Source A: popularity-sorted Xbox catalog (up to 6 pages / 600 products)
+          2. Source B (Wave 1): seed + high-volume Source A auto-discovered sellers
+             (up to 15 total sellers, up to 200 items per seller)
+          3. Cluster & rank candidate ``(base_title, edition)`` tuples, skipping store-owned titles
+          4. Source C: Xbox US Store resolution + DisplayCatalog + Option C competitor collection
+          5. Source B (Wave 2): auto-discover lowest-priced/high-volume facet sellers
+          6. Source D: Xbox US Active Deals Cross-Feed via ``XboxCatalogClient.fetch_deals_and_top_games()``
         """
+        resolved_max_candidates = max(
+            1,
+            int(
+                max_candidates
+                if max_candidates is not None
+                else settings.WINNER_DEFAULT_MAX_CANDIDATES
+            ),
+        )
+        store_xbox_pids = {p.strip().upper() for p in (excluded_xbox_pids or set()) if p}
+        store_title_keys = set(owned_store_title_keys or set())
+
         stats = DiscoveryStats()
         all_listings_by_pid: dict[int, PlatiRawListing] = {}
 
@@ -1058,12 +1049,12 @@ class PlatiFirstDiscovery:
                     _merge_raw_listing(prev, item) if prev is not None else item
                 )
 
-        # 1. Source A — Popularity-Sorted Xbox Catalog
+        # 1. Source A — Popularity-Sorted Xbox Catalog (up to 6 pages / 600 products)
         popular_items = await self.fetch_popular_xbox_catalog()
         stats.source_a_popular_items = len(popular_items)
         _ingest(popular_items)
 
-        # 2. Source B (Wave 1) — Seed Sellers + High-Volume Source A Auto-Discover
+        # 2. Source B (Wave 1) — Seed Sellers + High-Volume Source A Auto-Discover (up to 15 sellers total)
         seed_id_map = await self.resolve_seed_seller_ids(
             popular_listings=popular_items,
             session=session,
@@ -1071,6 +1062,9 @@ class PlatiFirstDiscovery:
         )
         stats.seed_sellers_resolved = dict(seed_id_map)
         queried_seller_ids: set[int] = set(seed_id_map.values())
+
+        remaining_total_seller_budget = max(0, self._max_total_sellers - len(seed_id_map))
+        effective_auto_budget = min(self._max_auto_sellers, remaining_total_seller_budget)
 
         # Harvest high-volume non-seed sellers seen in Source A
         pop_seller_scores: dict[int, tuple[int, str]] = {}
@@ -1086,7 +1080,7 @@ class PlatiFirstDiscovery:
                     prev_name or item.seller_name,
                 )
 
-        wave1_auto_budget = max(0, self._max_auto_sellers // 2)
+        wave1_auto_budget = max(0, effective_auto_budget // 2)
         wave1_auto_sellers = sorted(
             pop_seller_scores.items(), key=lambda kv: kv[1][0], reverse=True
         )[:wave1_auto_budget]
@@ -1134,6 +1128,10 @@ class PlatiFirstDiscovery:
         facet_auto_candidates: dict[int, tuple[int, str]] = {}
 
         async def _resolve_and_enrich(cluster: DiscoveredCandidateCluster) -> bool:
+            if cluster.cluster_key in store_title_keys:
+                stats.store_owned_excluded_count += 1
+                return False
+
             cache_k = (cluster.canonical_title.lower(), cluster.edition.lower())
             if cache_k not in xbox_cache:
                 try:
@@ -1157,6 +1155,12 @@ class PlatiFirstDiscovery:
                 return False
 
             if game.product_id in seen_xbox_pids:
+                return False
+            if (
+                game.product_id in store_xbox_pids
+                or canonical_store_key(game.title, game.edition) in store_title_keys
+            ):
+                stats.store_owned_excluded_count += 1
                 return False
             seen_xbox_pids.add(game.product_id)
 
@@ -1200,14 +1204,17 @@ class PlatiFirstDiscovery:
             matched_clusters.append(cluster)
             return True
 
-        initial_probe_cap = min(len(ranked_clusters), max(max_candidates * 2, max_candidates + 10))
+        initial_probe_cap = min(
+            len(ranked_clusters),
+            max(resolved_max_candidates * 2, resolved_max_candidates + 10),
+        )
         for cluster in ranked_clusters[:initial_probe_cap]:
-            if len(matched_clusters) >= max_candidates:
+            if len(matched_clusters) >= resolved_max_candidates:
                 break
             await _resolve_and_enrich(cluster)
 
         # 4. Source B (Wave 2) — Spy newly auto-discovered facet sellers if capacity remains
-        wave2_budget = max(0, self._max_auto_sellers - wave1_auto_budget)
+        wave2_budget = max(0, effective_auto_budget - wave1_auto_budget)
         if wave2_budget > 0 and facet_auto_candidates:
             wave2_sellers = sorted(
                 facet_auto_candidates.items(), key=lambda kv: kv[1][0], reverse=True
@@ -1235,20 +1242,23 @@ class PlatiFirstDiscovery:
                         w2_new_listings.append(it)
                 _ingest(items)
 
-            if len(matched_clusters) < max_candidates and w2_new_listings:
+            if len(matched_clusters) < resolved_max_candidates and w2_new_listings:
                 extra_clusters = self._build_clusters_from_listings(
                     w2_new_listings,
                     seed_seller_ids=seed_id_set,
                     stats=stats,
                 )
                 extra_probed = 0
-                extra_probe_limit = max(5, max_candidates)
+                extra_probe_limit = max(5, resolved_max_candidates)
                 for extra in sorted(
                     extra_clusters.values(),
                     key=lambda c: c.popularity_signal,
                     reverse=True,
                 ):
-                    if len(matched_clusters) >= max_candidates or extra_probed >= extra_probe_limit:
+                    if (
+                        len(matched_clusters) >= resolved_max_candidates
+                        or extra_probed >= extra_probe_limit
+                    ):
                         break
                     if extra.cluster_key in clusters:
                         continue
@@ -1256,5 +1266,81 @@ class PlatiFirstDiscovery:
                     stats.clusters_formed = len(clusters)
                     extra_probed += 1
                     await _resolve_and_enrich(extra)
+
+        # 5. Source D — Xbox US Active Deals Cross-Feed
+        if len(matched_clusters) < resolved_max_candidates:
+            deal_games: list[XboxGameData] = []
+            deals_fn = getattr(self._xbox, "fetch_deals_and_top_games", None)
+            if callable(deals_fn):
+                try:
+                    params = inspect.signature(deals_fn).parameters
+                    accepts_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                    deal_limit = min(120, max(60, resolved_max_candidates * 2))
+                    if accepts_kw or ("deals_only" in params and "max_items" in params):
+                        maybe_deals = deals_fn(deals_only=True, max_items=deal_limit)
+                    else:
+                        maybe_deals = deals_fn()
+                    if inspect.isawaitable(maybe_deals):
+                        res_deals = await maybe_deals
+                        if isinstance(res_deals, list):
+                            deal_games = res_deals
+                except Exception as exc:
+                    logger.debug("Source D Xbox US Deals cross-feed fallback: {}", exc)
+
+            # Sort biggest dollar US discounts first
+            def _deal_discount_usd(g: XboxGameData) -> Decimal:
+                if g.is_on_sale and g.us_sale_price_usd is not None:
+                    return max(Decimal("0.00"), g.us_list_price_usd - g.us_sale_price_usd)
+                return Decimal("0.00")
+
+            sorted_deals = sorted(deal_games, key=_deal_discount_usd, reverse=True)
+            for game in sorted_deals:
+                if len(matched_clusters) >= resolved_max_candidates:
+                    break
+                if not getattr(game, "is_giftable", True):
+                    continue
+                if game.product_id in seen_xbox_pids:
+                    continue
+                ckey = canonical_store_key(game.title, game.edition)
+                if game.product_id in store_xbox_pids or ckey in store_title_keys:
+                    stats.store_owned_excluded_count += 1
+                    continue
+                seen_xbox_pids.add(game.product_id)
+
+                try:
+                    meta, comp_listings = await self._collect_option_c_competitors(
+                        game,
+                        cluster_seed_listings=[],
+                    )
+                except Exception as exc:
+                    logger.debug("Source D Option C lookup failed for {}: {}", game.title, exc)
+                    continue
+
+                stats.source_d_xbox_deals += 1
+                stats.clusters_evaluated += 1
+                stats.xbox_matched_giftable += 1
+                matched_clusters.append(
+                    DiscoveredCandidateCluster(
+                        cluster_key=ckey,
+                        canonical_title=game.title,
+                        edition=game.edition or extract_edition(game.title),
+                        xbox_game=game,
+                        seed_listings=[],
+                        competitor_listings=comp_listings,
+                        id_cb=meta.get("id_cb"),
+                        id_cs=list(meta.get("id_cs") or []),
+                        cataloguer_q=str(meta.get("cataloguer_q") or game.title),
+                        discovered_via=["xbox_deals_cross_feed"],
+                        popularity_signal=15,
+                    )
+                )
+
+        if stats.store_owned_excluded_count > 0:
+            logger.info(
+                "PlatiFirstDiscovery excluded {} candidate(s) already owned in live Digiseller store.",
+                stats.store_owned_excluded_count,
+            )
 
         return matched_clusters, stats

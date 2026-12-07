@@ -146,6 +146,8 @@ class DiscoveryStats(BaseModel):
     source_b_seed_sellers_queried: int = 0
     source_b_auto_sellers_discovered: int = 0
     source_b_seller_items: int = 0
+    source_d_xbox_deals: int = 0
+    store_owned_excluded_count: int = 0
     noise_filtered_pre_cluster: int = 0
     clusters_formed: int = 0
     clusters_evaluated: int = 0

@@ -1348,3 +1348,248 @@ async def test_history_sales_delta_24h_evidence_card_and_cli_banner(db_setup, wf
     # Verify SQLite warning banner helper does not crash and prints clear warning
     assert print_sqlite_warning_if_needed("sqlite+aiosqlite:///./plati_arbitrage.db") is True
     assert print_sqlite_warning_if_needed("postgresql+asyncpg://user:pw@host:6543/db") is False
+
+
+async def test_live_store_exclusion_filters_owned_games_in_winner_finder_and_scanner(
+    db_setup, wf_settings, monkeypatch
+):
+    """
+    Live seller store listings (via XML seller_goods.asp + DB DigisellerListing +
+    AUTO_SYNC_IGNORED:*) exclude matching canonical (title, edition) games cleanly
+    in both WinnerFinderEngine and ScannerService without false-blocking other editions.
+    """
+    from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+    from src.modules.market_scanner.scanner_service import ScannerService
+    from src.modules.market_scanner.store_inventory import (
+        load_live_store_owned_index,
+        normalize_canonical_cluster_key,
+    )
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+    from src.modules.winner_finder.discovery import PlatiFirstDiscovery
+    from src.modules.winner_finder.engine import WinnerFinderEngine
+
+    monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
+    key_gta, _, ed_gta = normalize_canonical_cluster_key("GTA VI - GTA 6 Ultimate Edition XBOX KEY")
+    key_gta_can, _, ed_gta_can = normalize_canonical_cluster_key("Grand Theft Auto VI Ultimate Edition")
+    assert key_gta == key_gta_can
+    assert ed_gta == ed_gta_can == "Ultimate"
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="wf_store@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="totp",
+                proxy_url="http://127.0.0.1:8883",
+                balance_usd=200.0,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add(SystemSetting(key="AUTO_SYNC_IGNORED:888001", value="true"))
+        await session.commit()
+
+    xml_payload = (
+        "<digiseller.response><retval>0</retval><rows>"
+        "<row><id_goods>6420751</id_goods><name_goods>GTA VI - GTA 6 Ultimate Edition XBOX KEY</name_goods></row>"
+        "<row><id_goods>6445070</id_goods><name_goods>Cyberpunk 2077 XBOX KEY</name_goods></row>"
+        "</rows></digiseller.response>"
+    )
+
+    def store_handler(request: httpx.Request) -> httpx.Response:
+        if "seller_goods.asp" in str(request.url):
+            return httpx.Response(200, text=xml_payload)
+        return httpx.Response(200, json={"retval": 0, "items": [], "rows": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(store_handler)) as http:
+        async with db_setup() as session:
+            idx = await load_live_store_owned_index(
+                session, http_client=http, allow_mock_http=True
+            )
+        assert 6420751 in idx.owned_digiseller_pids
+        assert 6445070 in idx.owned_digiseller_pids
+        assert 888001 in idx.owned_digiseller_pids
+        assert idx.is_game_owned(title="Grand Theft Auto VI", edition="Ultimate") is True
+        assert idx.is_game_owned(title="Cyberpunk 2077", edition="Standard") is True
+        # Different edition ("Ultimate" vs Standard store listing) MUST NOT be false-blocked
+        assert idx.is_game_owned(title="Cyberpunk 2077: Ultimate Edition", edition="Ultimate") is False
+
+        # Verify ScannerService excludes owned store titles (Phase 3) while keeping unowned games
+        games = [
+            XboxGameData(
+                product_id="9NCYBERSTD01",
+                title="Cyberpunk 2077",
+                edition="Standard",
+                us_list_price_usd=Decimal("59.99"),
+                us_sale_price_usd=Decimal("24.99"),
+                is_on_sale=True,
+                is_giftable=True,
+            ),
+            XboxGameData(
+                product_id="9NNEWGAME001",
+                title="Brand New Winner Game",
+                edition="Standard",
+                us_list_price_usd=Decimal("49.99"),
+                us_sale_price_usd=Decimal("19.99"),
+                is_on_sale=True,
+                is_giftable=True,
+            ),
+        ]
+        mock_catalog = MagicMock(spec=XboxCatalogClient)
+        mock_catalog.fetch_deals_and_top_games = AsyncMock(return_value=games)
+        mock_plati = MagicMock(spec=PlatiAnalyzer)
+        mock_plati._raw_http = http
+        mock_plati.last_list2_failed = False
+        mock_plati.find_key_competitors = AsyncMock(return_value=[])
+        scanner = ScannerService(
+            mock_catalog,
+            mock_plati,
+            fetch_live_store=True,
+        )
+        async with db_setup() as session:
+            scan_res = await scanner.run_scan_cycle(session, force_refresh_catalog=True)
+        assert scan_res.store_owned_excluded_count == 1
+        assert scan_res.games_evaluated == 1
+
+        # Verify WinnerFinderEngine marks owned cluster with gate5_already_in_live_store
+        disc = MagicMock(spec=PlatiFirstDiscovery)
+        from src.modules.winner_finder.schemas import DiscoveredCandidateCluster, DiscoveryStats, PlatiRawListing
+
+        cluster_owned = DiscoveredCandidateCluster(
+            cluster_key="grand theft auto vi::ultimate",
+            canonical_title="Grand Theft Auto VI Ultimate Edition",
+            edition="Ultimate",
+            xbox_game=XboxGameData(
+                product_id="9NGTA6ULT001",
+                title="Grand Theft Auto VI Ultimate Edition",
+                edition="Ultimate",
+                us_list_price_usd=Decimal("99.99"),
+                us_sale_price_usd=Decimal("99.99"),
+                is_on_sale=False,
+                is_giftable=True,
+            ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=777123,
+                    title="GTA VI Ultimate Edition Xbox Key",
+                    price_usd=Decimal("125.00"),
+                    sales_count=40,
+                    seller_id=999222,
+                    seller_name="SomeSeller",
+                    from_xbox_code_facet=True,
+                    description="Official Xbox key 25-digit code",
+                )
+            ],
+        )
+        disc.discover_candidates = AsyncMock(return_value=([cluster_owned], DiscoveryStats()))
+        wf = WinnerFinderEngine(http, discovery=disc, use_llm=False)
+        async with db_setup() as session:
+            report = await wf.run(session)
+        assert len(report.winners) == 0
+        assert len(report.rejected_candidates) == 1
+        assert report.rejected_candidates[0].gate_failure_reason == "gate5_already_in_live_store"
+        assert report.discovery_stats.store_owned_excluded_count >= 1
+
+
+async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(monkeypatch):
+    """
+    Verify widened discovery parameters:
+      - settings.WINNER_DEFAULT_MAX_CANDIDATES == 100
+      - Source A fetches up to 6 popular Cataloguer pages (600 items capacity)
+      - Source B spies up to 15 sellers and up to 200 items/seller (2 pages)
+      - Source D integrates Xbox US Active Deals Cross-Feed (source_d_xbox_deals > 0)
+    """
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+    from src.modules.winner_finder.discovery import PlatiFirstDiscovery
+
+    assert settings.WINNER_DEFAULT_MAX_CANDIDATES == 100
+    assert settings.WINNER_CATALOGUER_PAGES == 6
+    assert settings.WINNER_SELLER_SPY_LIMIT == 15
+    assert settings.WINNER_SELLER_ROWS_LIMIT == 200
+
+    seen_cataloguer_pages: list[int] = []
+    seen_seller_pages: dict[str, list[int]] = {}
+
+    def wide_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "api.digiseller.com/api/cataloguer/front/products" in url_str:
+            qs = dict(request.url.params)
+            pg = int(qs.get("page", "1"))
+            if qs.get("sortBy") == "popular":
+                seen_cataloguer_pages.append(pg)
+                # Full 100 items on pages 1..5 so discovery continues through page 6!
+                items = [
+                    {
+                        "product_id": pg * 1000 + i,
+                        "name": [
+                            {
+                                "locale": "en-US",
+                                "value": f"Popular Game {pg}-{i} Xbox Key",
+                            }
+                        ],
+                        "price": 24.99,
+                        "currency": "USD",
+                        "month_sales": 10,
+                        "total_sales": 50 - (i % 10),
+                        "hide_total_sales": False,
+                        "seller_id": 1000 + (pg * 3 + (i % 3)),
+                        "seller_name": f"TopSeller_{pg}_{i % 3}",
+                    }
+                    for i in range(100 if pg < 6 else 5)
+                ]
+                return httpx.Response(200, json={"retval": 0, "content": {"items": items}})
+            return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+        if "plati.market/xml/seller_goods.asp" in url_str:
+            body = request.content.decode("utf-8", errors="ignore")
+            return httpx.Response(
+                200,
+                text="<digiseller.response><retval>0</retval><rows></rows></digiseller.response>",
+                headers={"Content-Type": "application/xml"},
+            )
+        if "api.digiseller.com/api/products/list2" in url_str:
+            return httpx.Response(200, json={"retval": 0, "product": []})
+        if "api.digiseller.com/api/products/" in url_str:
+            return httpx.Response(200, json={"retval": 0, "product": {}})
+        return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+    deal_game = XboxGameData(
+        product_id="9NSRCDDEAL01",
+        title="Source D Deal Game",
+        edition="Standard",
+        us_list_price_usd=Decimal("59.99"),
+        us_sale_price_usd=Decimal("19.99"),
+        is_on_sale=True,
+        is_giftable=True,
+    )
+    mock_xbox.fetch_deals_and_top_games = AsyncMock(return_value=[deal_game])
+    mock_xbox.resolve_game_from_title = AsyncMock(return_value=None)
+    mock_xbox.search_xbox_product_by_title = AsyncMock(return_value=None)
+    mock_xbox.fetch_products_by_ids = AsyncMock(return_value=[deal_game])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wide_handler)) as http:
+        disc = PlatiFirstDiscovery(http, xbox_catalog=mock_xbox, max_auto_sellers=2)
+        disc._resolve_cataloguer_search_with_xbox_facet = AsyncMock(  # type: ignore[method-assign]
+            return_value={
+                "id_cb": 55,
+                "id_cs": [],
+                "cataloguer_q": "Source D Deal Game",
+                "facet_items": [
+                    {
+                        "id": 888901,
+                        "name": "Source D Deal Game Xbox Key",
+                        "priceUsd": 27.50,
+                        "cntSell": 30,
+                        "sellerId": 444555,
+                        "sellerName": "FacetDealer",
+                        "from_xbox_code_facet": True,
+                    }
+                ],
+                "all_items": [],
+            }
+        )
+        clusters, stats = await disc.discover_candidates(max_candidates=100, seed_sellers=["1460977"])
+
+    assert seen_cataloguer_pages == [1, 2, 3, 4, 5, 6]
+    assert stats.source_d_xbox_deals == 1
+    assert any(c.xbox_game and c.xbox_game.product_id == "9NSRCDDEAL01" for c in clusters)

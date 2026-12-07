@@ -236,6 +236,8 @@ async def run_local_scan(
                 catalog_max_items=DEFAULT_LOCAL_CATALOG_MAX_ITEMS,
                 min_list_price_usd=min_list_price_usd,
                 sort_by="discount_usd",
+                digiseller_client=digi_client,
+                fetch_live_store=True,
             )
 
         async def _on_progress(event_data: dict[str, Any]) -> None:
@@ -259,7 +261,8 @@ async def run_local_scan(
             elif event == "candidates_selected":
                 print(
                     f"[3/4] Qualifying sale candidates (list >= ${min_list_price_usd:.2f}, "
-                    f"sorted by $ discount desc): {event_data.get('eligible_count', 0)} eligible -> "
+                    f"sorted by $ discount desc; excluded {event_data.get('store_owned_excluded_count', 0)} "
+                    f"store-owned titles): {event_data.get('eligible_count', 0)} eligible -> "
                     f"scanning top {event_data.get('selected_count', 0)}",
                     flush=True,
                 )

@@ -55,6 +55,11 @@ from src.db.models import (
     XboxGame,
 )
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
+from src.modules.market_scanner.store_inventory import (
+    StoreOwnedIndex,
+    canonical_store_key,
+    load_live_store_owned_index,
+)
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 
 _TWO_DP = Decimal("0.01")
@@ -162,6 +167,7 @@ class ScanResult:
     # Maps xbox_product_id -> top-3 CompetitorListing list (cheapest first)
     # so callers can pass live competitor data to format_deal_card / send_deal_card.
     top_competitors_by_pid: dict[str, list[CompetitorListing]] = field(default_factory=dict)
+    store_owned_excluded_count: int = 0
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -669,9 +675,13 @@ class ScannerService:
         catalog_max_items: int = 60,
         min_list_price_usd: Optional[Decimal | float | int | str] = None,
         sort_by: Literal["discount_pct", "discount_usd"] = "discount_pct",
+        digiseller_client: Optional[Any] = None,
+        fetch_live_store: bool = False,
     ) -> None:
         self._xbox_catalog = xbox_catalog
         self._plati_analyzer = plati_analyzer
+        self._digiseller_client = digiseller_client
+        self._fetch_live_store = bool(fetch_live_store)
         self._min_competitor_sales = max(0, min_competitor_sales)
         self._funding_rate_strategy = funding_rate_strategy
         self._max_games_per_cycle = max(0, int(max_games_per_cycle))
@@ -1166,12 +1176,28 @@ class ScannerService:
 
         # Phase 3: Select up to `max_games_per_cycle` uninspected sale games sorted by discount
         active_progress.start_step("selecting_candidates")
+        scan_http_client = getattr(self._plati_analyzer, "_raw_http", None) or getattr(
+            getattr(self._xbox_catalog, "_http", None), "_client", None
+        )
+        store_index: StoreOwnedIndex = await load_live_store_owned_index(
+            session,
+            http_client=scan_http_client,
+            digiseller_client=self._digiseller_client,
+            allow_mock_http=self._fetch_live_store,
+        )
+        excluded_store_count = 0
+
         cooldown_hours = max(0, int(recheck_cooldown_hours))
         cooldown_cutoff = now_utc - timedelta(hours=cooldown_hours)
         eligible_candidates: list[tuple[XboxGameInfo, Optional[MarketOpportunity]]] = []
 
         for game in giftable_games:
-            if game.product_id in active_listing_pids:
+            if game.product_id in active_listing_pids or game.product_id in store_index.active_xbox_pids:
+                excluded_store_count += 1
+                continue
+            game_store_key = canonical_store_key(game.title, game.edition)
+            if game_store_key and game_store_key in store_index.owned_title_keys:
+                excluded_store_count += 1
                 continue
             if not game.is_on_sale:
                 continue
@@ -1198,6 +1224,14 @@ class ScannerService:
 
             eligible_candidates.append((game, pending_opp))
 
+        if excluded_store_count > 0:
+            logger.info(
+                "ScannerService excluded {} game(s) already owned in live Digiseller store / DB (live_store_items={}, db_listings={}).",
+                excluded_store_count,
+                store_index.live_store_count,
+                store_index.db_listing_count,
+            )
+
         if sort_by == "discount_usd":
             eligible_candidates.sort(
                 key=lambda item: (_discount_usd(item[0]), _discount_percentage(item[0])),
@@ -1216,6 +1250,7 @@ class ScannerService:
                 "event": "candidates_selected",
                 "eligible_count": len(eligible_candidates),
                 "selected_count": len(selected_candidates),
+                "store_owned_excluded_count": excluded_store_count,
             },
         )
 
@@ -1416,6 +1451,7 @@ class ScannerService:
             current_step="completed",
             step_timings=dict(active_progress.step_timings),
             top_competitors_by_pid=top_competitors_by_pid,
+            store_owned_excluded_count=excluded_store_count,
         )
 
 

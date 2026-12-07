@@ -783,9 +783,11 @@ async def cron_fast(
             reprice_payload: dict[str, Any] = {
                 "panic_stopped": rep.panic_stopped,
                 "checked_count": rep.checked_count,
+                "skipped_paused_count": rep.skipped_paused_count,
                 "updated_count": rep.updated_count,
                 "stop_loss_count": rep.stop_loss_count,
                 "notification_suppressed": rep.notification_suppressed,
+                "dashboard_edited": rep.dashboard_edited,
                 "errors": list(rep.errors),
             }
         except Exception as exc:

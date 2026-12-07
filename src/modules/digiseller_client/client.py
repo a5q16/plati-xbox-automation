@@ -11,6 +11,7 @@ emergency listing pauses always execute.
 from __future__ import annotations
 
 import inspect
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import PurePosixPath
@@ -145,7 +146,13 @@ class DigisellerClient:
         logger.info("[DRY_RUN] Blocked Digiseller write {}: {}", action, payload)
         return True
 
-    def _parse_and_validate_json(self, response: httpx.Response, *, context: str) -> Any:
+    def _parse_and_validate_json(
+        self,
+        response: httpx.Response,
+        *,
+        context: str,
+        allow_non_json_ok: bool = False,
+    ) -> Any:
         if response.status_code >= 400:
             raise DigisellerAPIError(
                 response.status_code,
@@ -154,6 +161,37 @@ class DigisellerClient:
         try:
             data = response.json()
         except ValueError as exc:
+            if allow_non_json_ok and response.status_code == 200:
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    return {"retval": 0, "raw_text": ""}
+                xml_match = re.search(
+                    r"<retval>\s*(-?\d+)\s*</retval>",
+                    raw_text,
+                    re.IGNORECASE,
+                )
+                if xml_match is not None:
+                    code = int(xml_match.group(1))
+                    if code == 0:
+                        return {"retval": 0, "raw_text": raw_text}
+                    desc_match = re.search(
+                        r"<(?:retdesc|desc)>(.*?)</(?:retdesc|desc)>",
+                        raw_text,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                    desc = desc_match.group(1).strip() if desc_match else f"retval={code}"
+                    raise DigisellerAPIError(code, f"{context}: {desc}") from exc
+                if re.search(
+                    r"<!doctype\s+html|<html\b|<head\b|<body\b|<title\b",
+                    raw_text,
+                    re.IGNORECASE,
+                ):
+                    raise DigisellerAPIError(
+                        -1,
+                        f"{context}: invalid HTML error response: {raw_text[:200]}",
+                    ) from exc
+                if len(raw_text) <= 120 and "error" not in raw_text.lower():
+                    return {"retval": 0, "raw_text": raw_text}
             raise DigisellerAPIError(-1, f"{context}: invalid JSON response") from exc
 
         if isinstance(data, dict):
@@ -173,6 +211,7 @@ class DigisellerClient:
         json_body: Any = None,
         files: Any = None,
         context: str = "",
+        allow_non_json_ok: bool = False,
     ) -> Any:
         url = f"{self._base_url}{path}"
         query: dict[str, Any] = dict(params or {})
@@ -195,7 +234,11 @@ class DigisellerClient:
         except httpx.HTTPError as exc:
             raise DigisellerAPIError(-1, f"{context or path}: HTTP request failed: {exc}") from exc
 
-        return self._parse_and_validate_json(response, context=context or path)
+        return self._parse_and_validate_json(
+            response,
+            context=context or path,
+            allow_non_json_ok=allow_non_json_ok,
+        )
 
     # ------------------------------------------------------------------ #
     #  Product Creation & Configuration (Mutating)                         #
@@ -296,6 +339,7 @@ class DigisellerClient:
             "/api/product/content/update/form",
             json_body=payload,
             context="configure_delivery_form",
+            allow_non_json_ok=True,
         )
 
     async def create_activation_help_option(
@@ -423,6 +467,7 @@ class DigisellerClient:
             params=params,
             json_body=payload,
             context="set_code_count",
+            allow_non_json_ok=True,
         )
 
     async def get_platform_categories(self, platform_id: int) -> list[dict[str, Any]]:
@@ -462,6 +507,7 @@ class DigisellerClient:
             "GET",
             f"/api/product/platform/category/add/{product_id}/{category_id}",
             context="attach_platform_category",
+            allow_non_json_ok=True,
         )
 
     async def assign_platform_category(self, product_id: int, category_id: int) -> None:
@@ -515,6 +561,7 @@ class DigisellerClient:
             f"/api/product/preview/add/images/{product_id}",
             files={"file": (upload_name, file_bytes, upload_mime)},
             context="upload_preview_image",
+            allow_non_json_ok=True,
         )
 
     async def add_preview_image(self, product_id: int, image_url: str) -> None:
@@ -547,6 +594,7 @@ class DigisellerClient:
             "/api/product/edit/V2/status",
             json_body=payload,
             context="set_product_active",
+            allow_non_json_ok=True,
         )
 
     async def update_prices_bulk(self, prices_by_product: dict[int, Decimal]) -> None:
@@ -572,6 +620,7 @@ class DigisellerClient:
             "/api/product/edit/prices",
             json_body=payload,
             context="update_prices_bulk",
+            allow_non_json_ok=True,
         )
 
     # ------------------------------------------------------------------ #

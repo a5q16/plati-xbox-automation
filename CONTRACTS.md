@@ -482,6 +482,10 @@ class RepricerService:
         """
         Run fail-closed competitive repricing for tracked active DigisellerListing rows.
         Executed every ~5m on Vercel (/api/cron/fast) or locally via /reprice.
+        Skips any listing paused via SystemSetting('REPRICE_PAUSED:{pid}') while keeping
+        DigisellerListing.is_active=True for order dispatch. On scheduled runs, edits a
+        single live Telegram dashboard message (SystemSetting('REPRICER_LIVE_MSG_ID'))
+        in-place (zero push spam) while still sending deduplicated anomaly push alerts.
         Merges listing pinned_competitor_ids / excluded_competitor_ids with
         PLATI_COMP_CACHE:{xbox_product_id} excluded_pids (+ DIGISELLER_SELLER_ID), honors
         pinned_plati_id_cb/c, executes ONE shared POST /api/products/list2 batch + lightweight
@@ -606,6 +610,8 @@ class DigisellerClient:
         POST https://api.digiseller.ru/api/product/content/update/form
         Configure buyer delivery form URL (`address` normalized to start with http:// or
         https://, `method="JSON"`, `encoding="UTF8"`, `options=True`, `answer=False`).
+        Tolerates valid non-JSON HTTP 200 acks (`allow_non_json_ok=True`); non-fatal on
+        confirm_pub after 1.5s create delay + 2.0s product-0 retry.
         DRY_RUN: logs intent, no API call.
         """
         ...
@@ -649,6 +655,7 @@ class DigisellerClient:
         """
         Toggle listing visibility (pause/resume) on Plati.market.
         POST https://api.digiseller.ru/api/product/edit/V2/status
+        Accepts empty / XML <retval>0</retval> / short OK HTTP 200 acks via allow_non_json_ok=True.
         DRY_RUN: logs intent, no API call.
         """
         ...
@@ -657,6 +664,8 @@ class DigisellerClient:
         """
         Bulk-update USD prices for one or more products.
         POST https://api.digiseller.ru/api/product/edit/prices
+        Accepts empty / XML <retval>0</retval> / short non-error text HTTP 200 responses
+        via allow_non_json_ok=True; raises DigisellerAPIError on HTML error pages or <retval> != 0.
         DRY_RUN: logs intent, no API call.
         """
         ...
@@ -735,10 +744,10 @@ class DigisellerClient:
 
 ### 5.1 Responsibilities
 
-1. Expose 27 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
-2. Send rich Deal Cards (`deal_cards.py`) with Top-3 Plati competitor ladder (`format_competitor_ladder`), 2-step Draft Preview & Edit workflow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`) persisted in Supabase `SystemSetting` (`PUBLISH_DRAFT`, `ADMIN_DRAFT_EDIT`, `PUBLISH_CREATED_PID`) for serverless cold starts, and listing pause controls (`pause_listings_from_alerts`).
+1. Expose 29 admin-gated `aiogram` 3.x commands (`ADMIN_COMMANDS`) over Telegram Webhook (Vercel `/api/telegram/webhook`) or local polling.
+2. Send rich Deal Cards (`deal_cards.py`) with Top-3 Plati competitor ladder (`format_competitor_ladder`), bulletproof 2-step Draft Preview & Edit workflow (`preview:`, `confirm_pub:`, `draft_edit_price:`, `draft_edit_title:`, `draft_edit_desc:`, `draft_cancel:`) persisted in Supabase `SystemSetting` (`PUBLISH_DRAFT`, `ADMIN_DRAFT_EDIT`, live-verified `PUBLISH_CREATED_PID` with 1.5s create-indexing delay, `product-0` retry, & non-fatal `configure_delivery_form`), and listing pause controls (`pause_listings_from_alerts`).
 3. Manage MS accounts (`/add_acc` with manual/skip 2FA & direct proxy callbacks `add_acc_skip:totp_secret|proxy_url`, `/import_accs`, `/accounts`, `/update_rate`, `/update_balance`, `/refill_plan`, `/retire_acc`).
-4. Control scanning, diagnostics, repricing, safe per-listing floors, pinned/excluded competitor lists, stocked key lots, 1-step manual linking, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/set_floor`, `/set_stock`, `/pin_comp`, `/exclude_comp`, `/sync_listings`, `/link`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) plus inline callbacks (`reprice_exclude:`, `reprice_pin:`, `pause_listing:`, `autosync_unignore:`). *(Note: `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)*
+4. Control scanning, diagnostics, repricing, safe per-listing floors, repricer pause toggles, pinned/excluded competitor lists, stocked key lots, 1-step manual linking, and partner-safe listing onboarding (`/scan`, `/check`, `/listings`, `/set_floor`, `/set_stock`, `/pin_comp`, `/exclude_comp`, `/reprice_off`, `/reprice_on`, `/sync_listings`, `/link`, `/auto_sync`, `/unignore`, `/ignore_partner`, `/reprice`, `/panic_stop`, `/resume`, `/cancel`) plus inline callbacks (`reprice_exclude:`, `reprice_pin:`, `pause_listing:`, `autosync_unignore:`). *(Note: `handlers.py` sub-router refactoring remains intentionally deferred until post-Pilot.)*
 5. Dispatch Assisted Manual Fulfillment Cards (both via portal callbacks and directly from the `/api/cron/fast` / 2m Digiseller sales poller for tracked active `on_demand` listings without posting `.vercel.app` chat links) and reprice/stop-loss alerts to `TELEGRAM_ADMIN_ID`.
 
 ### 5.2 Command Contracts (`ADMIN_COMMANDS` — `aiogram` 3.x)
@@ -754,7 +763,7 @@ All commands and callbacks are gated to `settings.TELEGRAM_ADMIN_ID`:
 | `/add_steam_keys` | Bulk import complimentary bonus Steam keys into `SteamBonusKey` |
 | `/scan` | Acquires `SCAN_LOCK_UNTIL` DB lease. When `VERCEL=1`, blocks heavy scan to avoid 60s timeout and instructs admin to run `python scripts/local_scan.py` locally |
 | `/check <game>` | On-demand single-game lookup via `search_xbox_product_by_title()` (with Russian edition normalization) + Plati Option C competitor check, `PLATI_COMP_CACHE` update & profitability breakdown |
-| `/listings`, `/sync_listings`, `/link`, `/reprice` | View tracked `DigisellerListing` rows (`[STOCKED qty@cost]` / `[ON-DEMAND]`), sync from Digiseller, 1-step link `/link <pid> <price\|xbox_url>` (clearing `AUTO_SYNC_IGNORED`, creating `MANUAL{pid}` or hydrating Store ID, enabling `on_demand` fulfillment & repricer with dynamic DB funding rate), and trigger immediate `RepricerService.run_reprice_cycle()` |
+| `/listings`, `/sync_listings`, `/link`, `/reprice`, `/reprice_off`, `/reprice_on` | View tracked `DigisellerListing` rows (`[STOCKED qty@cost]` / `[ON-DEMAND]` & `[REPRICER PAUSED]` badges), sync from Digiseller, 1-step link `/link <pid> <price\|xbox_url>` (clearing `AUTO_SYNC_IGNORED`, creating `MANUAL{pid}` or hydrating Store ID, enabling `on_demand` fulfillment & repricer with dynamic DB funding rate), trigger immediate `RepricerService.run_reprice_cycle()`, or pause/resume repricing (`REPRICE_PAUSED:{pid}`) while keeping sales fulfillment active |
 | `/set_floor <id> <price\|auto>` | Save/clear `SystemSetting('LISTING_FLOOR:{pid}')` & append `AUDIT_REPRICER_OVERRIDES`; enforces hard safety guard rejecting any price below mathematical breakeven (`calculate_breakeven_sell_price`) |
 | `/set_stock <id> <qty> <unit_cost_usd> [on_demand]` | Create `InventoryLot`, switch listing to `stocked` (`cost_basis_usd`, `inventory_lot_id`), & append `AUDIT_REPRICER_OVERRIDES`, replying with breakeven and target `$3.50`-profit prices; passing `on_demand` or `qty=0` reverts to `on_demand` |
 | `/pin_comp <id> <comp_ids...\|clear>` | Add/clear IDs in `DigisellerListing.pinned_competitor_ids` (removing them from `excluded_competitor_ids` if present) & append `AUDIT_REPRICER_OVERRIDES` |
@@ -881,7 +890,9 @@ async def setup_webhook(...) -> dict:
 async def cron_fast(...) -> dict:
     """
     Vercel Cron (Bearer CRON_SECRET, maxDuration=60):
-    Runs RepricerService.run_reprice_cycle() + check_expiry_and_profit_guard().
+    Runs RepricerService.run_reprice_cycle() (single live-edited REPRICER_LIVE_MSG_ID
+    dashboard, returning dashboard_edited & skipped_paused_count) + active on_demand
+    sales poller dispatch + check_expiry_and_profit_guard().
     """
     ...
 

@@ -3063,11 +3063,13 @@ async def test_phase4_pin_exclude_commands_inline_callbacks_listings_and_audit_r
     )
     from src.modules.telegram_bot.bot import ADMIN_COMMANDS
 
-    assert len(ADMIN_COMMANDS) == 27
+    assert len(ADMIN_COMMANDS) == 29
     cmd_names = {c.command for c in ADMIN_COMMANDS}
     assert "link" in cmd_names
     assert "pin_comp" in cmd_names
     assert "exclude_comp" in cmd_names
+    assert "reprice_off" in cmd_names
+    assert "reprice_on" in cmd_names
 
     await _seed_listing(
         db_setup,
@@ -3338,3 +3340,318 @@ async def test_phase4_verify_system_pilot_check_go_no_go_and_secret_redaction(
     assert await asyncio.to_thread(vs.main, ["--pilot-check"]) == 1
     monkeypatch.setattr(vs, "run_pilot_check", AsyncMock(return_value=go_report))
     assert await asyncio.to_thread(vs.main, ["--pilot-check"]) == 0
+
+
+async def test_scheduled_repricer_live_edited_dashboard_no_spam(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Scheduled Auto-Repricer persists SystemSetting('REPRICER_LIVE_MSG_ID') on first send,
+    edits that single dashboard message in-place on subsequent changes (zero push spam),
+    ignores 'message is not modified', and recovers with a fresh send if the message
+    was deleted ('message to edit not found').
+    """
+    from types import SimpleNamespace
+    from src.modules.market_scanner.repricer import (
+        REPRICER_LIVE_MSG_ID_KEY,
+        RepricerService,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="live_dash@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="totp",
+                proxy_url="http://127.0.0.1:8881",
+                balance_usd=200.0,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add(
+            XboxGame(
+                product_id="9NLIVEDASH01",
+                title="Live Dash Game",
+                edition="Standard",
+                us_list_price_usd=20.00,
+                us_sale_price_usd=20.00,
+                is_on_sale=False,
+            )
+        )
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=771001,
+                xbox_product_id="9NLIVEDASH01",
+                current_price_usd=29.00,
+                is_active=True,
+                fulfillment_mode="on_demand",
+            )
+        )
+        await session.commit()
+
+    class _FakeAnalyzer:
+        def __init__(self, prices: list[float]) -> None:
+            self._prices = iter(prices)
+            self.last_list2_failed = False
+
+        async def find_key_competitors(self, title: str, *, edition: str | None = None):
+            p = next(self._prices)
+            return [
+                CompetitorListing(
+                    product_id=5001,
+                    title=f"{title} Key",
+                    price_usd=Decimal(str(p)),
+                    sales_count=50,
+                    seller_name="CompA",
+                    seller_id=999111,
+                )
+            ]
+
+    class _LiveDashBot:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self.edited: list[dict[str, Any]] = []
+            self._next_mid = 900
+            self.edit_exc: Exception | None = None
+
+        async def send_message(self, chat_id: int, text: str, **kwargs):
+            self._next_mid += 1
+            self.sent.append({"chat_id": chat_id, "text": text, **kwargs})
+            return SimpleNamespace(message_id=self._next_mid)
+
+        async def edit_message_text(
+            self,
+            *,
+            chat_id: int,
+            message_id: int,
+            text: str,
+            disable_web_page_preview: bool = False,
+            **kwargs,
+        ):
+            if self.edit_exc is not None:
+                raise self.edit_exc
+            self.edited.append(
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "disable_web_page_preview": disable_web_page_preview,
+                    **kwargs,
+                }
+            )
+            return SimpleNamespace(message_id=message_id)
+
+    bot = _LiveDashBot()
+    digi = MagicMock()
+    digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    analyzer = _FakeAnalyzer([26.00, 25.50, 25.00, 24.50])
+    repricer = RepricerService()
+
+    # Run 1: sends initial dashboard message -> saves REPRICER_LIVE_MSG_ID = 901
+    async with db_setup() as session:
+        res1 = await repricer.run_reprice_cycle(
+            session, analyzer, digi, bot=bot, now=datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+        )
+        await session.commit()
+    assert res1.updated_count == 1
+    assert len(bot.sent) == 1
+    assert len(bot.edited) == 0
+    async with db_setup() as session:
+        row = await session.get(SystemSetting, REPRICER_LIVE_MSG_ID_KEY)
+        assert row is not None and row.value == "901"
+
+    # Run 2: edits message 901 IN-PLACE (zero new push notifications!)
+    async with db_setup() as session:
+        res2 = await repricer.run_reprice_cycle(
+            session, analyzer, digi, bot=bot, now=datetime(2026, 12, 7, 10, 5, tzinfo=timezone.utc)
+        )
+        await session.commit()
+    assert res2.dashboard_edited is True
+    assert len(bot.sent) == 1
+    assert len(bot.edited) == 1
+    assert bot.edited[0]["message_id"] == 901
+    assert bot.edited[0]["disable_web_page_preview"] is True
+
+    # Run 3: "message is not modified" -> silently ignored, NO fresh push!
+    bot.edit_exc = RuntimeError("Telegram Bad Request: message is not modified")
+    async with db_setup() as session:
+        res3 = await repricer.run_reprice_cycle(
+            session, analyzer, digi, bot=bot, now=datetime(2026, 12, 7, 10, 10, tzinfo=timezone.utc)
+        )
+        await session.commit()
+    assert res3.dashboard_edited is True
+    assert len(bot.sent) == 1
+
+    # Run 4: "message to edit not found" -> sends fresh 902 and updates REPRICER_LIVE_MSG_ID
+    bot.edit_exc = RuntimeError("Telegram Bad Request: message to edit not found")
+    async with db_setup() as session:
+        res4 = await repricer.run_reprice_cycle(
+            session, analyzer, digi, bot=bot, now=datetime(2026, 12, 7, 10, 15, tzinfo=timezone.utc)
+        )
+        await session.commit()
+    assert res4.dashboard_edited is False
+    assert len(bot.sent) == 2
+    async with db_setup() as session:
+        row4 = await session.get(SystemSetting, REPRICER_LIVE_MSG_ID_KEY)
+        assert row4 is not None and row4.value == "902"
+
+
+async def test_reprice_off_and_on_preserve_sales_fulfillment_and_listings_badge(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    /reprice_off <pid> pauses ONLY the repricer for that listing (showing [REPRICER PAUSED]
+    in /listings and logging AUDIT_REPRICER_OVERRIDES), while DigisellerListing.is_active stays
+    True so BotScheduler sales poller STILL dispatches Telegram Order Fulfillment Cards!
+    /reprice_on <pid> re-enables automated repricing.
+    """
+    import json as _json
+    from sqlalchemy import select
+    from src.db.models import Order
+    from src.modules.market_scanner.repricer import (
+        AUDIT_REPRICER_OVERRIDES_KEY,
+        RepricerService,
+        reprice_paused_key,
+    )
+    from src.modules.telegram_bot.scheduler import BotScheduler
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="gta_fulfill@outlook.com",
+                encrypted_password=encrypt("Pass123!", configured_settings),
+                encrypted_totp_secret=encrypt("JBSWY3DPEHPK3PXP", configured_settings),
+                proxy_url="http://127.0.0.1:8882",
+                balance_usd=300.0,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add(
+            XboxGame(
+                product_id="MANUAL642075",
+                title="Grand Theft Auto VI",
+                edition="Standard",
+                us_list_price_usd=99.99,
+                us_sale_price_usd=99.99,
+                is_on_sale=False,
+            )
+        )
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=6420751,
+                xbox_product_id="MANUAL642075",
+                current_price_usd=109.99,
+                is_active=True,
+                fulfillment_mode="on_demand",
+            )
+        )
+        await session.commit()
+
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        enable_scheduler=False,
+    )
+
+    # 1. /reprice_off 6420751
+    await dp.feed_update(bot, make_message_update("/reprice_off 6420751", update_id=501))  # type: ignore[arg-type]
+    assert "6420751" in bot.sent_messages[-1]
+    assert "paused" in bot.sent_messages[-1].lower() or "متوقف" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        flag = await session.get(SystemSetting, reprice_paused_key(6420751))
+        assert flag is not None and flag.value == "true"
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6420751)
+        )
+        assert listing is not None and listing.is_active is True
+        audit_row = await session.get(SystemSetting, AUDIT_REPRICER_OVERRIDES_KEY)
+        assert audit_row is not None
+        entries = _json.loads(audit_row.value or "[]")
+        assert any(
+            e.get("event_type") == "reprice_off"
+            and e.get("listing_pid") == 6420751
+            and e.get("detail", {}).get("paused") is True
+            for e in entries
+        )
+
+    # 2. /listings shows [REPRICER PAUSED]
+    await dp.feed_update(bot, make_message_update("/listings", update_id=502))  # type: ignore[arg-type]
+    assert "[REPRICER PAUSED]" in bot.sent_messages[-1]
+
+    # 3. RepricerService skips #6420751 completely (skipped_paused_count == 1, update_prices_bulk NOT called)
+    from types import SimpleNamespace
+
+    digi = MagicMock()
+    digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    digi.list_seller_sales = AsyncMock(
+        return_value={
+            "rows": [
+                {
+                    "invoice_id": 900777,
+                    "product_id": 6420751,
+                    "unique_code": "UC-GTA6-777",
+                    "amount_usd": 109.99,
+                    "buyer_email": "buyer@example.com",
+                }
+            ]
+        }
+    )
+    digi.reply_to_chat = AsyncMock(return_value={"retval": 0})
+
+    analyzer = SimpleNamespace(
+        last_list2_failed=False,
+        find_key_competitors=AsyncMock(
+            return_value=[
+                CompetitorListing(
+                    product_id=5555,
+                    title="GTA VI Key",
+                    price_usd=Decimal("95.00"),
+                    sales_count=20,
+                    seller_name="SniperX",
+                    seller_id=8888,
+                )
+            ]
+        ),
+    )
+
+    async with db_setup() as session:
+        rep_res = await RepricerService().run_reprice_cycle(session, analyzer, digi, bot=None)
+        await session.commit()
+    assert rep_res.skipped_paused_count == 1
+    assert rep_res.checked_count == 0
+    digi.update_prices_bulk.assert_not_awaited()
+
+    # 4. Sales poller STILL dispatches Telegram Order Fulfillment Card for #6420751!
+    scheduler = BotScheduler(
+        bot=bot,
+        session_factory=db_setup,
+        digiseller_client=digi,
+        admin_id=ADMIN_ID,
+    )
+    poll_stats = await scheduler.run_chat_redirect_worker()
+    assert poll_stats["dispatched"] == 1
+    digi.reply_to_chat.assert_not_awaited()  # no suspicious .vercel.app chat spam!
+    assert (
+        "900777" in bot.sent_messages[-1]
+        or "MANUAL642075" in bot.sent_messages[-1]
+        or "GTA VI" in bot.sent_messages[-1]
+        or "Grand Theft Auto VI" in bot.sent_messages[-1]
+    )
+    async with db_setup() as session:
+        created_order = await session.scalar(
+            select(Order).where(Order.unique_code == "UC-GTA6-777")
+        )
+        assert created_order is not None
+        assert created_order.digiseller_product_id == 6420751
+
+    # 5. /reprice_on 6420751 re-enables repricing
+    await dp.feed_update(bot, make_message_update("/reprice_on 6420751", update_id=503))  # type: ignore[arg-type]
+    async with db_setup() as session:
+        flag2 = await session.get(SystemSetting, reprice_paused_key(6420751))
+        assert flag2 is None or flag2.value == "false"

@@ -56,6 +56,8 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="unignore", description="Remove listing ID(s) from /auto_sync ignore list"),
     BotCommand(command="ignore_partner", description="Bulk-ignore partner listing IDs and deactivate"),
     BotCommand(command="reprice", description="Run immediate competitive auto-repricing"),
+    BotCommand(command="reprice_off", description="Pause auto-repricer for a listing (keep fulfillment active)"),
+    BotCommand(command="reprice_on", description="Resume auto-repricer for a listing"),
     BotCommand(command="panic_stop", description="Emergency halt & pause active listings"),
     BotCommand(command="resume", description="Clear PANIC_STOP (run /scan afterwards)"),
     BotCommand(command="cancel", description="Cancel active input wizard"),

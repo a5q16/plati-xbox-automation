@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, Optional, Sequence
 
+from aiogram.methods import EditMessageText
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from loguru import logger
 from sqlalchemy import select
@@ -63,6 +64,8 @@ PLATI_COMP_CACHE_PREFIX = "PLATI_COMP_CACHE:"
 REPRICE_LAST_SIG_PREFIX = "REPRICE_LAST_SIG:"
 REPRICE_ANOMALY_SIG_PREFIX = "REPRICE_ANOMALY_SIG:"
 LISTING_FLOOR_PREFIX = "LISTING_FLOOR:"
+REPRICE_PAUSED_PREFIX = "REPRICE_PAUSED:"
+REPRICER_LIVE_MSG_ID_KEY = "REPRICER_LIVE_MSG_ID"
 AUDIT_REPRICER_OVERRIDES_KEY = "AUDIT_REPRICER_OVERRIDES"
 AUDIT_RING_BUFFER_MAX = 100
 HISTORY_THROTTLE_MINUTES = 60
@@ -237,6 +240,16 @@ def reprice_last_sig_key(digiseller_product_id: int) -> str:
 def listing_floor_key(digiseller_product_id: int) -> str:
     """Return the SystemSetting key storing a per-listing custom hard floor USD price."""
     return f"{LISTING_FLOOR_PREFIX}{int(digiseller_product_id)}"
+
+
+def reprice_paused_key(digiseller_product_id: int) -> str:
+    """Return the SystemSetting key storing per-listing repricer pause state."""
+    return f"{REPRICE_PAUSED_PREFIX}{int(digiseller_product_id)}"
+
+
+def is_reprice_paused_value(raw_value: Optional[str]) -> bool:
+    """Return True if a stored ``REPRICE_PAUSED:{pid}`` flag pauses repricing."""
+    return bool(raw_value and raw_value.strip().lower() in ("true", "1", "yes", "on"))
 
 
 def parse_listing_floor(raw_value: Optional[str]) -> Optional[Decimal]:
@@ -425,12 +438,14 @@ class RepriceRunResult:
     panic_stopped: bool = False
     dry_run: bool = False
     checked_count: int = 0
+    skipped_paused_count: int = 0
     updated_count: int = 0
     stop_loss_count: int = 0
     anomaly_count: int = 0
     history_recorded_count: int = 0
     history_skipped_count: int = 0
     notification_suppressed: bool = False
+    dashboard_edited: bool = False
     outcomes: list[RepriceListingOutcome] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -945,6 +960,10 @@ def format_reprice_summary(result: RepriceRunResult) -> str:
         f"• Price updates {'simulated' if result.dry_run else 'applied'}: {result.updated_count}",
         f"• Stop-loss floor alerts: {result.stop_loss_count}",
     ]
+    if result.skipped_paused_count > 0:
+        lines.append(
+            f"• Repricer-paused (external/manual pricing): {result.skipped_paused_count}"
+        )
     if result.anomaly_count > 0:
         lines.append(f"• Anomalous competitors ignored: {result.anomaly_count}")
 
@@ -1151,6 +1170,41 @@ class RepricerService:
         active_rows = (
             await session.execute(stmt.order_by(DigisellerListing.id.asc()))
         ).all()
+
+        if active_rows:
+            pause_keys = [
+                reprice_paused_key(listing.digiseller_product_id)
+                for listing, _, _ in active_rows
+            ]
+            pause_rows = (
+                await session.scalars(
+                    select(SystemSetting).where(SystemSetting.key.in_(pause_keys))
+                )
+            ).all()
+            paused_pid_set = {
+                int(row.key[len(REPRICE_PAUSED_PREFIX) :])
+                for row in pause_rows
+                if row.key.startswith(REPRICE_PAUSED_PREFIX)
+                and row.key[len(REPRICE_PAUSED_PREFIX) :].isdigit()
+                and is_reprice_paused_value(row.value)
+            }
+            if paused_pid_set:
+                skipped_pids = [
+                    listing.digiseller_product_id
+                    for listing, _, _ in active_rows
+                    if listing.digiseller_product_id in paused_pid_set
+                ]
+                result.skipped_paused_count = len(skipped_pids)
+                logger.info(
+                    "RepricerService: skipping {} REPRICE_PAUSED listing(s): {}",
+                    len(skipped_pids),
+                    skipped_pids,
+                )
+                active_rows = [
+                    row
+                    for row in active_rows
+                    if row[0].digiseller_product_id not in paused_pid_set
+                ]
 
         result.checked_count = len(active_rows)
         if not active_rows:
@@ -1701,12 +1755,119 @@ class RepricerService:
 
                 summary_text = format_reprice_summary(result)
                 markup = build_reprice_alert_keyboard(result)
-                await send_telegram_text(
-                    bot,
-                    target_admin,
-                    summary_text,
-                    reply_markup=markup,
-                )
+
+                def _real_message_id(sent_obj: Any) -> Optional[int]:
+                    mid = getattr(sent_obj, "message_id", None)
+                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+                        return mid
+                    return None
+
+                async def _persist_live_msg_id(new_mid: Optional[int]) -> None:
+                    if new_mid is None:
+                        return
+                    live_row = await session.get(SystemSetting, REPRICER_LIVE_MSG_ID_KEY)
+                    if live_row is None:
+                        session.add(SystemSetting(key=REPRICER_LIVE_MSG_ID_KEY, value=str(new_mid)))
+                    else:
+                        live_row.value = str(new_mid)
+                    await session.flush()
+
+                live_setting = await session.get(SystemSetting, REPRICER_LIVE_MSG_ID_KEY)
+                saved_msg_id: Optional[int] = None
+                if (
+                    live_setting is not None
+                    and str(live_setting.value or "").strip().isdigit()
+                ):
+                    cand_mid = int(str(live_setting.value).strip())
+                    if cand_mid > 0:
+                        saved_msg_id = cand_mid
+
+                if only_anomaly_event:
+                    await send_telegram_text(
+                        bot,
+                        target_admin,
+                        summary_text,
+                        reply_markup=markup,
+                    )
+                elif saved_msg_id is not None:
+                    ts_line = f"\n\n🕒 Updated: {now_utc.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                    dash_text = (
+                        f"{summary_text}{ts_line}"
+                        if len(summary_text) + len(ts_line) <= 3950
+                        else summary_text[:3950]
+                    )
+                    need_fresh_send = False
+                    try:
+                        edit_fn = getattr(bot, "edit_message_text", None)
+                        if callable(edit_fn):
+                            try:
+                                await edit_fn(
+                                    chat_id=target_admin,
+                                    message_id=saved_msg_id,
+                                    text=dash_text,
+                                    disable_web_page_preview=True,
+                                    reply_markup=markup,
+                                )
+                            except TypeError:
+                                await edit_fn(
+                                    chat_id=target_admin,
+                                    message_id=saved_msg_id,
+                                    text=dash_text,
+                                    disable_web_page_preview=True,
+                                )
+                        else:
+                            await bot(
+                                EditMessageText(
+                                    chat_id=target_admin,
+                                    message_id=saved_msg_id,
+                                    text=dash_text,
+                                    disable_web_page_preview=True,
+                                    reply_markup=markup,
+                                )
+                            )
+                        result.dashboard_edited = True
+                    except Exception as edit_exc:
+                        err_low = str(edit_exc).lower()
+                        if "message is not modified" in err_low:
+                            result.dashboard_edited = True
+                        elif (
+                            "message to edit not found" in err_low
+                            or "message can't be edited" in err_low
+                            or "message_id_invalid" in err_low
+                        ):
+                            need_fresh_send = True
+                        else:
+                            logger.warning(
+                                "Failed updating live repricer dashboard msg {}: {}",
+                                saved_msg_id,
+                                edit_exc,
+                            )
+
+                    if need_fresh_send:
+                        sent_res = await send_telegram_text(
+                            bot,
+                            target_admin,
+                            dash_text,
+                            reply_markup=markup,
+                        )
+                        await _persist_live_msg_id(_real_message_id(sent_res))
+                    elif result.anomaly_count > 0 and any_anom_changed:
+                        # Critical anomaly alert with inline exclude/pin buttons still pushes to admin
+                        await send_telegram_text(
+                            bot,
+                            target_admin,
+                            summary_text,
+                            reply_markup=markup,
+                        )
+                else:
+                    sent_res = await send_telegram_text(
+                        bot,
+                        target_admin,
+                        summary_text,
+                        reply_markup=markup,
+                    )
+                    await _persist_live_msg_id(_real_message_id(sent_res))
+
                 await save_reprice_signatures(session, result)
 
         return result

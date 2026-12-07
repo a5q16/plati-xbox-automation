@@ -1308,3 +1308,102 @@ async def test_draft_preview_and_edits_survive_serverless_cold_start_restart(
     assert "Operation cancelled" in bot.sent_messages[-1]
     async with db_setup() as session:
         assert await session.get(SystemSetting, f"{ADMIN_DRAFT_EDIT_PREFIX}{ADMIN_ID}") is None
+
+
+async def test_publish_recreates_deleted_cached_pid_and_retries_product0(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    If cached PUBLISH_CREATED_PID points to a deleted product on Digiseller, verify it is
+    discarded and recreated cleanly, and transient 'product-0: Product not found' errors on
+    follow-up calls retry once.
+    """
+    from src.core.exceptions import DigisellerAPIError
+    from src.modules.telegram_bot import deal_cards
+    from src.modules.telegram_bot.deal_cards import (
+        PUBLISH_CREATED_PID_PREFIX,
+        publish_opportunity_listing,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_CREATE_INDEX_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS", 0.0)
+
+    opp_id = await seed_game_and_opportunity(
+        db_setup, product_id="9NDELPID0001", title="Recreated Game"
+    )
+    async with db_setup() as session:
+        session.add(SystemSetting(key=f"{PUBLISH_CREATED_PID_PREFIX}{opp_id}", value="999111"))
+
+    mock_digi = build_mock_digiseller(product_id=888222)
+    mock_digi.get_product_data = AsyncMock(
+        side_effect=DigisellerAPIError(-1, "product-0: Product not found")
+    )
+    form_calls = {"count": 0}
+
+    async def flaky_delivery_form(*_args, **_kwargs):
+        form_calls["count"] += 1
+        if form_calls["count"] == 1:
+            raise DigisellerAPIError(-1, "product-0: Product not found")
+        return {"retval": 0}
+
+    mock_digi.configure_delivery_form = AsyncMock(side_effect=flaky_delivery_form)
+    mock_digi.create_activation_help_option = AsyncMock(return_value={"retval": 0})
+
+    ok, msg = await publish_opportunity_listing(
+        opp_id,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    assert ok is True
+    assert "888222" in msg
+    mock_digi.create_uniquefixed_product.assert_awaited_once()
+    assert form_calls["count"] == 2
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{PUBLISH_CREATED_PID_PREFIX}{opp_id}") is None
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 888222)
+        )
+        assert listing is not None
+
+
+async def test_publish_nonfatal_delivery_form_failure_still_completes(
+    db_setup, configured_settings, monkeypatch
+):
+    """If configure_delivery_form keeps failing after retry, publish still succeeds."""
+    from src.core.exceptions import DigisellerAPIError
+    from src.modules.telegram_bot import deal_cards
+    from src.modules.telegram_bot.deal_cards import (
+        PUBLISH_CREATED_PID_PREFIX,
+        publish_opportunity_listing,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_CREATE_INDEX_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS", 0.0)
+
+    opp_id = await seed_game_and_opportunity(
+        db_setup, product_id="9NNONFATAL01", title="NonFatal Form Game"
+    )
+    mock_digi = build_mock_digiseller(product_id=888333)
+    mock_digi.configure_delivery_form = AsyncMock(
+        side_effect=DigisellerAPIError(-1, "product-0: Product not found")
+    )
+    mock_digi.create_activation_help_option = AsyncMock(return_value={"retval": 0})
+
+    ok, msg = await publish_opportunity_listing(
+        opp_id,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    assert ok is True
+    assert "888333" in msg
+    assert "⚠️" in msg or "form" in msg.lower() or "non-fatal" in msg.lower()
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{PUBLISH_CREATED_PID_PREFIX}{opp_id}") is None
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 888333)
+        )
+        assert listing is not None
