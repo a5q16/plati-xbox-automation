@@ -32,6 +32,7 @@ from src.modules.market_scanner._editions import (
     normalize_title_punctuation,
     strip_edition_markers,
 )
+from src.modules.market_scanner._http import _purge_non_ascii_cookies
 from src.modules.market_scanner.plati_analyzer import (
     _DIGIT_TO_ROMAN,
     _ROMAN_TO_DIGIT,
@@ -214,14 +215,17 @@ async def _fetch_live_store_via_xml(
             "</digiseller.request>"
         )
         try:
+            _purge_non_ascii_cookies(http_client)
             resp = await http_client.post(
                 PLATI_SELLER_GOODS_XML_URL,
                 content=xml_body.encode("utf-8"),
                 headers={"Content-Type": "application/xml", "Accept": "application/xml,text/xml"},
                 timeout=15.0,
             )
+            _purge_non_ascii_cookies(http_client)
             resp.raise_for_status()
         except Exception as exc:
+            _purge_non_ascii_cookies(http_client)
             logger.debug(
                 "Live store XML seller_goods fetch failed for seller_id={} page={}: {}",
                 seller_id,

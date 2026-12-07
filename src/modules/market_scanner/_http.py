@@ -17,6 +17,78 @@ from loguru import logger
 
 RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
+_HEADER_PUNCT_TRANS = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+    }
+)
+
+
+def _is_ascii_encodable(value: Optional[str]) -> bool:
+    """Return True when ``value`` is None or strictly ASCII-encodable."""
+    if value is None:
+        return True
+    try:
+        str(value).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _sanitize_header_text(value: str) -> str:
+    """Replace curly quotes/dashes and strip non-ASCII characters from header text."""
+    return value.translate(_HEADER_PUNCT_TRANS).encode("ascii", errors="ignore").decode("ascii")
+
+
+def _sanitize_headers(headers: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Return an ASCII-safe copy of ``headers`` so httpx never fails header encoding."""
+    if not headers:
+        return headers
+    sanitized: dict[str, Any] = {}
+    for key, val in headers.items():
+        clean_key = _sanitize_header_text(key) if isinstance(key, str) else key
+        sanitized[clean_key] = _sanitize_header_text(val) if isinstance(val, str) else val
+    return sanitized
+
+
+def _purge_non_ascii_cookies(client: httpx.AsyncClient) -> int:
+    """
+    Inspect ``client.cookies.jar`` and remove any cookie whose ``name`` or ``value``
+    is not strictly ASCII-encodable (keeping valid ASCII cookies such as ``__ddg1_``).
+    """
+    cookies = getattr(client, "cookies", None)
+    jar = getattr(cookies, "jar", None)
+    if jar is None or not callable(getattr(jar, "clear", None)):
+        return 0
+
+    try:
+        snapshot = list(jar)
+    except TypeError:
+        return 0
+
+    bad_cookies = [
+        (cookie.domain, cookie.path, cookie.name)
+        for cookie in snapshot
+        if cookie.name is not None
+        and (not _is_ascii_encodable(cookie.name) or not _is_ascii_encodable(cookie.value))
+    ]
+    removed = 0
+    for domain, path, name in bad_cookies:
+        try:
+            jar.clear(domain, path, name)
+            removed += 1
+        except KeyError:
+            pass
+    if removed:
+        logger.debug("Purged {} non-ASCII cookie(s) from HTTP client jar", removed)
+    return removed
+
 
 class RateLimitedHttpClient:
     """
@@ -121,20 +193,23 @@ class RateLimitedHttpClient:
         last_exc: Optional[Exception] = None
         effective_timeout = self._timeout_s if timeout_s is None else float(timeout_s)
         effective_retries = self._max_retries if max_retries is None else max(0, int(max_retries))
+        clean_headers = _sanitize_headers(headers)
 
         for attempt in range(effective_retries + 1):
             async with self._semaphore:
                 await self._throttle()
+                _purge_non_ascii_cookies(self._client)
                 try:
                     response = await self._client.request(
                         method,
                         url,
                         params=params,
-                        headers=headers,
+                        headers=clean_headers,
                         json=json,
                         timeout=effective_timeout,
                     )
-                except httpx.RequestError as exc:
+                except (httpx.RequestError, UnicodeEncodeError) as exc:
+                    _purge_non_ascii_cookies(self._client)
                     last_exc = exc
                     if attempt >= effective_retries:
                         raise
@@ -150,6 +225,7 @@ class RateLimitedHttpClient:
                     )
                     await asyncio.sleep(delay)
                     continue
+                _purge_non_ascii_cookies(self._client)
 
             if response.status_code in RETRYABLE_STATUS_CODES:
                 if attempt >= effective_retries:

@@ -4495,3 +4495,59 @@ async def test_collection_bundle_games_destiny2_gamingparadise_and_dlc_guard():
     assert [r.product_id for r in results] == [6214066, 5933598]
     assert results[0].seller_name == "GamingParadise"
     assert results[0].price_usd == Decimal("16.04")
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_http_client_purges_non_ascii_cookies_and_sanitizes_headers():
+    """
+    Regression for live UnicodeEncodeError crash:
+      1. A response setting a cookie containing U+2019 (e.g. ``Assassin’s Creed``) or a
+         non-ASCII cookie name is purged from ``client.cookies.jar`` while valid ASCII
+         cookies like ``__ddg1_`` remain intact.
+      2. A subsequent request succeeds without ``UnicodeEncodeError`` and still sends ``__ddg1_``.
+      3. Non-ASCII header values passed to ``_request()`` are sanitized cleanly.
+    """
+    from src.modules.market_scanner._http import RateLimitedHttpClient
+
+    captured_requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        captured_requests.append((url_str, dict(request.headers)))
+        if url_str.endswith("/first"):
+            return httpx.Response(
+                200,
+                text="ok-first",
+                headers=[
+                    (b"set-cookie", "last_game=Assassin\u2019s Creed; Path=/".encode("utf-8")),
+                    (b"set-cookie", "имя_куки=ascii_val; Path=/".encode("utf-8")),
+                    (b"set-cookie", b"__ddg1_=valid_ddg_token_123; Path=/"),
+                ],
+            )
+        return httpx.Response(200, text="ok-second")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        rate_http = RateLimitedHttpClient(client, min_delay_s=0.0, max_retries=0)
+
+        resp1 = await rate_http.get("https://plati.market/first")
+        assert resp1.status_code == 200
+        remaining_names = [cookie.name for cookie in client.cookies.jar]
+        assert remaining_names == ["__ddg1_"]
+
+        # Simulate a stale non-ASCII cookie injected directly before the next request
+        client.cookies.set("stale_unicode", "Red Dead\u2019s Redemption", domain="plati.market", path="/")
+
+        resp2 = await rate_http.get(
+            "https://plati.market/second",
+            headers={"X-Game-Title": "Assassin\u2019s Creed \u201cDeluxe\u201d \u2014 Тест"},
+        )
+        assert resp2.status_code == 200
+
+    assert len(captured_requests) == 2
+    _, second_headers = captured_requests[1]
+    assert "__ddg1_=valid_ddg_token_123" in second_headers.get("cookie", "")
+    assert "stale_unicode" not in second_headers.get("cookie", "")
+    assert "last_game" not in second_headers.get("cookie", "")
+    sanitized_game_hdr = second_headers["x-game-title"]
+    sanitized_game_hdr.encode("ascii")  # strictly ASCII
+    assert "Assassin's Creed \"Deluxe\" -" in sanitized_game_hdr

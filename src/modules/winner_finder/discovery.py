@@ -27,7 +27,7 @@ from decimal import Decimal
 import html
 import inspect
 import re
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -43,7 +43,7 @@ from src.modules.market_scanner._editions import (
     extract_edition,
     normalize_title_punctuation,
 )
-from src.modules.market_scanner._http import RateLimitedHttpClient
+from src.modules.market_scanner._http import RateLimitedHttpClient, _purge_non_ascii_cookies
 from src.modules.market_scanner.plati_analyzer import (
     PLATI_CATALOGUER_PRODUCTS_URL,
     XBOX_PLATFORM_ATTRIBUTE,
@@ -412,6 +412,19 @@ def _looks_obviously_rejected_in_prescreen(
     return False
 
 
+def _emit_progress(
+    progress_cb: Optional[Callable[[str], None]],
+    message: str,
+) -> None:
+    """Invoke optional progress callback safely without ever interrupting discovery."""
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(message)
+    except Exception as exc:
+        logger.debug("Discovery progress_cb error: {}", exc)
+
+
 class PlatiFirstDiscovery:
     """
     Coordinates Plati-First discovery (Source A popular cataloguer + Source B seed &
@@ -586,12 +599,16 @@ class PlatiFirstDiscovery:
     async def _post_xml(self, url: str, xml_body: str) -> httpx.Response:
         async with self._http._semaphore:  # noqa: SLF001
             await self._http._throttle()  # noqa: SLF001
-            resp = await self._raw_http.post(
-                url,
-                content=xml_body.encode("utf-8"),
-                headers={"Content-Type": "application/xml", "Accept": "application/xml,text/xml"},
-                timeout=15.0,
-            )
+            _purge_non_ascii_cookies(self._raw_http)
+            try:
+                resp = await self._raw_http.post(
+                    url,
+                    content=xml_body.encode("utf-8"),
+                    headers={"Content-Type": "application/xml", "Accept": "application/xml,text/xml"},
+                    timeout=15.0,
+                )
+            finally:
+                _purge_non_ascii_cookies(self._raw_http)
             resp.raise_for_status()
             return resp
 
@@ -1017,6 +1034,7 @@ class PlatiFirstDiscovery:
         seed_sellers: Optional[Sequence[str]] = None,
         excluded_xbox_pids: Optional[set[str]] = None,
         owned_store_title_keys: Optional[set[str]] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> tuple[list[DiscoveredCandidateCluster], DiscoveryStats]:
         """
         Execute the complete Plati-First discovery pipeline:
@@ -1048,6 +1066,11 @@ class PlatiFirstDiscovery:
                 all_listings_by_pid[item.product_id] = (
                     _merge_raw_listing(prev, item) if prev is not None else item
                 )
+
+        _emit_progress(
+            progress_cb,
+            "[2/4] Discovering candidates (Cataloguer + Seller Spy + Xbox Deals)...",
+        )
 
         # 1. Source A — Popularity-Sorted Xbox Catalog (up to 6 pages / 600 products)
         popular_items = await self.fetch_popular_xbox_catalog()
@@ -1114,6 +1137,10 @@ class PlatiFirstDiscovery:
             stats=stats,
         )
         stats.clusters_formed = len(clusters)
+        _emit_progress(
+            progress_cb,
+            f"[2/4] Discovering candidates (Cataloguer + Seller Spy + Xbox Deals)... -> {stats.clusters_formed} unique clusters",
+        )
 
         ranked_clusters = sorted(
             clusters.values(),
@@ -1128,90 +1155,123 @@ class PlatiFirstDiscovery:
         facet_auto_candidates: dict[int, tuple[int, str]] = {}
 
         async def _resolve_and_enrich(cluster: DiscoveredCandidateCluster) -> bool:
-            if cluster.cluster_key in store_title_keys:
-                stats.store_owned_excluded_count += 1
-                return False
-
-            cache_k = (cluster.canonical_title.lower(), cluster.edition.lower())
-            if cache_k not in xbox_cache:
-                try:
-                    xbox_cache[cache_k] = await self._xbox.search_xbox_product_by_title(
-                        cluster.canonical_title,
-                        edition=cluster.edition,
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        "Xbox match failed for {!r} ({}): {}",
-                        cluster.canonical_title,
-                        cluster.edition,
-                        exc,
-                    )
-                    xbox_cache[cache_k] = None
-
-            game = xbox_cache[cache_k]
-            stats.clusters_evaluated += 1
-            if game is None or not game.is_giftable:
-                stats.xbox_unmatched_or_nongiftable += 1
-                return False
-
-            if game.product_id in seen_xbox_pids:
-                return False
-            if (
-                game.product_id in store_xbox_pids
-                or canonical_store_key(game.title, game.edition) in store_title_keys
-            ):
-                stats.store_owned_excluded_count += 1
-                return False
-            seen_xbox_pids.add(game.product_id)
-
-            # Batch-refresh DisplayCatalog v7.0 live US pricing & giftable status
+            added_xbox_pid: Optional[str] = None
             try:
-                refreshed = await self._xbox.fetch_products_by_ids([game.product_id])
-                if refreshed:
-                    game = refreshed[0]
+                if cluster.cluster_key in store_title_keys:
+                    stats.store_owned_excluded_count += 1
+                    return False
+
+                cache_k = (cluster.canonical_title.lower(), cluster.edition.lower())
+                if cache_k not in xbox_cache:
+                    try:
+                        xbox_cache[cache_k] = await self._xbox.search_xbox_product_by_title(
+                            cluster.canonical_title,
+                            edition=cluster.edition,
+                        )
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.debug(
+                            "Xbox match failed for {!r} ({}): {}",
+                            cluster.canonical_title,
+                            cluster.edition,
+                            exc,
+                        )
+                        xbox_cache[cache_k] = None
+
+                game = xbox_cache[cache_k]
+                stats.clusters_evaluated += 1
+                if game is None or not game.is_giftable:
+                    stats.xbox_unmatched_or_nongiftable += 1
+                    return False
+
+                if game.product_id in seen_xbox_pids:
+                    return False
+                if (
+                    game.product_id in store_xbox_pids
+                    or canonical_store_key(game.title, game.edition) in store_title_keys
+                ):
+                    stats.store_owned_excluded_count += 1
+                    return False
+                seen_xbox_pids.add(game.product_id)
+                added_xbox_pid = game.product_id
+
+                # Batch-refresh DisplayCatalog v7.0 live US pricing & giftable status
+                try:
+                    refreshed = await self._xbox.fetch_products_by_ids([game.product_id])
+                    if refreshed:
+                        game = refreshed[0]
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.debug("DisplayCatalog refresh failed for {}: {}", game.product_id, exc)
+
+                if not game.is_giftable:
+                    stats.xbox_unmatched_or_nongiftable += 1
+                    return False
+
+                stats.xbox_matched_giftable += 1
+                meta, comp_listings = await self._collect_option_c_competitors(
+                    game,
+                    cluster_seed_listings=cluster.seed_listings,
+                )
+
+                # Harvest newly discovered lowest-priced / high-volume Xbox Code sellers
+                for rank_idx, comp in enumerate(comp_listings):
+                    if not comp.seller_id or comp.seller_id in queried_seller_ids:
+                        continue
+                    if comp.from_xbox_code_facet and (rank_idx < 3 or comp.sales_count >= 25):
+                        score = (10 if rank_idx < 3 else 0) + min(comp.sales_count, 100)
+                        prev_sc, prev_nm = facet_auto_candidates.get(
+                            comp.seller_id, (0, comp.seller_name)
+                        )
+                        facet_auto_candidates[comp.seller_id] = (
+                            prev_sc + score,
+                            prev_nm or comp.seller_name,
+                        )
+
+                cluster.xbox_game = game
+                cluster.competitor_listings = comp_listings
+                cluster.id_cb = meta.get("id_cb")
+                cluster.id_cs = list(meta.get("id_cs") or [])
+                cluster.cataloguer_q = str(meta.get("cataloguer_q") or cluster.canonical_title)
+                matched_clusters.append(cluster)
+                return True
             except Exception as exc:
-                logger.debug("DisplayCatalog refresh failed for {}: {}", game.product_id, exc)
-
-            if not game.is_giftable:
-                stats.xbox_unmatched_or_nongiftable += 1
+                if added_xbox_pid is not None:
+                    seen_xbox_pids.discard(added_xbox_pid)
+                stats.skipped_errors += 1
+                logger.warning(
+                    "Skipping candidate {!r} ({}) during discovery enrichment: {}",
+                    cluster.canonical_title,
+                    cluster.edition,
+                    exc,
+                )
                 return False
-
-            stats.xbox_matched_giftable += 1
-            meta, comp_listings = await self._collect_option_c_competitors(
-                game,
-                cluster_seed_listings=cluster.seed_listings,
-            )
-
-            # Harvest newly discovered lowest-priced / high-volume Xbox Code sellers
-            for rank_idx, comp in enumerate(comp_listings):
-                if not comp.seller_id or comp.seller_id in queried_seller_ids:
-                    continue
-                if comp.from_xbox_code_facet and (rank_idx < 3 or comp.sales_count >= 25):
-                    score = (10 if rank_idx < 3 else 0) + min(comp.sales_count, 100)
-                    prev_sc, prev_nm = facet_auto_candidates.get(
-                        comp.seller_id, (0, comp.seller_name)
-                    )
-                    facet_auto_candidates[comp.seller_id] = (
-                        prev_sc + score,
-                        prev_nm or comp.seller_name,
-                    )
-
-            cluster.xbox_game = game
-            cluster.competitor_listings = comp_listings
-            cluster.id_cb = meta.get("id_cb")
-            cluster.id_cs = list(meta.get("id_cs") or [])
-            cluster.cataloguer_q = str(meta.get("cataloguer_q") or cluster.canonical_title)
-            matched_clusters.append(cluster)
-            return True
 
         initial_probe_cap = min(
             len(ranked_clusters),
             max(resolved_max_candidates * 2, resolved_max_candidates + 10),
         )
-        for cluster in ranked_clusters[:initial_probe_cap]:
+        probe_slice = ranked_clusters[:initial_probe_cap]
+        total_probe = len(probe_slice)
+        for probe_idx, cluster in enumerate(probe_slice, start=1):
             if len(matched_clusters) >= resolved_max_candidates:
                 break
-            await _resolve_and_enrich(cluster)
+            before_errors = stats.skipped_errors
+            matched = await _resolve_and_enrich(cluster)
+            if progress_cb is not None:
+                if matched:
+                    _emit_progress(
+                        progress_cb,
+                        f"[2/4] Enriching [{probe_idx}/{total_probe}] {cluster.canonical_title} ({cluster.edition}) -> matched ({len(cluster.competitor_listings)} comps)",
+                    )
+                elif stats.skipped_errors > before_errors:
+                    _emit_progress(
+                        progress_cb,
+                        f"[2/4] Enriching [{probe_idx}/{total_probe}] {cluster.canonical_title} ({cluster.edition}) -> skip (enrichment error)",
+                    )
+                else:
+                    _emit_progress(
+                        progress_cb,
+                        f"[2/4] Enriching [{probe_idx}/{total_probe}] {cluster.canonical_title} ({cluster.edition}) -> skip (unmatched/owned)",
+                    )
 
         # 4. Source B (Wave 2) — Spy newly auto-discovered facet sellers if capacity remains
         wave2_budget = max(0, effective_auto_budget - wave1_auto_budget)
@@ -1265,7 +1325,12 @@ class PlatiFirstDiscovery:
                     clusters[extra.cluster_key] = extra
                     stats.clusters_formed = len(clusters)
                     extra_probed += 1
-                    await _resolve_and_enrich(extra)
+                    matched_extra = await _resolve_and_enrich(extra)
+                    if matched_extra:
+                        _emit_progress(
+                            progress_cb,
+                            f"[2/4] Wave 2 matched {extra.canonical_title} ({extra.edition}) -> {len(extra.competitor_listings)} comps",
+                        )
 
         # 5. Source D — Xbox US Active Deals Cross-Feed
         if len(matched_clusters) < resolved_max_candidates:
@@ -1299,43 +1364,57 @@ class PlatiFirstDiscovery:
             for game in sorted_deals:
                 if len(matched_clusters) >= resolved_max_candidates:
                     break
-                if not getattr(game, "is_giftable", True):
-                    continue
-                if game.product_id in seen_xbox_pids:
-                    continue
-                ckey = canonical_store_key(game.title, game.edition)
-                if game.product_id in store_xbox_pids or ckey in store_title_keys:
-                    stats.store_owned_excluded_count += 1
-                    continue
-                seen_xbox_pids.add(game.product_id)
-
+                added_deal_pid: Optional[str] = None
                 try:
+                    if not getattr(game, "is_giftable", True):
+                        continue
+                    if game.product_id in seen_xbox_pids:
+                        continue
+                    ckey = canonical_store_key(game.title, game.edition)
+                    if game.product_id in store_xbox_pids or ckey in store_title_keys:
+                        stats.store_owned_excluded_count += 1
+                        continue
+                    seen_xbox_pids.add(game.product_id)
+                    added_deal_pid = game.product_id
+
                     meta, comp_listings = await self._collect_option_c_competitors(
                         game,
                         cluster_seed_listings=[],
                     )
-                except Exception as exc:
-                    logger.debug("Source D Option C lookup failed for {}: {}", game.title, exc)
-                    continue
 
-                stats.source_d_xbox_deals += 1
-                stats.clusters_evaluated += 1
-                stats.xbox_matched_giftable += 1
-                matched_clusters.append(
-                    DiscoveredCandidateCluster(
-                        cluster_key=ckey,
-                        canonical_title=game.title,
-                        edition=game.edition or extract_edition(game.title),
-                        xbox_game=game,
-                        seed_listings=[],
-                        competitor_listings=comp_listings,
-                        id_cb=meta.get("id_cb"),
-                        id_cs=list(meta.get("id_cs") or []),
-                        cataloguer_q=str(meta.get("cataloguer_q") or game.title),
-                        discovered_via=["xbox_deals_cross_feed"],
-                        popularity_signal=15,
+                    stats.source_d_xbox_deals += 1
+                    stats.clusters_evaluated += 1
+                    stats.xbox_matched_giftable += 1
+                    matched_clusters.append(
+                        DiscoveredCandidateCluster(
+                            cluster_key=ckey,
+                            canonical_title=game.title,
+                            edition=game.edition or extract_edition(game.title),
+                            xbox_game=game,
+                            seed_listings=[],
+                            competitor_listings=comp_listings,
+                            id_cb=meta.get("id_cb"),
+                            id_cs=list(meta.get("id_cs") or []),
+                            cataloguer_q=str(meta.get("cataloguer_q") or game.title),
+                            discovered_via=["xbox_deals_cross_feed"],
+                            popularity_signal=15,
+                        )
                     )
-                )
+                    _emit_progress(
+                        progress_cb,
+                        f"[2/4] Source D deal matched: {game.title} ({game.edition}) -> {len(comp_listings)} comps",
+                    )
+                except Exception as exc:
+                    if added_deal_pid is not None:
+                        seen_xbox_pids.discard(added_deal_pid)
+                    stats.skipped_errors += 1
+                    logger.warning(
+                        "Skipping Source D deal {!r} ({}) during discovery enrichment: {}",
+                        getattr(game, "title", "?"),
+                        getattr(game, "product_id", "?"),
+                        exc,
+                    )
+                    continue
 
         if stats.store_owned_excluded_count > 0:
             logger.info(

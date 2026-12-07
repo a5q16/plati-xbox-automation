@@ -153,6 +153,7 @@ class DiscoveryStats(BaseModel):
     clusters_evaluated: int = 0
     xbox_matched_giftable: int = 0
     xbox_unmatched_or_nongiftable: int = 0
+    skipped_errors: int = 0
     seed_sellers_resolved: dict[str, int] = Field(default_factory=dict)
     auto_discovered_sellers: dict[str, int] = Field(default_factory=dict)
 
@@ -174,4 +175,5 @@ class WinnerFinderReport(BaseModel):
     total_competitors_rejected: int = 0
     rejection_counts_by_type: dict[str, int] = Field(default_factory=dict)
     llm_calls_total: int = 0
+    skipped_errors: int = 0
     errors: list[str] = Field(default_factory=list)

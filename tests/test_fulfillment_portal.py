@@ -1024,8 +1024,8 @@ async def test_vercel_cold_start_skips_init_db_and_scan_replies_immediately(
     """
     Verify:
       1. `src.main` sets `app.state.init_db_on_startup=False` when `VERCEL` env var is present.
-      2. `/scan` on Vercel (`VERCEL=1`) replies immediately in < 1s with the local_scan.py
-         instruction without opening DB or running ScannerService.
+      2. `/scan` on Vercel (`VERCEL=1`) replies immediately in < 1s with the
+         `run_winner_finder.py --max-candidates 40` instruction without opening DB or running ScannerService.
     """
     import importlib
     import src.main as unified_main
@@ -1056,7 +1056,7 @@ async def test_vercel_cold_start_skips_init_db_and_scan_replies_immediately(
     await dp.feed_update(bot, make_message_update("/scan", update_id=9001))  # type: ignore[arg-type]
     mock_scanner.run_scan_cycle.assert_not_awaited()
     assert bot.sent_messages == [
-        "💻 الفحص الشامل مفعّل على الحاسوب لتفادي مهلة السيرفر. شغّل الأمر التالي على جهازك لسحب العروض فوراً:\npython scripts/local_scan.py"
+        "💻 الفحص الشامل مفعّل على الحاسوب لتفادي مهلة السيرفر. شغّل الأمر التالي على جهازك لسحب العروض فوراً:\npython scripts/run_winner_finder.py --max-candidates 40"
     ]
 
 

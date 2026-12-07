@@ -1593,3 +1593,371 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
     assert seen_cataloguer_pages == [1, 2, 3, 4, 5, 6]
     assert stats.source_d_xbox_deals == 1
     assert any(c.xbox_game and c.xbox_game.product_id == "9NSRCDDEAL01" for c in clusters)
+
+
+async def test_winner_finder_per_candidate_error_isolation_discovery_and_evaluation(
+    db_setup, wf_settings
+):
+    """
+    Verify per-candidate error isolation in both PlatiFirstDiscovery and WinnerFinderEngine:
+      1. If one candidate raises during discovery enrichment (_collect_option_c_competitors),
+         it logs/counts ``skipped_errors`` while remaining candidates still complete.
+      2. If one candidate raises during evaluation in WinnerFinderEngine.run(), it increments
+         ``skipped_errors``, records the error message, and still returns & stages winners
+         from remaining candidates.
+    """
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+
+    broken_game = XboxGameData(
+        product_id="9NBROKEN0001",
+        title="Broken Game",
+        edition="Standard",
+        us_list_price_usd=Decimal("49.99"),
+        us_sale_price_usd=Decimal("20.00"),
+        is_on_sale=True,
+        is_giftable=True,
+    )
+    healthy_game = XboxGameData(
+        product_id="9NHEALTHY002",
+        title="Healthy Winner Game",
+        edition="Standard",
+        us_list_price_usd=Decimal("49.99"),
+        us_sale_price_usd=Decimal("20.00"),
+        is_on_sale=True,
+        is_giftable=True,
+    )
+
+    def disc_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.digiseller.com/api/cataloguer/front/products" in url and "sortBy=popular" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "content": {
+                        "items": [
+                            {
+                                "product_id": 700001,
+                                "name": [{"locale": "en-US", "value": "Broken Game Xbox Key"}],
+                                "price": 30.00,
+                                "currency": "USD",
+                                "month_sales": 100,
+                                "total_sales": 500,
+                                "seller_id": 278387,
+                                "seller_name": "LMAO_94",
+                            },
+                            {
+                                "product_id": 700002,
+                                "name": [{"locale": "en-US", "value": "Healthy Winner Game Xbox Key"}],
+                                "price": 29.50,
+                                "currency": "USD",
+                                "month_sales": 80,
+                                "total_sales": 400,
+                                "seller_id": 278387,
+                                "seller_name": "LMAO_94",
+                            },
+                        ]
+                    },
+                },
+            )
+        if "api.digiseller.ru/api/reviews" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "review": [
+                        {"id": i, "dateUtc": "06.12.2026 12:00:00", "type": "good"}
+                        for i in range(4)
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+
+    async def fake_search(title: str, edition: str | None = None) -> XboxGameData | None:
+        if "Broken" in title:
+            return broken_game
+        if "Healthy" in title:
+            return healthy_game
+        return None
+
+    mock_xbox.search_xbox_product_by_title = AsyncMock(side_effect=fake_search)
+    mock_xbox.fetch_products_by_ids = AsyncMock(side_effect=lambda ids: [broken_game if ids == ["9NBROKEN0001"] else healthy_game])
+    mock_xbox.fetch_deals_and_top_games = AsyncMock(return_value=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(disc_handler)) as http:
+        disc = PlatiFirstDiscovery(
+            http,
+            xbox_catalog=mock_xbox,
+            popular_pages=1,
+            max_auto_sellers=0,
+            min_delay_s=0.0,
+        )
+
+        async def fake_collect(game: XboxGameData, *, cluster_seed_listings: Any):
+            if game.product_id == "9NBROKEN0001":
+                raise RuntimeError("simulated option-c enrichment failure")
+            return (
+                {"id_cb": 404, "id_cs": [505], "cataloguer_q": "Healthy Winner Game"},
+                [
+                    PlatiRawListing(
+                        product_id=700002,
+                        title="Healthy Winner Game Xbox Key",
+                        price_usd=Decimal("29.50"),
+                        seller_id=278387,
+                        seller_name="LMAO_94",
+                        sales_count=400,
+                        from_xbox_code_facet=True,
+                        description="Official 25-digit Xbox digital key",
+                    )
+                ],
+            )
+
+        disc._collect_option_c_competitors = AsyncMock(side_effect=fake_collect)  # type: ignore[method-assign]
+        clusters, stats = await disc.discover_candidates(max_candidates=10, seed_sellers=[])
+
+    assert stats.skipped_errors == 1
+    assert len(clusters) == 1
+    assert clusters[0].xbox_game is not None
+    assert clusters[0].xbox_game.product_id == "9NHEALTHY002"
+
+    # Part 2: Evaluation isolation in WinnerFinderEngine.run()
+    eval_crash_cluster = DiscoveredCandidateCluster(
+        cluster_key="crash eval::standard",
+        canonical_title="Crash During Eval",
+        edition="Standard",
+        xbox_game=broken_game.model_copy(update={"product_id": "9NEVALCRASH1", "title": "Crash During Eval"}),
+        competitor_listings=[],
+    )
+    winner_cluster = clusters[0]
+
+    mock_disc = MagicMock(spec=PlatiFirstDiscovery)
+    mock_disc.discover_candidates = AsyncMock(return_value=([eval_crash_cluster, winner_cluster], stats))
+
+    now_utc = datetime(2026, 12, 6, 18, 0, 0, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(disc_handler)) as http:
+        wf_engine = WinnerFinderEngine(http, discovery=mock_disc, use_llm=False)
+        orig_evaluate = wf_engine.evaluate_cluster
+
+        async def guarded_eval(cluster: DiscoveredCandidateCluster, **kwargs: Any):
+            if cluster.xbox_game and cluster.xbox_game.product_id == "9NEVALCRASH1":
+                raise RuntimeError("simulated evaluation failure")
+            return await orig_evaluate(cluster, **kwargs)
+
+        wf_engine.evaluate_cluster = AsyncMock(side_effect=guarded_eval)  # type: ignore[method-assign]
+
+        async with db_setup() as session:
+            report = await wf_engine.run(session, max_candidates=10, now=now_utc)
+
+    assert len(report.winners) == 1
+    assert report.winners[0].xbox_game.product_id == "9NHEALTHY002"
+    assert report.winners[0].opportunity_id is not None
+    assert report.skipped_errors == 2  # 1 from discovery_stats + 1 from evaluation
+    assert len(report.errors) == 1
+    assert "Crash During Eval" in report.errors[0]
+
+    async with db_setup() as session:
+        opp = await session.get(MarketOpportunity, report.winners[0].opportunity_id)
+        assert opp is not None
+        assert opp.status == OpportunityStatus.pending_approval.value
+
+
+async def test_winner_finder_progress_cb_emits_live_stages_and_cli_flushes(
+    db_setup, wf_settings, capsys
+):
+    """
+    Verify ``progress_cb`` emits all 4 live pipeline stages across
+    ``WinnerFinderEngine.run()`` and ``PlatiFirstDiscovery.discover_candidates()``,
+    and that ``scripts.run_winner_finder._cli_progress`` prints immediately.
+    """
+    from scripts.run_winner_finder import _cli_progress
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+
+    async with db_setup() as session:
+        session.add(
+            XboxGame(
+                product_id="9NOWNEDSTORE1",
+                title="Owned Store Game",
+                edition="Standard",
+                us_list_price_usd=49.99,
+            )
+        )
+        await session.flush()
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=880001,
+                xbox_product_id="9NOWNEDSTORE1",
+                current_price_usd=29.00,
+                is_active=True,
+            )
+        )
+
+    winner_game = XboxGameData(
+        product_id="9NPROGWIN001",
+        title="Winner Quest",
+        edition="Standard",
+        us_list_price_usd=Decimal("49.99"),
+        us_sale_price_usd=Decimal("20.00"),
+        is_on_sale=True,
+        is_giftable=True,
+    )
+    skip_game = XboxGameData(
+        product_id="9NPROGSKIP02",
+        title="Low Profit Quest",
+        edition="Standard",
+        us_list_price_usd=Decimal("49.99"),
+        us_sale_price_usd=Decimal("25.00"),
+        is_on_sale=True,
+        is_giftable=True,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.digiseller.com/api/cataloguer/front/products" in url and "sortBy=popular" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "content": {
+                        "items": [
+                            {
+                                "product_id": 810001,
+                                "name": [{"locale": "en-US", "value": "Winner Quest Xbox Key"}],
+                                "price": 29.00,
+                                "currency": "USD",
+                                "month_sales": 90,
+                                "total_sales": 300,
+                                "seller_id": 278387,
+                                "seller_name": "LMAO_94",
+                            },
+                            {
+                                "product_id": 810002,
+                                "name": [{"locale": "en-US", "value": "Low Profit Quest Xbox Key"}],
+                                "price": 24.00,
+                                "currency": "USD",
+                                "month_sales": 40,
+                                "total_sales": 100,
+                                "seller_id": 278387,
+                                "seller_name": "LMAO_94",
+                            },
+                        ]
+                    },
+                },
+            )
+        if "api.digiseller.ru/api/reviews" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "review": [
+                        {"id": i, "dateUtc": "06.12.2026 12:00:00", "type": "good"}
+                        for i in range(4)
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+    mock_xbox.search_xbox_product_by_title = AsyncMock(
+        side_effect=lambda title, edition=None: winner_game if "Winner Quest" in title else skip_game
+    )
+    mock_xbox.fetch_products_by_ids = AsyncMock(
+        side_effect=lambda ids: [winner_game if ids == ["9NPROGWIN001"] else skip_game]
+    )
+    mock_xbox.fetch_deals_and_top_games = AsyncMock(return_value=[])
+
+    progress_lines: list[str] = []
+    now_utc = datetime(2026, 12, 6, 18, 0, 0, tzinfo=timezone.utc)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        disc = PlatiFirstDiscovery(
+            http,
+            xbox_catalog=mock_xbox,
+            popular_pages=1,
+            max_auto_sellers=0,
+            min_delay_s=0.0,
+        )
+
+        async def fake_collect(game: XboxGameData, *, cluster_seed_listings: Any):
+            if game.product_id == "9NPROGWIN001":
+                return (
+                    {"id_cb": 111, "id_cs": [222], "cataloguer_q": "Winner Quest"},
+                    [
+                        PlatiRawListing(
+                            product_id=810001,
+                            title="Winner Quest Xbox Key",
+                            price_usd=Decimal("29.00"),
+                            seller_id=278387,
+                            seller_name="LMAO_94",
+                            sales_count=300,
+                            from_xbox_code_facet=True,
+                            description="Official 25-digit Xbox key",
+                        ),
+                        PlatiRawListing(
+                            product_id=810099,
+                            title="Winner Quest Trader — trading bot Xbox",
+                            price_usd=Decimal("3.50"),
+                            seller_id=999000,
+                            seller_name="BotSeller",
+                            sales_count=10,
+                            from_xbox_code_facet=True,
+                        ),
+                    ],
+                )
+            return (
+                {"id_cb": 112, "id_cs": [223], "cataloguer_q": "Low Profit Quest"},
+                [
+                    PlatiRawListing(
+                        product_id=810002,
+                        title="Low Profit Quest Xbox Key",
+                        price_usd=Decimal("24.00"),
+                        seller_id=278387,
+                        seller_name="LMAO_94",
+                        sales_count=100,
+                        from_xbox_code_facet=True,
+                        description="Official 25-digit Xbox key",
+                    )
+                ],
+            )
+
+        disc._collect_option_c_competitors = AsyncMock(side_effect=fake_collect)  # type: ignore[method-assign]
+        wf_engine = WinnerFinderEngine(http, discovery=disc, use_llm=False)
+
+        async with db_setup() as session:
+            report = await wf_engine.run(
+                session,
+                max_candidates=10,
+                fetch_live_store=False,
+                now=now_utc,
+                progress_cb=progress_lines.append,
+            )
+
+    assert len(report.winners) == 1
+    assert any(
+        line.startswith("[1/4] Fetching own live store listings to exclude... -> 1 owned titles excluded")
+        for line in progress_lines
+    )
+    assert any(
+        line.startswith("[2/4] Discovering candidates (Cataloguer + Seller Spy + Xbox Deals)... -> 2 unique clusters")
+        for line in progress_lines
+    )
+    assert any("[2/4] Enriching [" in line for line in progress_lines)
+    assert any(
+        "[3/4] Checking [" in line and "Winner Quest (Standard) ... WINNER! (+$" in line
+        for line in progress_lines
+    )
+    assert any(
+        "[3/4] Checking [" in line and "Low Profit Quest (Standard) ... skip (" in line
+        for line in progress_lines
+    )
+    assert any(
+        line.startswith("[4/4] Completed in ")
+        and "Winners: 1" in line
+        and "Anomalies filtered: 1" in line
+        and "Groq calls: 0" in line
+        for line in progress_lines
+    )
+
+    _cli_progress("[1/4] CLI flush test")
+    assert "[1/4] CLI flush test" in capsys.readouterr().out

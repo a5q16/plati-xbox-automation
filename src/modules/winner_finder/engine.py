@@ -27,7 +27,8 @@ from decimal import ROUND_HALF_UP, Decimal
 import inspect
 import json
 import math
-from typing import Any, Optional, Sequence
+import time
+from typing import Any, Callable, Optional, Sequence
 
 import httpx
 from loguru import logger
@@ -96,6 +97,19 @@ def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _round2(val: Decimal) -> Decimal:
     return val.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def _emit_progress(
+    progress_cb: Optional[Callable[[str], None]],
+    message: str,
+) -> None:
+    """Invoke optional progress callback safely without interrupting evaluation."""
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(message)
+    except Exception as exc:
+        logger.debug("WinnerFinder progress_cb error: {}", exc)
 
 
 def _detect_db_dialect(database_url: str) -> str:
@@ -661,11 +675,13 @@ class WinnerFinderEngine:
         digiseller_client: Optional[Any] = None,
         fetch_live_store: bool = True,
         now: Optional[datetime] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> WinnerFinderReport:
         """
         Execute the full read-only discovery + DB staging Winner Finder pipeline.
         Never publishes listings or modifies prices on Digiseller.
         """
+        wall_start = time.monotonic()
         started_at = _ensure_utc(now) or datetime.now(tz=timezone.utc)
         db_dialect = _detect_db_dialect(settings.DATABASE_URL)
         resolved_max_candidates = max(
@@ -679,6 +695,7 @@ class WinnerFinderEngine:
 
         if session is not None and await is_panic_stopped(session):
             logger.warning("PANIC_STOP is active — aborting Winner Finder run")
+            _emit_progress(progress_cb, "[1/4] PANIC_STOP active — scan aborted.")
             finished_at = datetime.now(tz=timezone.utc)
             return WinnerFinderReport(
                 started_at=started_at,
@@ -689,6 +706,10 @@ class WinnerFinderEngine:
                 database_dialect=db_dialect,
             )
 
+        _emit_progress(
+            progress_cb,
+            "[1/4] Fetching own live store listings to exclude...",
+        )
         resolved_digi = digiseller_client if digiseller_client is not None else self._digiseller_client
         store_index = await load_live_store_owned_index(
             session,
@@ -696,6 +717,19 @@ class WinnerFinderEngine:
             digiseller_client=resolved_digi if fetch_live_store else None,
             allow_mock_http=True,
         )
+        owned_excluded_count = len(store_index.owned_title_keys) or len(store_index.active_xbox_pids)
+        _emit_progress(
+            progress_cb,
+            f"[1/4] Fetching own live store listings to exclude... -> {owned_excluded_count} owned titles excluded",
+        )
+
+        phase2_emitted = False
+
+        def _disc_progress(message: str) -> None:
+            nonlocal phase2_emitted
+            if "[2/4]" in message:
+                phase2_emitted = True
+            _emit_progress(progress_cb, message)
 
         disc_kwargs: dict[str, Any] = {
             "session": session,
@@ -711,10 +745,18 @@ class WinnerFinderEngine:
                 disc_kwargs["excluded_xbox_pids"] = set(store_index.active_xbox_pids)
             if accepts_kwargs or "owned_store_title_keys" in sig.parameters:
                 disc_kwargs["owned_store_title_keys"] = set(store_index.owned_title_keys)
+            if progress_cb is not None and (accepts_kwargs or "progress_cb" in sig.parameters):
+                disc_kwargs["progress_cb"] = _disc_progress
         except (TypeError, ValueError):
             pass
 
         clusters, discovery_stats = await self._discovery.discover_candidates(**disc_kwargs)
+        if progress_cb is not None and not phase2_emitted:
+            clusters_formed = getattr(discovery_stats, "clusters_formed", 0) or len(clusters)
+            _emit_progress(
+                progress_cb,
+                f"[2/4] Discovering candidates (Cataloguer + Seller Spy + Xbox Deals)... -> {clusters_formed} unique clusters",
+            )
 
         accounts: list[MSAccount] = []
         active_listing_pids: set[str] = set(store_index.active_xbox_pids)
@@ -774,9 +816,15 @@ class WinnerFinderEngine:
         llm_calls_total = 0
 
         gate5_store_owned_excluded = 0
-        for cluster in clusters:
-            if cluster.xbox_game is None:
-                continue
+        eval_skipped_errors = 0
+        evaluable_clusters = [c for c in clusters if c.xbox_game is not None]
+        total_evaluable = len(evaluable_clusters)
+
+        for idx, cluster in enumerate(evaluable_clusters, start=1):
+            game = cluster.xbox_game
+            assert game is not None
+            title_label = game.title or cluster.canonical_title
+            edition_label = game.edition or cluster.edition or "Standard"
             try:
                 ev = await self.evaluate_cluster(
                     cluster,
@@ -790,15 +838,25 @@ class WinnerFinderEngine:
                     store_index=store_index,
                 )
             except Exception as exc:
-                logger.exception(
-                    "WinnerFinder evaluation error for {}: {}",
-                    cluster.canonical_title,
+                eval_skipped_errors += 1
+                logger.warning(
+                    "Skipping candidate {!r} ({}) during evaluation: {}",
+                    title_label,
+                    edition_label,
                     exc,
                 )
                 errors.append(f"{cluster.canonical_title}: {exc}")
+                _emit_progress(
+                    progress_cb,
+                    f"[3/4] Checking [{idx}/{total_evaluable}] {title_label} ({edition_label}) ... skip (error: {exc})",
+                )
                 continue
 
             if ev is None:
+                _emit_progress(
+                    progress_cb,
+                    f"[3/4] Checking [{idx}/{total_evaluable}] {title_label} ({edition_label}) ... skip (empty_evaluation)",
+                )
                 continue
             if ev.gate_failure_reason == "gate5_already_in_live_store":
                 gate5_store_owned_excluded += 1
@@ -812,8 +870,17 @@ class WinnerFinderEngine:
 
             if ev.is_eligible:
                 raw_winners.append(ev)
+                _emit_progress(
+                    progress_cb,
+                    f"[3/4] Checking [{idx}/{total_evaluable}] {title_label} ({edition_label}) ... WINNER! (+${ev.expected_net_profit_usd:.2f})",
+                )
             else:
                 rejected_candidates.append(ev)
+                reason = ev.gate_failure_reason or "ineligible"
+                _emit_progress(
+                    progress_cb,
+                    f"[3/4] Checking [{idx}/{total_evaluable}] {title_label} ({edition_label}) ... skip ({reason})",
+                )
 
         if gate5_store_owned_excluded > 0:
             discovery_stats.store_owned_excluded_count += gate5_store_owned_excluded
@@ -824,6 +891,13 @@ class WinnerFinderEngine:
         ranked_winners = rank_winners(raw_winners, now=started_at)
         finished_at = datetime.now(tz=timezone.utc)
         elapsed = round(max(0.0, (finished_at - started_at).total_seconds()), 2)
+        wall_elapsed = max(0.0, time.monotonic() - wall_start)
+        total_skipped_errors = int(getattr(discovery_stats, "skipped_errors", 0) or 0) + eval_skipped_errors
+
+        _emit_progress(
+            progress_cb,
+            f"[4/4] Completed in {wall_elapsed:.1f}s | Winners: {len(ranked_winners)} | Anomalies filtered: {total_rejected_comps} | Groq calls: {llm_calls_total}",
+        )
 
         return WinnerFinderReport(
             started_at=started_at,
@@ -840,6 +914,7 @@ class WinnerFinderEngine:
             total_competitors_rejected=total_rejected_comps,
             rejection_counts_by_type=rejection_counts,
             llm_calls_total=llm_calls_total,
+            skipped_errors=total_skipped_errors,
             errors=errors,
         )
 
@@ -854,6 +929,7 @@ async def run_winner_finder(
     seed_sellers: Optional[Sequence[str]] = None,
     digiseller_client: Optional[Any] = None,
     now: Optional[datetime] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> WinnerFinderReport:
     """Convenience entrypoint running ``WinnerFinderEngine`` end-to-end."""
     engine = WinnerFinderEngine(
@@ -868,4 +944,5 @@ async def run_winner_finder(
         seed_sellers=seed_sellers,
         digiseller_client=digiseller_client,
         now=now,
+        progress_cb=progress_cb,
     )

@@ -99,7 +99,7 @@ def format_cli_report_summary(report: WinnerFinderReport) -> str:
         f"Rejected anomalies/non-keys: {report.total_competitors_rejected} "
         f"({report.rejection_counts_by_type or {}})",
         f"  Groq LLM calls made: {report.llm_calls_total}",
-        f"  Hard-Gate Winners: {len(report.winners)} | Gate-Rejected Candidates: {len(report.rejected_candidates)}",
+        f"  Hard-Gate Winners: {len(report.winners)} | Gate-Rejected Candidates: {len(report.rejected_candidates)} | Skipped Errors: {report.skipped_errors}",
     ]
 
     if report.winners:
@@ -132,6 +132,11 @@ def format_cli_report_summary(report: WinnerFinderReport) -> str:
     return "\n".join(lines)
 
 
+def _cli_progress(message: str) -> None:
+    """Print live progress immediately so Windows CMD never appears frozen."""
+    print(message, flush=True)
+
+
 async def run_cli(args: argparse.Namespace) -> int:
     print_sqlite_warning_if_needed()
 
@@ -160,6 +165,7 @@ async def run_cli(args: argparse.Namespace) -> int:
             report = await wf_engine.run(
                 session,
                 max_candidates=max(1, int(args.max_candidates)),
+                progress_cb=_cli_progress,
             )
 
         if bot is not None and report.winners:
