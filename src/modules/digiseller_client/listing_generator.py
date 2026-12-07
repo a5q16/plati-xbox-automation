@@ -42,10 +42,31 @@ DEFAULT_LLM_MODEL = "gpt-4o-mini"
 DEFAULT_LLM_TIMEOUT_S = 15.0
 DEFAULT_COVER_TIMEOUT_S = 15.0
 DEFAULT_COVER_SIZE: tuple[int, int] = (800, 800)
-MAX_TITLE_LENGTH = 200
+MAX_TITLE_LENGTH = 100
 OFFICIAL_XBOX_REDEEM_URL = "https://www.xbox.com/en-us/redeem"
 _URL_REGEX = re.compile(r"https?://[^\s<>\"')\]}]+", re.IGNORECASE)
 _VERCEL_DOMAIN_REGEX = re.compile(r"\b[a-z0-9.-]+\.vercel\.app(?:/[^\s<>\"')\]}]*)?", re.IGNORECASE)
+_TRADEMARK_RE = re.compile(r"[™®©]+")
+_PAREN_PLATFORM_RE = re.compile(
+    r"[\(\[]\s*(?:for\s+)?xbox(?:\s*(?:one|series\s*[xs/|&\s]*|live|360|store|play\s*anywhere|xbox|and|[xs/|&,+-]))*\s*[\)\]]",
+    re.IGNORECASE,
+)
+_COMBINED_PLATFORM_RE = re.compile(
+    r"(?:^|\s*[-–—:|/,+&]\s*|\s+)"
+    r"(?:for\s+)?xbox\s+(?:one|series\s*(?:x\s*[/|&]?\s*s|xs|x|s))"
+    r"(?:\s*(?:&|and|/|\||,|\+)\s*(?:for\s+)?(?:xbox\s+)?(?:one|series\s*(?:x\s*[/|&]?\s*s|xs|x|s)))*",
+    re.IGNORECASE,
+)
+_STANDALONE_PLATFORM_RE = re.compile(
+    r"(?:\s*[-–—:|/,+&]\s*|\s+)"
+    r"(?:for\s+)?(?:xbox\s+series\s*(?:x\s*[/|&]?\s*s|xs|x|s)|xbox\s+one|xbox)\b",
+    re.IGNORECASE,
+)
+_DUP_PLATFORM_RE = re.compile(
+    r"(?:\bxbox(?:\s+(?:one|series\s*(?:x\s*[/|&]?\s*s|xs|x|s)))?"
+    r"(?:\s*(?:&|and|/|\||,|\+)\s*(?:xbox\s+)?(?:one|series\s*(?:x\s*[/|&]?\s*s|xs|x|s)))*)",
+    re.IGNORECASE,
+)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -172,9 +193,25 @@ def _resolve_env_setting(
 # ------------------------------------------------------------------ #
 
 
+def _strip_platform_noise(title: str) -> str:
+    """Strip embedded/trailing Xbox platform noise and trademark symbols from a raw store title."""
+    original = " ".join((title or "").split())
+    if not original:
+        return "Xbox Game"
+
+    cleaned = _TRADEMARK_RE.sub("", original)
+    cleaned = _PAREN_PLATFORM_RE.sub(" ", cleaned)
+    cleaned = _COMBINED_PLATFORM_RE.sub(" ", cleaned)
+    cleaned = _STANDALONE_PLATFORM_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"^[\s\-–—:|/,+&]+|[\s\-–—:|/,+&]+$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+[-–—/|]\s*$", "", cleaned).strip()
+    return cleaned or original
+
+
 def _format_display_title(title: str, edition: str | None) -> str:
-    """Combine game title and edition without duplicating an existing edition label."""
-    clean_title = " ".join(title.split()) or "Xbox Game"
+    """Combine cleaned game title and edition without duplicating platform noise or edition."""
+    clean_title = _strip_platform_noise(title)
     if not edition:
         return clean_title
 
@@ -191,13 +228,63 @@ def _format_display_title(title: str, edition: str | None) -> str:
     return f"{clean_title} {edition_label}"
 
 
-def _truncate_title(text: str, max_length: int = MAX_TITLE_LENGTH) -> str:
-    """Trim SEO title cleanly to Digiseller length limits."""
+_EN_TITLE_SUFFIXES: tuple[str, ...] = (
+    " — Xbox One & Series X|S 25-Digit Key (US) | Instant",
+    " — Xbox One & Series X|S KEY (US)",
+    " — Xbox KEY (US)",
+)
+_RU_TITLE_SUFFIXES: tuple[str, ...] = (
+    " — КЛЮЧ 25 символов Xbox One & Series X|S (US)",
+    " — КЛЮЧ Xbox One & Series X|S (US)",
+    " — КЛЮЧ Xbox (US)",
+)
+
+
+def _build_title_with_preserved_suffix(
+    display_name: str,
+    *,
+    is_ru: bool,
+    max_length: int = MAX_TITLE_LENGTH,
+) -> str:
+    """
+    Pick the richest SEO suffix that fits within ``max_length`` without truncating
+    off ``KEY`` / ``КЛЮЧ`` or ``(US)``; if even the compact suffix exceeds ``max_length``,
+    trim ``display_name`` cleanly before appending the compact fallback suffix.
+    """
+    suffix_candidates = _RU_TITLE_SUFFIXES if is_ru else _EN_TITLE_SUFFIXES
+    fallback_suffix = suffix_candidates[-1]
+    clean_name = " ".join(display_name.split()) or "Xbox Game"
+    for suffix in suffix_candidates:
+        candidate = f"{clean_name}{suffix}"
+        if len(candidate) <= max_length:
+            return candidate
+
+    available = max(8, max_length - len(fallback_suffix))
+    clipped_name = clean_name
+    if len(clipped_name) > available:
+        word_cut = clipped_name[:available].rsplit(" ", 1)[0].rstrip(" -|—/,")
+        clipped_name = word_cut or clipped_name[:available].rstrip(" -|—/,")
+    return f"{clipped_name}{fallback_suffix}"[:max_length]
+
+
+def _dedupe_platform_phrases(text: str) -> str:
+    """Remove redundant earlier Xbox platform phrases when a title contains more than one."""
     clean = " ".join(text.split())
-    if len(clean) <= max_length:
+    matches = list(_DUP_PLATFORM_RE.finditer(clean))
+    if len(matches) <= 1:
         return clean
-    clipped = clean[: max_length - 1].rsplit(" ", 1)[0].rstrip(" -|—/")
-    return f"{clipped}…" if clipped else clean[:max_length]
+
+    # Keep the final platform mention (in the marketplace suffix) and strip earlier noise
+    parts: list[str] = []
+    cursor = 0
+    for match in matches[:-1]:
+        parts.append(clean[cursor : match.start()])
+        cursor = match.end()
+    parts.append(clean[cursor:])
+    deduped = re.sub(r"\s{2,}", " ", "".join(parts))
+    deduped = re.sub(r"\s+([—\-|])", r" \1", deduped)
+    deduped = re.sub(r"([—\-|])\s*\1+", r"\1", deduped)
+    return deduped.strip()
 
 
 def _sanitize_public_urls(text: str) -> str:
@@ -226,12 +313,8 @@ def build_template_listing_copy(game: XboxGameData, portal_url: str = "") -> Lis
     del portal_url
     display_name = _format_display_title(game.title, game.edition)
 
-    title_en = _truncate_title(
-        f"{display_name} — Xbox Series X|S / One 25-Digit Key (US) | Instant"
-    )
-    title_ru = _truncate_title(
-        f"{display_name} — Ключ 25 символов Xbox Series X|S / One (US) | Автовыдача"
-    )
+    title_en = _build_title_with_preserved_suffix(display_name, is_ru=False)
+    title_ru = _build_title_with_preserved_suffix(display_name, is_ru=True)
 
     description_en = (
         f"🎮 {display_name}\n\n"
@@ -293,6 +376,15 @@ def _strip_markdown_fences(raw_text: str) -> str:
     return stripped.strip()
 
 
+def _finalize_llm_title(raw_title: str, *, is_ru: bool) -> str:
+    """Deduplicate Xbox platform tokens and enforce <= 100 chars while keeping KEY/КЛЮЧ + (US)."""
+    deduped = _dedupe_platform_phrases(raw_title)
+    if len(deduped) <= MAX_TITLE_LENGTH:
+        return deduped
+    base = re.split(r"\s+[—|]\s+|\s+-\s+", deduped, maxsplit=1)[0]
+    return _build_title_with_preserved_suffix(_strip_platform_noise(base), is_ru=is_ru)
+
+
 def _parse_llm_response(raw_content: str, *, portal_url: str = "") -> ListingCopy:
     del portal_url
     cleaned = _strip_markdown_fences(raw_content)
@@ -317,8 +409,8 @@ def _parse_llm_response(raw_content: str, *, portal_url: str = "") -> ListingCop
         ).strip()
 
     return ListingCopy(
-        title_ru=_truncate_title(fields["title_ru"]),
-        title_en=_truncate_title(fields["title_en"]),
+        title_ru=_finalize_llm_title(fields["title_ru"], is_ru=True),
+        title_en=_finalize_llm_title(fields["title_en"], is_ru=False),
         description_ru=fields["description_ru"],
         description_en=fields["description_en"],
         used_llm=True,
@@ -359,7 +451,8 @@ async def _request_llm_copy(
         f"Product ID: {game.product_id}\n"
         f"Edition: {game.edition or 'Standard'}\n"
         f"Allowed URL (the ONLY link permitted): {OFFICIAL_XBOX_REDEEM_URL}\n"
-        "Keep titles concise (under 140 chars) and SEO-rich in both Russian and English."
+        f"Keep titles strictly <= {MAX_TITLE_LENGTH} chars, never repeat Xbox platform strings twice, "
+        "and always preserve KEY / КЛЮЧ and (US) in both English and Russian titles."
     )
 
     response = await http.post(

@@ -12,10 +12,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import json
+import re
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from urllib.parse import quote
 
+import httpx
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.filters import Command, CommandObject, StateFilter
@@ -46,9 +48,15 @@ from src.db.models import (
 from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.digiseller_client.listing_generator import (
     COVER_BADGES,
+    _strip_platform_noise,
     generate_cover_image,
     generate_listing_copy,
 )
+from src.modules.market_scanner._editions import (
+    normalize_title_punctuation,
+    strip_edition_markers,
+)
+from src.modules.market_scanner.repricer import PLATI_COMP_CACHE_PREFIX
 from src.modules.telegram_bot._helpers import (
     SessionFactory,
     ensure_utc,
@@ -61,8 +69,15 @@ from src.modules.telegram_bot._helpers import (
 from src.modules.telegram_bot.guards import AdminOnlyFilter
 
 _TWO_DP = Decimal("0.01")
-DEFAULT_DIGISELLER_CATEGORY_ID = 20884
+DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID = 20887
+DEFAULT_DIGISELLER_CATEGORY_ID = DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID
+DEFAULT_DIGISELLER_CATEGORY_NAME = "Activation keys > Games > Miscellaneous"
 IGNORE_DAYS = 7
+
+_PLATI_CATEGORIES_TREE_URL = "https://api.digiseller.ru/api/dictionary/platforms/categories/plati"
+_PLATI_PRODUCT_DATA_URL = "https://api.digiseller.ru/api/products/{product_id}/data"
+_PLATI_CATEGORY_CACHE_TTL_SECONDS = 3600.0
+_PLATI_CATEGORY_CACHE: dict[str, Any] = {"ts": 0.0, "tree": []}
 
 PUBLISH_DRAFT_PREFIX = "PUBLISH_DRAFT:"
 PUBLISH_DRAFT_TTL_SECONDS = 86400  # 24 hours
@@ -146,30 +161,32 @@ async def _call_with_product0_retry(
     action_name: str,
     fn: Any,
     *args: Any,
+    _max_retries: int = 1,
     **kwargs: Any,
 ) -> Any:
-    """Invoke a Digiseller follow-up call, retrying once after 2.0s on ``product-0`` lag."""
-    try:
-        res = fn(*args, **kwargs)
-        if inspect.isawaitable(res):
-            return await res
-        return res
-    except PanicStopError:
-        raise
-    except Exception as exc:
-        if not _is_product_not_found_error(exc):
+    """Invoke a Digiseller follow-up call, retrying on ``product-0`` indexing lag."""
+    attempt = 0
+    while True:
+        try:
+            res = fn(*args, **kwargs)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        except PanicStopError:
             raise
-        logger.warning(
-            "{} hit Digiseller product-0 / indexing lag ({}); retrying once after {:.1f}s...",
-            action_name,
-            exc,
-            DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS,
-        )
-        await asyncio.sleep(DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS)
-        res = fn(*args, **kwargs)
-        if inspect.isawaitable(res):
-            return await res
-        return res
+        except Exception as exc:
+            if attempt >= _max_retries or not _is_product_not_found_error(exc):
+                raise
+            attempt += 1
+            logger.warning(
+                "{} hit Digiseller product-0 / indexing lag ({}); retrying ({}/{}) after {:.1f}s...",
+                action_name,
+                exc,
+                attempt,
+                _max_retries,
+                DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS,
+            )
+            await asyncio.sleep(DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS)
 
 
 def _resolve_portal_url() -> str:
@@ -691,25 +708,703 @@ def _build_game_data(game: XboxGame) -> XboxGameData:
     )
 
 
-async def _resolve_category_ids(session: Any) -> tuple[int, Optional[int]]:
-    raw_cat = await resolve_runtime_setting(
-        session,
-        "DIGISELLER_CATEGORY_ID",
-        default=str(DEFAULT_DIGISELLER_CATEGORY_ID),
-    )
-    try:
-        category_id = int(raw_cat)
-    except ValueError:
-        category_id = DEFAULT_DIGISELLER_CATEGORY_ID
+_CATEGORY_WORD_RE = re.compile(r"[a-z0-9а-яё]+", re.IGNORECASE)
+_CATEGORY_ROMAN_TO_DIGIT = {
+    "i": "1",
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+}
+_CATEGORY_DIGIT_TO_ROMAN = {v: k for k, v in _CATEGORY_ROMAN_TO_DIGIT.items()}
+_CATEGORY_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "and",
+        "or",
+        "for",
+        "in",
+        "on",
+        "to",
+        "with",
+        "edition",
+        "saga",
+        "bundle",
+        "collection",
+        "complete",
+        "remastered",
+        "enhanced",
+        "definitive",
+        "standard",
+        "standart",
+        "ultimate",
+        "deluxe",
+        "gold",
+        "ultra",
+        "premium",
+        "goty",
+        "game",
+        "games",
+        "key",
+        "keys",
+        "home",
+        "activation",
+        "cd",
+        "xbox",
+        "microsoft",
+        "store",
+        "one",
+        "series",
+        "xs",
+        "x",
+        "s",
+        "digital",
+        "version",
+        "cross",
+        "gen",
+        "ключи",
+        "ключ",
+        "активации",
+        "игр",
+        "игры",
+        "пин",
+        "коды",
+        "разные",
+        "miscellaneous",
+    }
+)
+_DISQUALIFIED_CATEGORY_RE = re.compile(
+    r"(?:\baccounts?\b|\bcoins?\b|\bcurrenc(?:y|ies)\b|\bgold\b|\bsilver\b|\bpoints?\b|"
+    r"\bservices?\b|\bsubscription\b|\brandom\b|\bcheats?\b|\bmacros\b|\bgift\s*cards?\b|\bcards\b|"
+    r"\bshark\s*cash\b|\bebooks?\b|\bsoftware\b|\bmobile\s+telephony\b|\bip\s+telephony\b|"
+    r"\bsatellite\s+tv\b|\bpayment\s+systems\b|\bsocial\s+networks\b|\bcrypto\b|\bbanks?\b|"
+    r"аккаунт\w*|монет\w*|валют\w*|услуг\w*|подписк\w*|случайн\w*|чит\w*|макрос\w*|подарочн\w*|номинал\w*|очки)",
+    re.IGNORECASE,
+)
+_GENERIC_CATEGORY_RE = re.compile(
+    r"(?:\bmiscellaneous\b|разные|\bxbox\b(?:\s+games?)?(?:\s+keys?)?|\bgames\s*keys?\b)",
+    re.IGNORECASE,
+)
+_BUILTIN_PLATI_CATEGORIES: dict[int, tuple[str, bool]] = {
+    20887: ("Activation keys > Games > Miscellaneous", True),
+    21794: ("Activation keys > Games > EA Sports FC (FIFA) > Game Keys", False),
+    20884: ("Activation keys > Games > Grand Theft Auto (GTA) > Keys", False),
+    27061: ("Activation keys > Games > Forza", False),
+    27793: ("Activation keys > Games > Cyberpunk 2077", False),
+    49950: ("Activation keys > Games > Elden Ring", False),
+    24101: ("Activation keys > Games > Kingdom Come: Deliverance", False),
+    24066: ("Activation keys > Games > Destiny 2", False),
+    25692: ("Activation keys > Games > Red Dead Redemption", False),
+    106621: ("Activation keys > Games > Baldur's Gate 3", False),
+    186755: ("Activation keys > Games > Battlefield 6", False),
+    203510: ("Activation keys > Games > Diablo IV", False),
+    21748: ("Activation keys > Games > Minecraft", False),
+    21709: ("Activation keys > Games > Witcher", False),
+    23788: ("Activation keys > Games > Doom", False),
+    24219: ("Activation keys > Games > NBA 2K", False),
+    23822: ("Activation keys > Games > NHL", False),
+    22640: ("Activation keys > Games > Formula 1 (F1)", False),
+    24120: ("Activation keys > Games > Fortnite", False),
+    27794: ("Activation keys > Games > Assassin's Creed > Assassin's Creed Valhalla", False),
+    29461: ("Activation keys > Games > Far Cry > Far Cry 6", False),
+    22813: ("Activation keys > Games > XCOM > XCOM 2", False),
+    24134: ("Activation keys > Games > Dark Souls > Dark Souls: Remastered", False),
+}
 
-    raw_sub = await resolve_runtime_setting(session, "DIGISELLER_SUBCATEGORY_ID", default="")
-    subcategory_id: Optional[int] = None
-    if raw_sub:
+
+def _extract_category_labels(node: dict[str, Any]) -> tuple[str, str]:
+    """Extract (en_name, ru_name) from a Digiseller category node."""
+    raw_name = node.get("name")
+    en_val = ""
+    ru_val = ""
+    if isinstance(raw_name, list):
+        for entry in raw_name:
+            if not isinstance(entry, dict):
+                continue
+            loc = str(entry.get("locale") or "").lower()
+            val = str(entry.get("value") or "").strip()
+            if not val:
+                continue
+            if loc.startswith("en") and not en_val:
+                en_val = val
+            elif loc.startswith("ru") and not ru_val:
+                ru_val = val
+            elif not en_val:
+                en_val = val
+    elif isinstance(raw_name, str):
+        en_val = raw_name.strip()
+    if not en_val and node.get("title"):
+        en_val = str(node["title"]).strip()
+    if not en_val:
+        en_val = ru_val
+    return en_val, ru_val
+
+
+def _flatten_plati_categories(nodes: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten nested or flat Plati category trees into searchable leaf/branch entries."""
+    has_activation_root = any(
+        isinstance(n, dict)
+        and (
+            n.get("id") == 10
+            or "activation keys" in " ".join(_extract_category_labels(n)).lower()
+            or "ключи" in " ".join(_extract_category_labels(n)).lower()
+        )
+        for n in nodes
+    )
+
+    def _contains_games_subroot(items: Sequence[dict[str, Any]]) -> bool:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            nid = item.get("id")
+            if nid is None:
+                nid = item.get("category_id")
+            en_l, ru_l = _extract_category_labels(item)
+            lbl = f"{en_l} {ru_l}".lower()
+            if nid == 7682 or (
+                nid != 10
+                and ("games" in lbl or "игр" in lbl)
+                and not _DISQUALIFIED_CATEGORY_RE.search(lbl)
+                and "activation keys" not in lbl
+            ):
+                return True
+            kids_n = item.get("children") or []
+            if kids_n and _contains_games_subroot(kids_n):
+                return True
+        return False
+
+    has_games_subroot = _contains_games_subroot(nodes)
+    flattened: list[dict[str, Any]] = []
+
+    def _walk(
+        items: Sequence[dict[str, Any]],
+        path_parts: list[str],
+        in_games_keys: bool,
+    ) -> None:
+        for node in items:
+            if not isinstance(node, dict):
+                continue
+            cid = node.get("id")
+            if cid is None:
+                cid = node.get("category_id")
+            try:
+                cat_id = int(cid) if cid is not None else 0
+            except (TypeError, ValueError):
+                cat_id = 0
+
+            en_name, ru_name = _extract_category_labels(node)
+            label = en_name or ru_name
+            cur_parts = [*path_parts, label] if label else list(path_parts)
+            full_path = " > ".join(cur_parts)
+            kids = [k for k in (node.get("children") or []) if isinstance(k, dict)]
+
+            low_label = f"{en_name} {ru_name}".lower()
+            cur_in_games_keys = in_games_keys or (
+                not has_activation_root
+                or cat_id == 7682
+                or (cat_id == 10 and not has_games_subroot)
+                or (
+                    any("activation keys" in p.lower() or "ключи" in p.lower() for p in path_parts)
+                    and ("games" in low_label or "игр" in low_label)
+                )
+            )
+            is_disq = bool(_DISQUALIFIED_CATEGORY_RE.search(f"{full_path} {ru_name}"))
+            if cat_id == 10 or (has_activation_root and not cur_in_games_keys):
+                is_disq = True
+
+            if cat_id > 0:
+                is_gen = bool(
+                    cat_id == DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID
+                    or (
+                        not is_disq
+                        and _GENERIC_CATEGORY_RE.search(en_name or full_path)
+                        and not _CATEGORY_WORD_RE.findall(
+                            re.sub(_GENERIC_CATEGORY_RE, " ", en_name).strip()
+                        )
+                    )
+                )
+                if cat_id == DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID:
+                    is_gen = True
+                can_add_raw = node.get("can_add")
+                can_add = True if can_add_raw is None else bool(can_add_raw)
+                flattened.append(
+                    {
+                        "id": cat_id,
+                        "name_en": en_name,
+                        "name_ru": ru_name,
+                        "path": full_path or en_name or str(cat_id),
+                        "can_add": can_add,
+                        "children": kids,
+                        "is_disqualified": is_disq,
+                        "is_generic": is_gen,
+                    }
+                )
+            if kids:
+                _walk(kids, cur_parts, cur_in_games_keys)
+
+    _walk(nodes, [], not has_activation_root)
+    return flattened
+
+
+def _game_tokens_and_digits(title: str) -> tuple[set[str], set[str]]:
+    """Extract normalized franchise-expanded tokens and sequel digits for a game title."""
+    cleaned = _strip_platform_noise(title)
+    cleaned = normalize_title_punctuation(cleaned)
+    cleaned = strip_edition_markers(cleaned)
+    raw_tokens = [
+        tok.lower()
+        for tok in _CATEGORY_WORD_RE.findall(cleaned)
+        if tok.lower() not in _CATEGORY_STOPWORDS and (len(tok) > 1 or tok.isdigit())
+    ]
+    if not raw_tokens:
+        raw_tokens = [tok.lower() for tok in _CATEGORY_WORD_RE.findall(cleaned)]
+
+    expanded = set(raw_tokens)
+    for tok in list(expanded):
+        if tok in _CATEGORY_ROMAN_TO_DIGIT:
+            expanded.add(_CATEGORY_ROMAN_TO_DIGIT[tok])
+        elif tok in _CATEGORY_DIGIT_TO_ROMAN:
+            expanded.add(_CATEGORY_DIGIT_TO_ROMAN[tok])
+
+    if ("ea" in expanded and "fc" in expanded) or (
+        "sports" in expanded and "fc" in expanded
+    ) or "fifa" in expanded:
+        expanded.update({"ea", "sports", "fc", "fifa"})
+    if "gta" in expanded or {"grand", "theft", "auto"} <= expanded:
+        expanded.update({"gta", "grand", "theft", "auto"})
+    if "rdr" in expanded or {"red", "dead", "redemption"} <= expanded:
+        expanded.update({"rdr", "red", "dead", "redemption"})
+    if "cod" in expanded or {"call", "duty"} <= expanded:
+        expanded.update({"cod", "call", "duty"})
+    if "f1" in expanded or {"formula", "1"} <= expanded:
+        expanded.update({"f1", "formula", "1"})
+    if "witcher" in expanded or "ведьмак" in expanded:
+        expanded.update({"witcher", "ведьмак"})
+
+    digits = {tok for tok in expanded if tok.isdigit()}
+    return expanded, digits
+
+
+def _category_matches_game(
+    game_title: str,
+    category_path: str,
+    category_name_en: str = "",
+    category_name_ru: str = "",
+) -> tuple[bool, int]:
+    """
+    Return ``(matches, score)`` indicating whether ``category_path`` belongs to ``game_title``.
+    Rejects unrelated franchises (e.g. GTA for EA SPORTS FC 27) and sequel conflicts.
+    """
+    segments = [seg.strip() for seg in category_path.split(">") if seg.strip()]
+    filtered_segments = [
+        seg
+        for seg in segments
+        if seg.lower()
+        not in {
+            "home",
+            "activation keys",
+            "ключи и пин-коды",
+            "games",
+            "игры",
+            "game keys",
+            "keys",
+            "cd keys",
+            "cd-keys",
+            "ключи",
+            "ключи активации",
+        }
+    ]
+    subject = " ".join(filtered_segments) or category_name_en or category_path
+    if _GENERIC_CATEGORY_RE.fullmatch(subject.strip()):
+        return False, 0
+
+    combined_cat = normalize_title_punctuation(
+        f"{subject} {category_name_en} {category_name_ru}".strip()
+    )
+    cat_tokens = {
+        tok.lower()
+        for tok in _CATEGORY_WORD_RE.findall(combined_cat)
+        if tok.lower() not in _CATEGORY_STOPWORDS and (len(tok) > 1 or tok.isdigit())
+    }
+    if not cat_tokens:
+        return False, 0
+
+    for tok in list(cat_tokens):
+        if tok in _CATEGORY_ROMAN_TO_DIGIT:
+            cat_tokens.add(_CATEGORY_ROMAN_TO_DIGIT[tok])
+
+    game_tokens, game_digits = _game_tokens_and_digits(game_title)
+    if not game_tokens:
+        return False, 0
+
+    cat_digits = {tok for tok in cat_tokens if tok.isdigit()}
+    if cat_digits and not (cat_digits <= game_digits):
+        return False, 0
+
+    overlap = cat_tokens & game_tokens
+    if not overlap:
+        return False, 0
+
+    ratio = len(overlap) / len(cat_tokens)
+    if len(cat_tokens) <= 3:
+        if len(overlap) < len(cat_tokens):
+            return False, 0
+    elif ratio < 0.85:
+        return False, 0
+
+    exact_digit_bonus = 20 if cat_digits and cat_digits == game_digits else 0
+    score = len(overlap) * 100 + exact_digit_bonus
+    return True, score
+
+
+async def _collect_competitor_ids(
+    session: Any,
+    opp: MarketOpportunity,
+) -> list[int]:
+    """Collect ordered verified competitor IDs from opportunity and PLATI_COMP_CACHE."""
+    ordered: list[int] = []
+    seen: set[int] = set()
+
+    def _add(raw: Any) -> None:
         try:
-            subcategory_id = int(raw_sub)
-        except ValueError:
-            subcategory_id = None
-    return category_id, subcategory_id
+            pid = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return
+        if pid > 0 and pid not in seen:
+            seen.add(pid)
+            ordered.append(pid)
+
+    _add(getattr(opp, "competitor_product_id", None))
+
+    xbox_pid = str(getattr(opp, "xbox_product_id", "") or "").strip().upper()
+    if xbox_pid:
+        cache_row = await session.get(SystemSetting, f"{PLATI_COMP_CACHE_PREFIX}{xbox_pid}")
+        if cache_row is not None and cache_row.value:
+            try:
+                cache_data = json.loads(cache_row.value)
+            except Exception:
+                cache_data = None
+            if isinstance(cache_data, dict):
+                excluded = {
+                    int(str(v).strip())
+                    for v in (cache_data.get("excluded_pids") or [])
+                    if str(v).strip().isdigit()
+                }
+                for raw_pid in cache_data.get("competitor_pids") or []:
+                    try:
+                        pid_val = int(str(raw_pid).strip())
+                    except (TypeError, ValueError):
+                        continue
+                    if pid_val not in excluded:
+                        _add(pid_val)
+    return ordered
+
+
+async def _fetch_platform_categories_tree(
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> list[dict[str, Any]]:
+    """Fetch Plati platform category tree via client or cached public GET."""
+    if digiseller_client is not None:
+        fn = getattr(digiseller_client, "get_platform_categories", None)
+        if callable(fn):
+            try:
+                maybe = fn("plati")
+                if inspect.isawaitable(maybe):
+                    res = await maybe
+                    if isinstance(res, list):
+                        return res
+                return []
+            except Exception as exc:
+                logger.warning("get_platform_categories('plati') failed: {}", exc)
+                return []
+
+    now_mono = time.monotonic()
+    cached_tree = _PLATI_CATEGORY_CACHE.get("tree")
+    if (
+        isinstance(cached_tree, list)
+        and cached_tree
+        and (now_mono - float(_PLATI_CATEGORY_CACHE.get("ts") or 0.0))
+        < _PLATI_CATEGORY_CACHE_TTL_SECONDS
+    ):
+        return cached_tree
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as http:
+            resp = await http.get(
+                _PLATI_CATEGORIES_TREE_URL,
+                headers={"Accept": "application/json"},
+            )
+            if resp.status_code < 400:
+                payload = resp.json()
+                content = payload.get("content") if isinstance(payload, dict) else None
+                if isinstance(content, list) and content:
+                    _PLATI_CATEGORY_CACHE["tree"] = content
+                    _PLATI_CATEGORY_CACHE["ts"] = now_mono
+                    return content
+    except Exception as exc:
+        logger.debug("Public Plati categories fetch skipped/failed: {}", exc)
+    return []
+
+
+async def _fetch_platform_subcategories(
+    category_id: int,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> list[dict[str, Any]]:
+    """Fetch Plati platform subcategories via DigisellerClient when available."""
+    if digiseller_client is not None:
+        fn = getattr(digiseller_client, "get_platform_subcategories", None)
+        if callable(fn):
+            try:
+                maybe = fn(int(category_id))
+                if inspect.isawaitable(maybe):
+                    res = await maybe
+                    if isinstance(res, list):
+                        return res
+            except Exception as exc:
+                logger.debug(
+                    "get_platform_subcategories({}) failed: {}", category_id, exc
+                )
+    return []
+
+
+async def _fetch_competitor_product_data(
+    comp_id: int,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> Optional[dict[str, Any]]:
+    """Fetch GET /api/products/{comp_id}/data via DigisellerClient or short-timeout HTTP."""
+    if comp_id <= 0:
+        return None
+    if digiseller_client is not None:
+        fn = getattr(digiseller_client, "get_product_data", None)
+        if callable(fn):
+            try:
+                maybe = fn(int(comp_id))
+                if inspect.isawaitable(maybe):
+                    res = await maybe
+                    return res if isinstance(res, dict) else None
+                return None
+            except Exception as exc:
+                logger.debug("get_product_data({}) failed: {}", comp_id, exc)
+                return None
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as http:
+            resp = await http.get(
+                _PLATI_PRODUCT_DATA_URL.format(product_id=int(comp_id)),
+                params={"currency": "USD", "lang": "en-US"},
+                headers={"Accept": "application/json"},
+            )
+            if resp.status_code < 400 and resp.text:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.debug("Public get_product_data({}) failed: {}", comp_id, exc)
+    return None
+
+
+def _extract_competitor_category_id(payload: dict[str, Any]) -> int:
+    """Extract Plati section_id / category_id from /api/products/{id}/data payload."""
+    prod = payload.get("product") if isinstance(payload.get("product"), dict) else payload
+    if not isinstance(prod, dict):
+        return 0
+    for candidate in (
+        prod.get("section_id"),
+        (prod.get("category") or {}).get("id") if isinstance(prod.get("category"), dict) else None,
+        prod.get("category_id"),
+    ):
+        try:
+            val = int(candidate) if candidate is not None else 0
+        except (TypeError, ValueError):
+            val = 0
+        if val > 0:
+            return val
+    return 0
+
+
+def _verify_candidate_category_for_game(
+    cand_cat_id: int,
+    *,
+    game_title: str,
+    by_id: dict[int, dict[str, Any]],
+    competitor_title: str = "",
+) -> Optional[str]:
+    """
+    Verify ``cand_cat_id`` belongs to ``game_title`` or a generic Games/Xbox keys category.
+    Returns verified human-readable category path if valid, or ``None`` if mismatched.
+    """
+    if cand_cat_id <= 0:
+        return None
+
+    entry = by_id.get(cand_cat_id)
+    if entry is not None:
+        if entry["is_disqualified"] or not entry["can_add"]:
+            return None
+        if entry["is_generic"]:
+            return str(entry["path"])
+        matched, _ = _category_matches_game(
+            game_title,
+            entry["path"],
+            entry["name_en"],
+            entry["name_ru"],
+        )
+        return str(entry["path"]) if matched else None
+
+    builtin = _BUILTIN_PLATI_CATEGORIES.get(cand_cat_id)
+    if builtin is not None:
+        b_path, b_is_generic = builtin
+        if b_is_generic:
+            return b_path
+        matched, _ = _category_matches_game(game_title, b_path)
+        return b_path if matched else None
+
+    if by_id:
+        # Dictionary was loaded, and cand_cat_id is not an addable Activation Keys > Games category
+        return None
+
+    # Offline fallback when neither live dictionary nor built-in map knows cand_cat_id:
+    # accept only if competitor's own listing title matches target game cleanly.
+    if competitor_title and not _DISQUALIFIED_CATEGORY_RE.search(competitor_title):
+        matched, _ = _category_matches_game(game_title, competitor_title)
+        if matched:
+            return f"Verified Competitor Category ({cand_cat_id})"
+    return None
+
+
+async def resolve_category_for_opportunity(
+    *,
+    game_title: str,
+    competitor_ids: Sequence[int] = (),
+    digiseller_client: Optional[DigisellerClient] = None,
+    explicit_subcategory_id: Optional[int] = None,
+) -> tuple[int, Optional[int], str, str]:
+    """
+    Strict 3-tier game-aware Plati category resolver:
+      1. Inspect #1 verified competitor via ``GET /api/products/{comp_id}/data`` and
+         verify via Plati's category dictionary that the category belongs to the target
+         game or generic Xbox/Games keys (never a mismatched franchise like GTA for FC 27).
+      2. Match normalized game title tokens against ``get_platform_categories()`` /
+         ``get_platform_subcategories()`` (e.g. ``EA Sports FC (FIFA) > Game Keys``).
+      3. Fall back ONLY to generic ``Activation keys > Games > Miscellaneous`` (20887).
+    """
+    raw_tree = await _fetch_platform_categories_tree(digiseller_client)
+    flat_entries = _flatten_plati_categories(raw_tree)
+    by_id = {entry["id"]: entry for entry in flat_entries}
+
+    # Tier 1: Verified competitor listing
+    for comp_id in competitor_ids[:2]:
+        comp_payload = await _fetch_competitor_product_data(comp_id, digiseller_client)
+        if not comp_payload:
+            continue
+        prod = (
+            comp_payload.get("product")
+            if isinstance(comp_payload.get("product"), dict)
+            else comp_payload
+        )
+        comp_title = str(prod.get("name") or prod.get("title") or "") if isinstance(prod, dict) else ""
+        cand_cat_id = _extract_competitor_category_id(comp_payload)
+        if cand_cat_id <= 0:
+            continue
+        verified_name = _verify_candidate_category_for_game(
+            cand_cat_id,
+            game_title=game_title,
+            by_id=by_id,
+            competitor_title=comp_title,
+        )
+        if verified_name is not None:
+            return cand_cat_id, explicit_subcategory_id, verified_name, "competitor"
+        logger.warning(
+            "Rejected mismatched competitor #{} category_id={} for game {!r}",
+            comp_id,
+            cand_cat_id,
+            game_title,
+        )
+
+    # Tier 2: Digiseller Platform Category Dictionary match
+    best_match: Optional[tuple[int, int, dict[str, Any]]] = None
+    for entry in flat_entries:
+        if entry["is_disqualified"] or entry["is_generic"]:
+            continue
+        matched, score = _category_matches_game(
+            game_title,
+            entry["path"],
+            entry["name_en"],
+            entry["name_ru"],
+        )
+        if not matched:
+            continue
+        can_add_rank = 1 if entry["can_add"] else 0
+        cand_tuple = (can_add_rank, score, entry)
+        if best_match is None or (cand_tuple[0], cand_tuple[1]) > (best_match[0], best_match[1]):
+            best_match = cand_tuple
+
+    if best_match is not None:
+        _, _, matched_entry = best_match
+        if matched_entry["can_add"]:
+            return (
+                int(matched_entry["id"]),
+                explicit_subcategory_id,
+                str(matched_entry["path"]),
+                "dictionary",
+            )
+        # Branch matched (e.g. can_add=False with no inline children): check subcategories
+        subcats = await _fetch_platform_subcategories(int(matched_entry["id"]), digiseller_client)
+        for sub in subcats:
+            if sub.get("can_add") is False:
+                continue
+            sub_en, sub_ru = _extract_category_labels(sub)
+            sub_text = f"{sub_en} {sub_ru}".strip()
+            if _DISQUALIFIED_CATEGORY_RE.search(sub_text):
+                continue
+            if re.search(r"\bkeys?\b|ключ", sub_text, re.IGNORECASE):
+                sub_id = int(sub.get("id") or 0)
+                if sub_id > 0:
+                    return (
+                        sub_id,
+                        explicit_subcategory_id,
+                        f"{matched_entry['path']} > {sub_en or sub_ru}",
+                        "dictionary",
+                    )
+
+    # Tier 3: Safe generic Xbox / Activation Keys Games fallback (NEVER arbitrary franchise)
+    generic_entry = by_id.get(DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID)
+    if generic_entry is None:
+        generic_entry = next(
+            (e for e in flat_entries if e["is_generic"] and e["can_add"] and not e["is_disqualified"]),
+            None,
+        )
+    if generic_entry is not None:
+        return (
+            int(generic_entry["id"]),
+            explicit_subcategory_id,
+            str(generic_entry["path"]),
+            "generic_fallback",
+        )
+
+    return (
+        DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID,
+        explicit_subcategory_id,
+        DEFAULT_DIGISELLER_CATEGORY_NAME,
+        "generic_fallback",
+    )
+
+
+async def _resolve_optional_subcategory_id(session: Any) -> Optional[int]:
+    raw_sub = await resolve_runtime_setting(session, "DIGISELLER_SUBCATEGORY_ID", default="")
+    if not raw_sub:
+        return None
+    try:
+        val = int(raw_sub)
+        return val if val > 0 else None
+    except ValueError:
+        return None
 
 
 async def _allocate_dry_run_product_id(session: Any, opp_id: int) -> int:
@@ -731,6 +1426,23 @@ async def _allocate_dry_run_product_id(session: Any, opp_id: int) -> int:
     return candidate
 
 
+def _is_stale_legacy_gta_category(category_id: Optional[int], game_title: str) -> bool:
+    """Reject stale cached/draft GTA category 20884 when the game is not Grand Theft Auto."""
+    if category_id is None:
+        return True
+    try:
+        cid = int(category_id)
+    except (TypeError, ValueError):
+        return True
+    if cid <= 0:
+        return True
+    if cid == 20884:
+        low = (game_title or "").lower()
+        if "grand theft auto" not in low and not re.search(r"\bgta\b", low):
+            return True
+    return False
+
+
 def _format_dry_run_preview_summary(
     *,
     opp_id: int,
@@ -745,6 +1457,8 @@ def _format_dry_run_preview_summary(
     cover_bytes: bytes,
     portal_url: str,
     category_id: int,
+    category_name: str = DEFAULT_DIGISELLER_CATEGORY_NAME,
+    option_status_line: Optional[str] = None,
 ) -> str:
     badges_str = ", ".join(COVER_BADGES)
     desc_en_snippet = copy_desc_en[:500] + ("..." if len(copy_desc_en) > 500 else "")
@@ -752,6 +1466,11 @@ def _format_dry_run_preview_summary(
     plati_url = build_plati_item_url(stored_product_id)
     portal_warn = _portal_example_warning(portal_url)
     warn_block = f"{portal_warn}\n\n" if portal_warn else ""
+    opt_line = (
+        f"• +$2 Activation Help Option: {option_status_line}\n"
+        if option_status_line
+        else ""
+    )
     return (
         f"🧪 [DRY_RUN PREVIEW] Listing Prepared | معاينة النشر (وضع المحاكاة)\n\n"
         f"{warn_block}"
@@ -759,10 +1478,11 @@ def _format_dry_run_preview_summary(
         f"• Xbox Store ID: {xbox_product_id}\n"
         f"• Digiseller Product ID: {stored_product_id} (simulated — no live Plati product created)\n"
         f"• Plati Listing URL (DRY_RUN): {plati_url}\n"
-        f"• Category ID: {category_id} | Auto-Code Count: -1 (unlimited)\n"
+        f"• Plati Category: {category_name} (ID: {category_id}) | Auto-Code Count: -1 (unlimited)\n"
         f"• Delivery Redirect URL: {portal_url}\n"
         f"• Sell Price: ${sell_price:.2f} | Expected Net Profit: ${net_profit:.2f}\n"
-        f"• Cover Art: {len(cover_bytes):,} bytes PNG (badges: {badges_str})\n\n"
+        f"• Cover Art: {len(cover_bytes):,} bytes PNG (badges: {badges_str})\n"
+        f"{opt_line}\n"
         f"🇬🇧 EN Title: {copy_title_en}\n"
         f"🇷🇺 RU Title: {copy_title_ru}\n\n"
         f"📄 EN Description Preview:\n{desc_en_snippet}\n\n"
@@ -780,6 +1500,9 @@ async def publish_opportunity_listing(
     custom_title_ru: Optional[str] = None,
     custom_description_en: Optional[str] = None,
     custom_description_ru: Optional[str] = None,
+    custom_category_id: Optional[int] = None,
+    custom_subcategory_id: Optional[int] = None,
+    custom_category_name: Optional[str] = None,
 ) -> tuple[bool, str]:
     """
     Publish an approved MarketOpportunity to Digiseller/Plati (or simulate when DRY_RUN=True).
@@ -825,7 +1548,8 @@ async def publish_opportunity_listing(
         opp.status = OpportunityStatus.approved.value
 
         portal_url = _resolve_portal_url()
-        category_id, subcategory_id = await _resolve_category_ids(session)
+        comp_ids = await _collect_competitor_ids(session, opp)
+        explicit_subcat_id = await _resolve_optional_subcategory_id(session)
 
         sell_price = (
             _d2(custom_sell_price_usd)
@@ -886,8 +1610,50 @@ async def publish_opportunity_listing(
 
     delivery_form_warning: Optional[str] = None
     option_warning: Optional[str] = None
+    option_status_line: Optional[str] = None
+    category_id = DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID
+    subcategory_id = explicit_subcat_id
+    category_name = DEFAULT_DIGISELLER_CATEGORY_NAME
+    category_source = "generic_fallback"
     try:
         async with resolve_digiseller_client(digiseller_client, session_factory) as client:
+            if (
+                custom_category_id is not None
+                and not _is_stale_legacy_gta_category(custom_category_id, game_data.title)
+            ):
+                category_id = int(custom_category_id)
+                subcategory_id = (
+                    custom_subcategory_id
+                    if custom_subcategory_id is not None
+                    else explicit_subcat_id
+                )
+                category_name = custom_category_name or (
+                    _BUILTIN_PLATI_CATEGORIES.get(
+                        category_id, (f"Category {category_id}", False)
+                    )[0]
+                )
+                category_source = "draft"
+            else:
+                (
+                    category_id,
+                    subcategory_id,
+                    category_name,
+                    category_source,
+                ) = await resolve_category_for_opportunity(
+                    game_title=game_data.title,
+                    competitor_ids=comp_ids,
+                    digiseller_client=client,
+                    explicit_subcategory_id=explicit_subcat_id,
+                )
+            logger.info(
+                "Resolved Plati category for opp #{} ({!r}): {} (id={}, source={})",
+                opp_id,
+                game_data.title,
+                category_name,
+                category_id,
+                category_source,
+            )
+
             if reused_product_id is not None:
                 exists = await _verify_digiseller_product_exists(client, reused_product_id)
                 if not exists:
@@ -968,24 +1734,83 @@ async def publish_opportunity_listing(
             opt_fn = getattr(client, "create_activation_help_option", None)
             if callable(opt_fn):
                 try:
-                    await _call_with_product0_retry(
+                    opt_res = await _call_with_product0_retry(
                         "create_activation_help_option",
                         opt_fn,
                         product_id,
                         extra_price_usd=Decimal("2.00"),
+                        _max_retries=2,
                     )
+                    if isinstance(opt_res, dict):
+                        retval_raw = opt_res.get("retval")
+                        errs_raw = opt_res.get("errors")
+                        has_err_retval = (
+                            "retval" in opt_res and retval_raw not in (None, 0, "0")
+                        )
+                        has_err_list = isinstance(errs_raw, list) and len(errs_raw) > 0
+                        if has_err_retval or has_err_list:
+                            err_parts: list[str] = []
+                            if isinstance(errs_raw, list):
+                                for err_item in errs_raw:
+                                    if isinstance(err_item, dict):
+                                        ecode = err_item.get("code")
+                                        emsg = err_item.get("message") or err_item
+                                        if isinstance(emsg, list):
+                                            emsg = "; ".join(
+                                                str(m.get("value") or m)
+                                                for m in emsg
+                                            )
+                                        err_parts.append(
+                                            f"[{ecode}] {emsg}" if ecode else str(emsg)
+                                        )
+                                    elif err_item:
+                                        err_parts.append(str(err_item))
+                            retdesc = (
+                                opt_res.get("retdesc")
+                                or opt_res.get("desc")
+                                or opt_res.get("message")
+                            )
+                            detail = (
+                                "; ".join(err_parts)
+                                if err_parts
+                                else str(retdesc or opt_res)
+                            )
+                            try:
+                                code_int = int(retval_raw) if retval_raw is not None else -1
+                            except (TypeError, ValueError):
+                                code_int = -1
+                            raise DigisellerAPIError(code_int, detail)
+                        opt_id_val = opt_res.get("option_id") or (
+                            (opt_res.get("content") or {}).get("option_id")
+                            if isinstance(opt_res.get("content"), dict)
+                            else None
+                        )
+                        if settings.DRY_RUN and product_id <= 0:
+                            option_status_line = "Simulated (DRY_RUN)"
+                        elif opt_id_val:
+                            option_status_line = f"Enabled (+$2.00, option_id={opt_id_val})"
+                        else:
+                            option_status_line = "Enabled (+$2.00)"
+                    else:
+                        option_status_line = "Enabled (+$2.00)"
                 except PanicStopError:
                     raise
                 except Exception as opt_exc:
-                    logger.warning(
-                        "Non-fatal create_activation_help_option failure for opp #{} product_id={}: {}",
+                    err_code = getattr(opt_exc, "code", None)
+                    err_msg = getattr(opt_exc, "message", None) or str(opt_exc)
+                    code_tag = f" [code={err_code}]" if err_code is not None else ""
+                    logger.error(
+                        "Non-fatal create_activation_help_option failure for opp #{} product_id={} code={}: {}",
                         opp_id,
                         product_id,
+                        err_code,
                         opt_exc,
+                        exc_info=True,
                     )
                     option_warning = (
-                        f"⚠️ Optional +$2 Activation Help parameter failed (non-fatal): {opt_exc}"
+                        f"⚠️ Optional +$2 Activation Help parameter failed (non-fatal){code_tag}: {err_msg}"
                     )
+                    option_status_line = f"FAILED{code_tag} ({err_msg})"
     except PanicStopError as exc:
         await _revert_opportunity_status(session_factory, opp_id, prev_status)
         return False, f"⛔ PANIC_STOP blocked publishing: {exc}"
@@ -1044,6 +1869,8 @@ async def publish_opportunity_listing(
             cover_bytes=cover_bytes,
             portal_url=delivery_form_url,
             category_id=category_id,
+            category_name=category_name,
+            option_status_line=option_status_line,
         )
         nonfatal_notes = [w for w in (delivery_form_warning, option_warning) if w]
         if nonfatal_notes:
@@ -1054,12 +1881,19 @@ async def publish_opportunity_listing(
     portal_warn = _portal_example_warning(portal_url)
     warnings = [w for w in (portal_warn, delivery_form_warning, option_warning) if w]
     warn_block = ("\n".join(warnings) + "\n\n") if warnings else ""
+    opt_live_line = (
+        f"• +$2 Activation Help Option: {option_status_line}\n"
+        if option_status_line
+        else ""
+    )
     return (
         True,
         f"✅ Published to Plati | تم النشر على Plati بنجاح\n\n"
         f"{warn_block}"
         f"• Digiseller Product ID: {stored_product_id}\n"
         f"• Plati Listing URL: {plati_url}\n"
+        f"• Plati Category: {category_name} (ID: {category_id})\n"
+        f"{opt_live_line}"
         f"• Delivery Redirect URL: {delivery_form_url}\n"
         f"• Opportunity: #{opp_id} → published\n"
         f"• Xbox Store ID: {game_data.product_id}\n"
@@ -1249,10 +2083,24 @@ def _format_draft_preview_text(
     mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
     badges_str = ", ".join(COVER_BADGES)
     cover_len = int(draft_data.get("cover_bytes_len") or 0)
+    raw_cat_id = draft_data.get("category_id")
+    try:
+        cat_id_int = int(raw_cat_id) if raw_cat_id is not None else 0
+    except (TypeError, ValueError):
+        cat_id_int = 0
+    cat_display_id: Any = cat_id_int if cat_id_int > 0 else DEFAULT_DIGISELLER_CATEGORY_ID
+    cat_name = draft_data.get("category_name") or (
+        _BUILTIN_PLATI_CATEGORIES.get(cat_id_int, (None, False))[0]
+        if cat_id_int > 0
+        else None
+    ) or DEFAULT_DIGISELLER_CATEGORY_NAME
+    cat_source = draft_data.get("category_source")
+    cat_source_tag = f" [{cat_source}]" if cat_source else ""
 
     lines = [
         f"📝 Draft Preview | معاينة المسودة قبل النشر (#{opp.id}){mode_tag}\n",
         f"🎮 {game.title} ({game.product_id})",
+        f"• Plati Category: {cat_name} (ID: {cat_display_id}){cat_source_tag}",
         f"• Sell Price: ${sell_price:.2f}",
         f"• Xbox US Cost: ${xbox_cost:.2f} (rate={_format_rate_str(funding_rate)})",
         f"• Expected Net Profit (after {fee_label}% fees): ${net_profit:.2f}",
@@ -1341,6 +2189,7 @@ async def cb_preview_deal(
     callback: CallbackQuery,
     bot: Any = None,
     session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
     state: Optional[FSMContext] = None,
 ) -> None:
     """
@@ -1399,12 +2248,24 @@ async def cb_preview_deal(
             return
 
         portal_url = _resolve_portal_url()
-        category_id, _ = await _resolve_category_ids(session)
+        comp_ids = await _collect_competitor_ids(session, opp)
+        explicit_subcat_id = await _resolve_optional_subcategory_id(session)
         game_data = _build_game_data(game)
         sell_price = _d2(opp.suggested_sell_price_usd)
 
     await _safe_answer_callback(callback, "Preparing draft preview...", bot=bot)
 
+    (
+        category_id,
+        subcategory_id,
+        category_name,
+        category_source,
+    ) = await resolve_category_for_opportunity(
+        game_title=game_data.title,
+        competitor_ids=comp_ids,
+        digiseller_client=digiseller_client,
+        explicit_subcategory_id=explicit_subcat_id,
+    )
     copy = await generate_listing_copy(game_data, portal_url)
     cover_bytes = await generate_cover_image(
         game_data.cover_image_url,
@@ -1424,6 +2285,9 @@ async def cb_preview_deal(
         "cover_bytes_len": len(cover_bytes),
         "portal_url": portal_url,
         "category_id": category_id,
+        "subcategory_id": subcategory_id,
+        "category_name": category_name,
+        "category_source": category_source,
     }
 
     actor_uid = _extract_actor_uid(callback)
@@ -1463,11 +2327,11 @@ async def cb_approve_deal(
     state: Optional[FSMContext] = None,
 ) -> None:
     """Backward-compatible route for legacy `approve:{opp_id}` into Draft Preview."""
-    _ = digiseller_client
     await cb_preview_deal(
         callback,
         bot=bot,
         session_factory=session_factory,
+        digiseller_client=digiseller_client,
         state=state,
     )
 
@@ -1494,6 +2358,9 @@ async def cb_confirm_publish(
     title_ru: Optional[str] = None
     desc_en: Optional[str] = None
     desc_ru: Optional[str] = None
+    category_id: Optional[int] = None
+    subcategory_id: Optional[int] = None
+    category_name: Optional[str] = None
 
     draft: dict[str, Any] = {}
     if state is not None:
@@ -1525,6 +2392,24 @@ async def cb_confirm_publish(
         title_ru = draft.get("title_ru")
         desc_en = draft.get("description_en")
         desc_ru = draft.get("description_ru")
+        raw_cid = draft.get("category_id")
+        if raw_cid is not None:
+            try:
+                cid_val = int(raw_cid)
+                if cid_val > 0:
+                    category_id = cid_val
+            except (TypeError, ValueError):
+                category_id = None
+        raw_sub = draft.get("subcategory_id")
+        if raw_sub is not None:
+            try:
+                sub_val = int(raw_sub)
+                if sub_val > 0:
+                    subcategory_id = sub_val
+            except (TypeError, ValueError):
+                subcategory_id = None
+        if draft.get("category_name"):
+            category_name = str(draft["category_name"])
 
     await _safe_answer_callback(callback, "Publishing to Plati...", bot=bot)
 
@@ -1537,6 +2422,9 @@ async def cb_confirm_publish(
         custom_title_ru=title_ru,
         custom_description_en=desc_en,
         custom_description_ru=desc_ru,
+        custom_category_id=category_id,
+        custom_subcategory_id=subcategory_id,
+        custom_category_name=category_name,
     )
     if ok:
         if state is not None:

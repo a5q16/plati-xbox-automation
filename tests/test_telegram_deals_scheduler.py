@@ -1407,3 +1407,265 @@ async def test_publish_nonfatal_delivery_form_failure_still_completes(
             select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 888333)
         )
         assert listing is not None
+
+
+async def test_fc27_category_resolution_three_tiers_and_draft_preview(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Regression tests for game-aware Plati category resolution across all 3 tiers + Telegram Draft Preview:
+      - Tier 1 rejects mismatched GTA competitor (20884) and accepts verified FC 27 competitor (21794).
+      - Tier 2 matches normalized game tokens via get_platform_categories() / get_platform_subcategories().
+      - Tier 3 falls back safely to generic Miscellaneous (20887), never GTA (20884).
+      - Draft Preview displays resolved Category Name + ID and Publish passes 21794 + clean non-duplicated title.
+    """
+    from src.modules.market_scanner.repricer import PLATI_COMP_CACHE_PREFIX
+    from src.modules.telegram_bot.deal_cards import resolve_category_for_opportunity
+
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+
+    plati_tree = [
+        {
+            "id": 10,
+            "name": [{"locale": "en-US", "value": "Activation keys"}],
+            "can_add": False,
+            "children": [
+                {
+                    "id": 7682,
+                    "name": [{"locale": "en-US", "value": "Games"}],
+                    "can_add": False,
+                    "children": [
+                        {
+                            "id": 20884,
+                            "name": [{"locale": "en-US", "value": "Grand Theft Auto (GTA)"}],
+                            "can_add": False,
+                            "children": [
+                                {
+                                    "id": 20884,
+                                    "name": [{"locale": "en-US", "value": "Keys"}],
+                                    "can_add": True,
+                                }
+                            ],
+                        },
+                        {
+                            "id": 21793,
+                            "name": [{"locale": "en-US", "value": "EA Sports FC (FIFA)"}],
+                            "can_add": False,
+                            "children": [
+                                {
+                                    "id": 21794,
+                                    "name": [{"locale": "en-US", "value": "Game Keys"}],
+                                    "can_add": True,
+                                }
+                            ],
+                        },
+                        {
+                            "id": 20887,
+                            "name": [{"locale": "en-US", "value": "Miscellaneous"}],
+                            "can_add": True,
+                        },
+                    ],
+                }
+            ],
+        }
+    ]
+
+    # Seed FC 27 Ultimate with primary competitor pointing to bogus GTA 20884 and cached #2 competitor in 21794
+    fc_pid = "9NWB32QGRKK5"
+    opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id=fc_pid,
+        title="EA SPORTS FC™ 27 Ultimate Edition XBOX One & XBOX Series X|S",
+        edition="Ultimate",
+        competitor_product_id="9990001",
+    )
+    async with db_setup() as session:
+        session.add(
+            SystemSetting(
+                key=f"{PLATI_COMP_CACHE_PREFIX}{fc_pid}",
+                value='{"competitor_pids": [6163145], "excluded_pids": []}',
+            )
+        )
+
+    mock_digi = build_mock_digiseller(product_id=888444)
+    mock_digi.get_platform_categories = AsyncMock(return_value=plati_tree)
+
+    async def fake_comp_data(comp_id: int) -> dict[str, Any] | None:
+        if comp_id == 9990001:
+            return {"product": {"id": comp_id, "name": "GTA V Cash Card", "section_id": 20884}}
+        if comp_id == 6163145:
+            return {
+                "product": {
+                    "id": comp_id,
+                    "name": "EA SPORTS FC 27 Ultimate Edition Xbox Key",
+                    "section_id": 21794,
+                }
+            }
+        return None
+
+    mock_digi.get_product_data = AsyncMock(side_effect=fake_comp_data)
+    mock_digi.create_activation_help_option = AsyncMock(
+        return_value={"retval": 0, "option_id": 7535091}
+    )
+
+    # Preview -> Draft Preview displays Category Name + ID (21794, NOT 20884)
+    bot = RecordingBot()
+    _, dp = create_bot_and_dispatcher(
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp_id}", update_id=501))
+
+    preview_msg = next(m for m in bot.sent_messages if "Draft Preview" in m)
+    assert "21794" in preview_msg
+    assert "EA Sports FC (FIFA)" in preview_msg
+    assert "20884" not in preview_msg
+    assert "Grand Theft Auto" not in preview_msg
+
+    # Confirm Publish (still DRY_RUN=True here -> check stored listing & generated title)
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp_id}", update_id=502))
+    confirm_msg = bot.sent_messages[-1]
+    assert "21794" in confirm_msg
+    assert "EA Sports FC (FIFA)" in confirm_msg
+    assert "20884" not in confirm_msg
+
+    # Verify non-duplicated EN/RU titles passed to Digiseller
+    call_kw = mock_digi.create_uniquefixed_product.await_args.kwargs
+    assert call_kw["category_id"] == 21794
+    assert len(call_kw["name"]) <= 100
+    assert len(call_kw["name_ru"]) <= 100
+    assert call_kw["name"].lower().count("xbox") == 1
+    assert call_kw["name_ru"].lower().count("xbox") == 1
+    assert "key" in call_kw["name"].lower()
+    assert "ключ" in call_kw["name_ru"].lower()
+
+    async with db_setup() as session:
+        listing = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.xbox_product_id == fc_pid)
+        )
+        assert listing is not None
+        assert listing.category_id == 21794
+
+    # Tier 2 direct check: parent EA Sports FC branch has can_add=False, resolved via get_platform_subcategories()
+    tier2_tree = [
+        {
+            "id": 10,
+            "name": [{"locale": "en-US", "value": "Activation keys"}],
+            "can_add": False,
+            "children": [
+                {
+                    "id": 7682,
+                    "name": [{"locale": "en-US", "value": "Games"}],
+                    "can_add": False,
+                    "children": [
+                        {
+                            "id": 21793,
+                            "name": [{"locale": "en-US", "value": "EA Sports FC (FIFA)"}],
+                            "can_add": False,
+                            "children": [],
+                        },
+                        {
+                            "id": 20887,
+                            "name": [{"locale": "en-US", "value": "Miscellaneous"}],
+                            "can_add": True,
+                        },
+                    ],
+                }
+            ],
+        }
+    ]
+    tier2_client = build_mock_digiseller()
+    tier2_client.get_platform_categories = AsyncMock(return_value=tier2_tree)
+    tier2_client.get_platform_subcategories = AsyncMock(
+        return_value=[{"id": 21794, "name": [{"locale": "en-US", "value": "Game Keys"}], "can_add": True}]
+    )
+    tier2_client.get_product_data = AsyncMock(return_value=None)
+
+    cat_id, _, cat_name, cat_source = await resolve_category_for_opportunity(
+        game_title="EA SPORTS FC™ 27 Ultimate Edition XBOX One & XBOX Series X|S",
+        competitor_ids=[9990001],
+        digiseller_client=tier2_client,
+    )
+    assert cat_id == 21794
+    assert "EA Sports FC (FIFA)" in cat_name
+    assert cat_source == "dictionary"
+
+    # Tier 3 direct check: unknown title falls back safely to generic 20887 (never GTA 20884)
+    cat3_id, _, cat3_name, cat3_source = await resolve_category_for_opportunity(
+        game_title="Obscure Unlisted Indie Adventure",
+        competitor_ids=[],
+        digiseller_client=tier2_client,
+    )
+    assert cat3_id == 20887
+    assert "Miscellaneous" in cat3_name
+    assert cat3_source == "generic_fallback"
+
+
+async def test_publish_activation_help_error_logs_and_displays_exact_code_message(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    When create_activation_help_option fails during live publish, verify full error details
+    are logged AND the exact error code + message appear explicitly in Telegram confirmation.
+    """
+    from loguru import logger
+    from src.core.exceptions import DigisellerAPIError
+    from src.modules.telegram_bot import deal_cards
+    from src.modules.telegram_bot.deal_cards import publish_opportunity_listing
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_CREATE_INDEX_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS", 0.0)
+
+    opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NOPTERROR01",
+        title="EA SPORTS FC™ 27 Standard Edition",
+        competitor_product_id="6163145",
+    )
+
+    mock_digi = build_mock_digiseller(product_id=888555)
+    mock_digi.get_platform_categories = AsyncMock(
+        return_value=[
+            {
+                "id": 21794,
+                "name": [{"locale": "en-US", "value": "Activation keys > Games > EA Sports FC (FIFA) > Game Keys"}],
+                "can_add": True,
+            },
+            {
+                "id": 20887,
+                "name": [{"locale": "en-US", "value": "Activation keys > Games > Miscellaneous"}],
+                "can_add": True,
+            },
+        ]
+    )
+    mock_digi.get_product_data = AsyncMock(
+        return_value={"product": {"id": 6163145, "name": "EA SPORTS FC 27", "section_id": 21794}}
+    )
+    mock_digi.create_activation_help_option = AsyncMock(
+        side_effect=DigisellerAPIError(
+            400,
+            "create_activation_help_option: HTTP 400 - Validation error [variant-9: Invalid checkbox modifier]",
+        )
+    )
+
+    captured_logs: list[str] = []
+    sink_id = logger.add(lambda msg: captured_logs.append(str(msg)), level="ERROR")
+    try:
+        ok, reply_text = await publish_opportunity_listing(
+            opp_id,
+            session_factory=db_setup,
+            digiseller_client=mock_digi,
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert ok is True
+    assert "non-fatal" in reply_text.lower()
+    assert "400" in reply_text
+    assert "variant-9" in reply_text
+    assert "Invalid checkbox modifier" in reply_text
+    assert any(
+        "create_activation_help_option failure" in line and "400" in line and "variant-9" in line
+        for line in captured_logs
+    )

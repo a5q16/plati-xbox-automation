@@ -82,16 +82,65 @@ def _to_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _format_digiseller_errors(errors: Any) -> list[str]:
+    """Format Digiseller ``errors`` list entries (``code`` + localized ``message``)."""
+    if not errors:
+        return []
+    if not isinstance(errors, list):
+        return [str(errors)]
+
+    formatted: list[str] = []
+    for err in errors:
+        if isinstance(err, dict):
+            code = str(err.get("code") or "").strip()
+            raw_msg = err.get("message")
+            msg_text = ""
+            if isinstance(raw_msg, list):
+                by_loc = {
+                    str(item.get("locale") or "").lower(): str(item.get("value") or "").strip()
+                    for item in raw_msg
+                    if isinstance(item, dict) and item.get("value")
+                }
+                msg_text = by_loc.get("en-us") or by_loc.get("ru-ru") or next(iter(by_loc.values()), "")
+            elif raw_msg:
+                msg_text = str(raw_msg).strip()
+            if code and msg_text:
+                formatted.append(f"{code}: {msg_text}")
+            elif code or msg_text:
+                formatted.append(code or msg_text)
+            else:
+                formatted.append(str(err))
+        else:
+            formatted.append(str(err))
+    return [item for item in formatted if item]
+
+
 def _extract_error_message(data: dict[str, Any]) -> str:
-    msg = data.get("retdesc") or data.get("desc") or data.get("message")
+    msg = str(data.get("retdesc") or data.get("desc") or data.get("message") or "").strip()
+    err_items = _format_digiseller_errors(data.get("errors"))
+    if msg and err_items:
+        return f"{msg} [{'; '.join(err_items)}]"
+    if err_items:
+        return "; ".join(err_items)
     if msg:
-        return str(msg)
-    errors = data.get("errors")
-    if isinstance(errors, list) and errors:
-        return "; ".join(str(err) for err in errors)
-    if errors:
-        return str(errors)
+        return msg
     return "Digiseller API error"
+
+
+def _extract_option_id(data: Any) -> int:
+    if not isinstance(data, dict):
+        return 0
+    content = data.get("content") if isinstance(data.get("content"), dict) else {}
+    return _to_int(
+        _first_not_none(
+            content.get("option_id"),
+            content.get("parameter_id"),
+            content.get("id"),
+            data.get("option_id"),
+            data.get("parameter_id"),
+        ),
+        default=0,
+    )
 
 
 def _extract_list_payload(data: Any, *keys: str) -> list[dict[str, Any]]:
@@ -154,9 +203,18 @@ class DigisellerClient:
         allow_non_json_ok: bool = False,
     ) -> Any:
         if response.status_code >= 400:
+            err_detail = response.text[:500]
+            try:
+                err_json = response.json()
+            except ValueError:
+                err_json = None
+            if isinstance(err_json, dict) and (
+                err_json.get("errors") or err_json.get("retdesc") or err_json.get("desc")
+            ):
+                err_detail = _extract_error_message(err_json)
             raise DigisellerAPIError(
                 response.status_code,
-                f"{context}: HTTP {response.status_code} - {response.text[:300]}",
+                f"{context}: HTTP {response.status_code} - {err_detail}",
             )
         try:
             data = response.json()
@@ -196,8 +254,12 @@ class DigisellerClient:
 
         if isinstance(data, dict):
             retval = data.get("retval")
-            if retval is not None and str(retval) != "0":
-                code = int(retval) if str(retval).lstrip("-").isdigit() else -1
+            errors = data.get("errors")
+            has_errors = isinstance(errors, list) and len(errors) > 0 or bool(
+                errors and not isinstance(errors, list)
+            )
+            if (retval is not None and str(retval) != "0") or has_errors:
+                code = int(retval) if retval is not None and str(retval).lstrip("-").isdigit() else -1
                 raise DigisellerAPIError(code, f"{context}: {_extract_error_message(data)}")
         return data
 
@@ -342,6 +404,36 @@ class DigisellerClient:
             allow_non_json_ok=True,
         )
 
+    async def get_product_options(self, product_id: int) -> list[dict[str, Any]]:
+        """GET /api/products/options/list/{product_id}"""
+        data = await self._request(
+            "GET",
+            f"/api/products/options/list/{int(product_id)}",
+            context="get_product_options",
+        )
+        return _extract_list_payload(data, "content", "options", "items")
+
+    async def create_option_variants(
+        self,
+        option_id: int,
+        variants: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """POST /api/products/options/{option_id}/variants"""
+        await self._ensure_not_panic_stopped()
+        payload = {"variants": variants}
+        if self._is_dry_run(
+            "create_option_variants", {"option_id": int(option_id), **payload}
+        ):
+            return {"dry_run": True, "option_id": int(option_id)}
+
+        data = await self._request(
+            "POST",
+            f"/api/products/options/{int(option_id)}/variants",
+            json_body=payload,
+            context="create_option_variants",
+        )
+        return data if isinstance(data, dict) else {"retval": 0, "result": data}
+
     async def create_activation_help_option(
         self,
         product_id: int,
@@ -349,12 +441,22 @@ class DigisellerClient:
     ) -> dict[str, Any]:
         """
         Create optional paid activation assistance checkbox (+$2.00 USD) on a Digiseller product.
-        POST /api/products/options
+        POST /api/products/options (with 2-step /variants fallback if inline variants fail).
         """
         await self._ensure_not_panic_stopped()
 
         rate_val = Decimal(str(extra_price_usd)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
-        payload: dict[str, Any] = {
+        variant_entry: dict[str, Any] = {
+            "name": [
+                {"locale": "en-US", "value": "YES"},
+                {"locale": "ru-RU", "value": "ДА"},
+            ],
+            "type": "priceplus",
+            "rate": float(rate_val),
+            "default": False,
+            "order": 1,
+        }
+        base_payload: dict[str, Any] = {
             "product_id": int(product_id),
             "name": [
                 {
@@ -366,35 +468,68 @@ class DigisellerClient:
                     "value": "Нужна помощь с активацией ключа на ваш аккаунт?",
                 },
             ],
-            "comment": None,
             "type": "checkbox",
             "separate_content": False,
             "required": False,
             "modifier_visible": True,
             "order": 1,
-            "variants": [
-                {
-                    "name": [
-                        {"locale": "en-US", "value": "YES"},
-                        {"locale": "ru-RU", "value": "ДА"},
-                    ],
-                    "type": "priceplus",
-                    "rate": float(rate_val),
-                    "default": False,
-                    "order": 1,
-                }
-            ],
         }
+        payload: dict[str, Any] = {**base_payload, "variants": [variant_entry]}
         if self._is_dry_run("create_activation_help_option", payload):
             return {"dry_run": True, "product_id": int(product_id)}
 
-        data = await self._request(
-            "POST",
-            "/api/products/options",
-            json_body=payload,
-            context="create_activation_help_option",
-        )
-        return data if isinstance(data, dict) else {"retval": 0, "result": data}
+        try:
+            data = await self._request(
+                "POST",
+                "/api/products/options",
+                json_body=payload,
+                context="create_activation_help_option",
+            )
+        except DigisellerAPIError as exc:
+            err_low = str(exc).lower()
+            is_product_missing = (
+                "product-0" in err_low
+                or "product not found" in err_low
+                or "товар не найден" in err_low
+            )
+            if is_product_missing:
+                raise
+            logger.warning(
+                "Inline variants on POST /api/products/options failed for product_id={} ({}); "
+                "retrying 2-step option + /variants flow.",
+                product_id,
+                exc,
+            )
+            opt_data = await self._request(
+                "POST",
+                "/api/products/options",
+                json_body=base_payload,
+                context="create_activation_help_option",
+            )
+            option_id = _extract_option_id(opt_data)
+            if option_id <= 0:
+                raise DigisellerAPIError(
+                    -1,
+                    f"create_activation_help_option: missing option_id in response ({opt_data})",
+                ) from exc
+            var_data = await self.create_option_variants(option_id, [variant_entry])
+            merged = dict(opt_data) if isinstance(opt_data, dict) else {"retval": 0}
+            merged["option_id"] = option_id
+            if isinstance(var_data, dict):
+                merged["variants_result"] = var_data.get("content", var_data)
+            return merged
+
+        option_id = _extract_option_id(data)
+        if option_id <= 0:
+            raise DigisellerAPIError(
+                -1,
+                f"create_activation_help_option: missing option_id in response ({data})",
+            )
+        if isinstance(data, dict):
+            if "option_id" not in data:
+                return {**data, "option_id": option_id}
+            return data
+        return {"retval": 0, "option_id": option_id, "result": data}
 
     async def update_delivery_form(
         self,
@@ -470,14 +605,29 @@ class DigisellerClient:
             allow_non_json_ok=True,
         )
 
-    async def get_platform_categories(self, platform_id: int) -> list[dict[str, Any]]:
-        """GET /api/dictionary/platforms/categories/{id}"""
-        data = await self._request(
-            "GET",
-            f"/api/dictionary/platforms/categories/{platform_id}",
-            requires_auth=False,
-            context="get_platform_categories",
-        )
+    async def get_platform_categories(
+        self, platform_id: int | str = "plati"
+    ) -> list[dict[str, Any]]:
+        """GET /api/dictionary/platforms/categories/{id} (e.g. 'plati', 'ggsel', 'wmcentre')."""
+        try:
+            data = await self._request(
+                "GET",
+                f"/api/dictionary/platforms/categories/{platform_id}",
+                requires_auth=False,
+                context="get_platform_categories",
+            )
+        except DigisellerAPIError as exc:
+            if str(platform_id) == "1" and (
+                "marketplace-2" in str(exc).lower() or "platform not found" in str(exc).lower()
+            ):
+                data = await self._request(
+                    "GET",
+                    "/api/dictionary/platforms/categories/plati",
+                    requires_auth=False,
+                    context="get_platform_categories",
+                )
+            else:
+                raise
         return _extract_list_payload(data, "content", "categories", "category", "items")
 
     async def get_platform_subcategories(self, category_id: int) -> list[dict[str, Any]]:

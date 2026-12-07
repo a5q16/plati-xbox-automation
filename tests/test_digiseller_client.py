@@ -507,3 +507,157 @@ class TestDigisellerClient:
 
             with pytest.raises(DigisellerAPIError):
                 await client.update_prices_bulk({6420751: Decimal("32.99")})
+
+    @pytest.mark.asyncio
+    async def test_activation_help_option_omits_comment_and_falls_back_to_two_step_variants(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        seen_calls: list[tuple[str, dict]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-opt-fallback"})
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+            seen_calls.append((path, body))
+            if path == "/api/products/options":
+                assert "comment" not in body
+                assert body["type"] == "checkbox"
+                assert body["separate_content"] is False
+                assert body["required"] is False
+                assert body["modifier_visible"] is True
+                if "variants" in body:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "retval": -1,
+                            "retdesc": "Validation error",
+                            "errors": [
+                                {
+                                    "code": "variant-1",
+                                    "message": [{"locale": "en-US", "value": "Invalid inline variant"}],
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(200, json={"retval": 0, "content": {"option_id": 7535091}})
+            if path == "/api/products/options/7535091/variants":
+                assert body == {
+                    "variants": [
+                        {
+                            "name": [
+                                {"locale": "en-US", "value": "YES"},
+                                {"locale": "ru-RU", "value": "ДА"},
+                            ],
+                            "type": "priceplus",
+                            "rate": 2.0,
+                            "default": False,
+                            "order": 1,
+                        }
+                    ]
+                }
+                return httpx.Response(200, json={"retval": 0, "content": [{"variant_id": 43917998}]})
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+            res = await client.create_activation_help_option(6496210, Decimal("2.00"))
+
+        assert res["option_id"] == 7535091
+        assert res["variants_result"] == [{"variant_id": 43917998}]
+        assert [p for p, _ in seen_calls] == [
+            "/api/products/options",
+            "/api/products/options",
+            "/api/products/options/7535091/variants",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_http_error_and_validation_errors_preserve_error_codes_and_messages(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        option_posts = {"count": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-err"})
+            if path == "/api/products/options":
+                option_posts["count"] += 1
+                return httpx.Response(
+                    400,
+                    json={
+                        "retval": -1,
+                        "retdesc": "Validation error",
+                        "errors": [
+                            {
+                                "code": "product-0",
+                                "message": [{"locale": "en-US", "value": "Product not found"}],
+                            }
+                        ],
+                    },
+                )
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+            with pytest.raises(DigisellerAPIError) as exc_info:
+                await client.create_activation_help_option(9999999, Decimal("2.00"))
+
+        # product-0 must raise cleanly without triggering 2-step fallback
+        assert option_posts["count"] == 1
+        assert "product-0" in str(exc_info.value)
+        assert "Product not found" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_get_platform_categories_defaults_to_plati_and_retries_legacy_id_1(self):
+        seen_paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            seen_paths.append(path)
+            if path == "/api/dictionary/platforms/categories/1":
+                return httpx.Response(
+                    400,
+                    json={
+                        "retval": -1,
+                        "retdesc": "Validation error",
+                        "errors": [
+                            {
+                                "code": "marketplace-2",
+                                "message": [{"locale": "en-US", "value": "Platform not found"}],
+                            }
+                        ],
+                    },
+                )
+            if path == "/api/dictionary/platforms/categories/plati":
+                return httpx.Response(
+                    200,
+                    json={
+                        "retval": 0,
+                        "content": [
+                            {
+                                "id": 21794,
+                                "name": [{"locale": "en-US", "value": "EA Sports FC (FIFA)"}],
+                            }
+                        ],
+                    },
+                )
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+            cats_default = await client.get_platform_categories()
+            cats_legacy = await client.get_platform_categories(1)
+
+        assert cats_default[0]["id"] == 21794
+        assert cats_legacy[0]["id"] == 21794
+        assert seen_paths == [
+            "/api/dictionary/platforms/categories/plati",
+            "/api/dictionary/platforms/categories/1",
+            "/api/dictionary/platforms/categories/plati",
+        ]

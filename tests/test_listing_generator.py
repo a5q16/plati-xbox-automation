@@ -411,3 +411,112 @@ class TestGenerateCoverImage:
         with Image.open(BytesIO(png_bytes)) as img:
             assert img.format == "PNG"
             assert img.size == (800, 800)
+
+
+class TestTitlePlatformDeduplicationAndLimits:
+    """Regression tests ensuring embedded Xbox platform strings are never duplicated or truncated past KEY."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw_title",
+        [
+            "EA SPORTS FC™ 27 Ultimate Edition XBOX One & XBOX Series X|S",
+            "EA SPORTS FC 27 Ultimate Edition (Xbox One / Xbox Series X|S)",
+            "EA SPORTS FC 27 - Xbox Series X|S & Xbox One",
+        ],
+    )
+    async def test_fc27_embedded_platform_noise_stripped_and_key_preserved(
+        self, monkeypatch, tmp_path: Path, raw_title: str
+    ):
+        from src.modules.digiseller_client.listing_generator import MAX_TITLE_LENGTH
+
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text("DRY_RUN=true\n", encoding="utf-8")
+
+        game = _sample_game(title=raw_title, edition="Ultimate")
+        copy = await generate_listing_copy(game, "https://portal.example.com/redeem")
+
+        assert copy.used_llm is False
+        assert MAX_TITLE_LENGTH == 100
+        assert len(copy.title_en) <= MAX_TITLE_LENGTH
+        assert len(copy.title_ru) <= MAX_TITLE_LENGTH
+        assert copy.title_en.lower().count("xbox") == 1
+        assert copy.title_ru.lower().count("xbox") == 1
+        assert copy.title_en.lower().count("series x|s") == 1
+        assert copy.title_ru.lower().count("series x|s") == 1
+        assert "key" in copy.title_en.lower()
+        assert "ключ" in copy.title_ru.lower()
+        assert "(US)" in copy.title_en
+        assert "(US)" in copy.title_ru
+        assert copy.title_en.lower().count("ultimate") == 1
+
+    def test_very_long_title_with_xbox_noise_stays_under_100_chars_and_keeps_key(self):
+        from src.modules.digiseller_client.listing_generator import (
+            MAX_TITLE_LENGTH,
+            build_template_listing_copy,
+        )
+
+        long_game = _sample_game(
+            title=(
+                "Extremely Long Tactical Role Playing Odyssey Anniversary Collector "
+                "Xbox One & Xbox Series X|S (Xbox)"
+            ),
+            edition="Deluxe",
+        )
+        copy = build_template_listing_copy(long_game)
+
+        assert len(copy.title_en) <= MAX_TITLE_LENGTH
+        assert len(copy.title_ru) <= MAX_TITLE_LENGTH
+        assert copy.title_en.lower().count("xbox") == 1
+        assert copy.title_ru.lower().count("xbox") == 1
+        assert "key" in copy.title_en.lower()
+        assert "ключ" in copy.title_ru.lower()
+        assert "(US)" in copy.title_en
+        assert "(US)" in copy.title_ru
+
+    @pytest.mark.asyncio
+    async def test_llm_title_with_duplicated_platform_and_overlength_is_cleaned(
+        self, monkeypatch, tmp_path: Path
+    ):
+        from src.modules.digiseller_client.listing_generator import MAX_TITLE_LENGTH
+
+        monkeypatch.setenv("LLM_API_KEY", "sk-test-123")
+        monkeypatch.setenv("LLM_BASE_URL", "https://llm.test/v1")
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text("DRY_RUN=true\n", encoding="utf-8")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = {
+                "title_en": (
+                    "EA SPORTS FC 27 Ultimate Edition Xbox One & Xbox Series X|S "
+                    "— Xbox Series X|S KEY (US) " + "Limited Bonus Offer " * 3
+                ),
+                "title_ru": (
+                    "EA SPORTS FC 27 Ultimate Edition Xbox One & Xbox Series X|S "
+                    "— КЛЮЧ Xbox Series X|S (US) " + "Бонусное издание " * 3
+                ),
+                "description_en": "Official 25-digit US key.",
+                "description_ru": "Официальный 25-значный ключ US.",
+            }
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+            )
+
+        game = _sample_game(
+            title="EA SPORTS FC™ 27 Ultimate Edition XBOX One & XBOX Series X|S",
+            edition="Ultimate",
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            copy = await generate_listing_copy(game, "https://portal.example.com/r", httpx_client=http)
+
+        assert copy.used_llm is True
+        assert len(copy.title_en) <= MAX_TITLE_LENGTH
+        assert len(copy.title_ru) <= MAX_TITLE_LENGTH
+        assert copy.title_en.lower().count("xbox") == 1
+        assert copy.title_ru.lower().count("xbox") == 1
+        assert "key" in copy.title_en.lower()
+        assert "ключ" in copy.title_ru.lower()
+        assert "(US)" in copy.title_en
+        assert "(US)" in copy.title_ru
