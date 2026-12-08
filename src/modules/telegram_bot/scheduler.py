@@ -98,6 +98,35 @@ def _resolve_async_client_method(client: Any, attr: str) -> Any:
     return None
 
 
+async def _try_confirm_delivered_code_in_scheduler(
+    client: Any,
+    unique_code: str,
+) -> tuple[bool, Optional[str]]:
+    """Call ``confirm_unique_code_delivery(unique_code)`` safely from the scheduler."""
+    confirm_fn = _resolve_async_client_method(client, "confirm_unique_code_delivery")
+    if confirm_fn is None:
+        return False, "confirm_unique_code_delivery unavailable"
+    clean_code = unique_code.strip().upper()
+    try:
+        confirmed = bool(await confirm_fn(clean_code))
+        if confirmed:
+            return True, None
+        err_attr = getattr(client, "last_confirm_error", None)
+        err_msg = (
+            err_attr.strip()
+            if isinstance(err_attr, str) and err_attr.strip()
+            else "Digiseller returned unconfirmed/error status"
+        )
+        return False, err_msg
+    except Exception as exc:
+        logger.warning(
+            "Scheduler confirm_unique_code_delivery failed for code={}***: {}",
+            clean_code[:6],
+            exc,
+        )
+        return False, str(exc)
+
+
 async def try_capture_unique_code_from_chat(
     session: Any,
     order: Order,
@@ -755,6 +784,7 @@ class BotScheduler:
             dry_run_simulated = 0
             checked = 0
             checked_chat_order_ids: set[int] = set()
+            captured_notices: list[tuple[int, str, str, bool]] = []
 
             for item in raw_rows:
                 if not isinstance(item, dict):
@@ -834,6 +864,15 @@ class BotScheduler:
                             ):
                                 existing_order.unique_code = unique_code
                                 await session.flush()
+                                if existing_order.status == OrderStatus.delivered.value:
+                                    captured_notices.append(
+                                        (
+                                            existing_order.id,
+                                            existing_order.invoice_id,
+                                            unique_code,
+                                            True,
+                                        )
+                                    )
                             logger.debug(
                                 "Sales poller: Order already exists for invoice={} / unique_code={}; idempotent skip.",
                                 invoice_id,
@@ -951,11 +990,11 @@ class BotScheduler:
                 self._remember_processed_invoice(invoice_id)
                 welcomed += 1
 
-            # Fallback pass: for any open (new/awaiting_code/processing) Order still holding
+            # Fallback pass: for any open OR recently delivered Order still holding
             # a placeholder unique_code, check order chat for a buyer-pasted 16-char code.
-            captured_notices: list[tuple[int, str, str]] = []
+            delivered_cutoff_utc = datetime.now(tz=timezone.utc) - timedelta(days=14)
             async with self._session_factory() as session:
-                open_orders = (
+                candidate_orders = (
                     await session.scalars(
                         select(Order)
                         .where(
@@ -964,37 +1003,70 @@ class BotScheduler:
                                     OrderStatus.new.value,
                                     OrderStatus.awaiting_code.value,
                                     OrderStatus.processing.value,
+                                    OrderStatus.delivered.value,
                                 ]
                             )
                         )
                         .order_by(Order.id.asc())
                     )
                 ).all()
-                for open_order in open_orders:
+                for open_order in candidate_orders:
                     if (
                         open_order.id in checked_chat_order_ids
                         or is_real_digiseller_unique_code(open_order.unique_code)
                     ):
                         continue
+                    if (
+                        open_order.status == OrderStatus.delivered.value
+                        and open_order.created_at is not None
+                    ):
+                        created_utc = ensure_utc(open_order.created_at)
+                        if created_utc is not None and created_utc < delivered_cutoff_utc:
+                            continue
                     captured = await try_capture_unique_code_from_chat(
                         session, open_order, client
                     )
                     if captured is not None:
                         captured_from_chat += 1
                         captured_notices.append(
-                            (open_order.id, open_order.invoice_id, captured)
+                            (
+                                open_order.id,
+                                open_order.invoice_id,
+                                captured,
+                                open_order.status == OrderStatus.delivered.value,
+                            )
                         )
 
-        if captured_notices and self._bot is not None and self._target_admin_id() > 0:
+        if captured_notices:
             target_admin = self._target_admin_id()
-            for oid, inv_id, code_val in captured_notices:
+            for oid, inv_id, code_val, is_delivered in captured_notices:
                 masked = f"{code_val[:4]}...{code_val[-4:]}"
-                await send_telegram_text(
-                    self._bot,
-                    target_admin,
-                    f"🔐 Unique Code captured from chat for Order #{oid} "
-                    f"(Invoice {inv_id}): {masked} — verified & safe to release key.",
-                )
+                if is_delivered:
+                    confirmed_ok, confirm_err = await _try_confirm_delivered_code_in_scheduler(
+                        client, code_val
+                    )
+                    if self._bot is not None and target_admin > 0:
+                        notice = (
+                            (
+                                f"✅ Unique Code captured & order automatically marked Delivered on Digiseller\n"
+                                f"• Order: #{oid} (Invoice {inv_id})\n"
+                                f"• Code: {masked}"
+                            )
+                            if confirmed_ok
+                            else (
+                                f"⚠️ Unique Code captured for delivered Order #{oid} "
+                                f"(Invoice {inv_id}: {masked}), but Digiseller delivery confirmation failed: "
+                                f"{confirm_err or 'Unknown error'}"
+                            )
+                        )
+                        await send_telegram_text(self._bot, target_admin, notice)
+                elif self._bot is not None and target_admin > 0:
+                    await send_telegram_text(
+                        self._bot,
+                        target_admin,
+                        f"🔐 Unique Code captured from chat for Order #{oid} "
+                        f"(Invoice {inv_id}): {masked} — verified & safe to release key.",
+                    )
 
         return {
             "skipped_panic": False,

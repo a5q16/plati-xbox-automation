@@ -707,6 +707,7 @@ async def test_dispatch_assisted_order_selection_and_card(
         f"switch_acc:{order_id}",
         f"pull_code:{order_id}",
         f"get_otp:{acc2.id}",
+        f"order_chat:{order.invoice_id}",
     ]
     assert "اشترِ الهدية لإيميل نفس الحساب" in card
     assert "Order History" in card
@@ -789,7 +790,7 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
         with pytest.raises(ValueError, match="Invalid Xbox key format"):
             await complete_order_delivery(session, order_id, "BAD-KEY", digiseller, bot)
 
-    # First delivery succeeds (unused Steam key in stock -> bonus invite included)
+    # First delivery succeeds (unused Steam key in DB must NOT trigger any Steam bonus mention)
     async with db_setup() as session:
         delivered1 = await complete_order_delivery(
             session,
@@ -804,14 +805,20 @@ async def test_complete_order_delivery_idempotency_and_digiseller_chat(
     call_invoice, call_message = digiseller.reply_to_chat.await_args.args
     assert call_invoice == "INV-DELIV-1"
     assert "ABC12-DEF34-GHI56-JKL78-MNO90" in call_message
-    assert "Подарок к заказу" in call_message and "Complimentary Bonus Gift" in call_message
+    assert "https://redeem.microsoft.com" in call_message
     assert "честный отзыв" in call_message and "honest review" in call_message
     assert "положительный отзыв" not in call_message.lower()
     assert "positive review" not in call_message.lower()
-    assert "/bonus" in call_message
+    assert "Steam" not in call_message
+    assert "Подарок к заказу" not in call_message
+    assert "/bonus" not in call_message
 
     assert len(bot.sent_messages) == 1
     assert "ABC12-DEF34-GHI56-JKL78-MNO90" in bot.sent_messages[0]
+    deliv_markup = bot.sent_payloads[-1]["reply_markup"]
+    assert deliv_markup is not None
+    assert deliv_markup.inline_keyboard[0][0].callback_data == "order_chat:INV-DELIV-1"
+    assert deliv_markup.inline_keyboard[0][0].text == "💬 رسالة للعميل في الشات"
 
     # Second call is strictly idempotent: no double deduction, no double chat, no double increment
     async with db_setup() as session:
@@ -906,7 +913,7 @@ async def test_complete_order_delivery_omits_steam_bonus_when_stock_is_zero(
     assert "Бонус" not in call_message
     assert "Bonus" not in call_message
     assert "/bonus" not in call_message
-    assert "Steam bonus stock: 0" in bot.sent_messages[-1]
+    assert "honest review invite posted" in bot.sent_messages[-1]
 
 
 # ------------------------------------------------------------------ #
@@ -1269,7 +1276,11 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
     assert flat_buttons[0].url == "https://www.xbox.com/en-US/games/store/-/9NMANUAL0001"
     assert flat_buttons[1].url == "https://account.microsoft.com/billing/orders"
     cb_data = [btn.callback_data for btn in flat_buttons if btn.callback_data is not None]
-    assert cb_data == [f"manual_code:{order_id}", f"switch_acc:{order_id}"]
+    assert cb_data == [
+        f"manual_code:{order_id}",
+        f"switch_acc:{order_id}",
+        f"order_chat:{order.invoice_id}",
+    ]
     assert all(not c.startswith("pull_code:") for c in cb_data)
     assert all(not c.startswith("get_otp:") for c in cb_data)
 
@@ -1303,6 +1314,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
         f"switch_acc:{order_id}",
         f"pull_code:{order_id}",
         f"get_otp:{oauth_acc.id}",
+        f"order_chat:{order.invoice_id}",
     ]
 
     # Switching back to manual hides OAuth buttons again
@@ -1314,7 +1326,11 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
         for btn in row
         if btn.callback_data is not None
     ]
-    assert switched_back_cbs == [f"manual_code:{order_id}", f"switch_acc:{order_id}"]
+    assert switched_back_cbs == [
+        f"manual_code:{order_id}",
+        f"switch_acc:{order_id}",
+        f"order_chat:{order.invoice_id}",
+    ]
 
     # Complete delivery via manual_code FSM for the manual account
     await dp.feed_update(bot, make_callback_update(f"manual_code:{order_id}", update_id=54))  # type: ignore[arg-type]
@@ -1636,7 +1652,7 @@ async def test_fulfillment_card_unique_code_badges_and_delivery_confirmation(
             is True
         )
     digiseller.confirm_unique_code_delivery.assert_awaited_once_with("A1B2C3D4E5F60718")
-    assert "✅ Unique Code Confirmed on Digiseller" in bot.sent_messages[-1]
+    assert "✅ Digiseller Delivery Confirmed" in bot.sent_messages[-1]
 
     # 2. Placeholder unique_code skips confirm_unique_code_delivery
     async with db_setup() as session:
@@ -1649,7 +1665,8 @@ async def test_fulfillment_card_unique_code_badges_and_delivery_confirmation(
     assert digiseller.confirm_unique_code_delivery.await_count == 1
     assert "Placeholder only" in bot.sent_messages[-1]
 
-    # 3. Failed confirm_unique_code_delivery is non-fatal and shows warning
+    # 3. Failed confirm_unique_code_delivery is non-fatal and surfaces exact error message
+    digiseller.last_confirm_error = "HTTP 400 - Invalid unique_code state"
     async with db_setup() as session:
         assert (
             await complete_order_delivery(
@@ -1659,3 +1676,4 @@ async def test_fulfillment_card_unique_code_badges_and_delivery_confirmation(
         )
     assert digiseller.confirm_unique_code_delivery.await_count == 2
     assert "Confirmation failed" in bot.sent_messages[-1]
+    assert "HTTP 400 - Invalid unique_code state" in bot.sent_messages[-1]

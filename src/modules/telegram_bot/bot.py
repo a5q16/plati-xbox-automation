@@ -58,6 +58,7 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="reprice", description="Run immediate competitive auto-repricing"),
     BotCommand(command="reprice_off", description="Pause auto-repricer for a listing (keep fulfillment active)"),
     BotCommand(command="reprice_on", description="Resume auto-repricer for a listing"),
+    BotCommand(command="chat", description="Send a message to a buyer in Digiseller order chat"),
     BotCommand(command="panic_stop", description="Emergency halt & pause active listings"),
     BotCommand(command="resume", description="Clear PANIC_STOP (run /scan afterwards)"),
     BotCommand(command="cancel", description="Cancel active input wizard"),

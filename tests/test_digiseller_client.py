@@ -789,6 +789,10 @@ class TestDigisellerClient:
             [
                 httpx.Response(200, json={"retval": 0, "unique_code_state": {"state": 2}}),
                 httpx.Response(200, text=""),
+                httpx.Response(
+                    400,
+                    json={"retval": 4, "retdesc": "сообщение о доставке уже  ранее поступало"},
+                ),
                 httpx.Response(400, json={"retval": -1, "retdesc": "Cannot confirm"}),
             ]
         )
@@ -818,8 +822,14 @@ class TestDigisellerClient:
                 await client.reply_to_chat("99887766", "HTML fail")
 
             assert await client.confirm_unique_code_delivery("a1b2c3d4e5f60718") is True
+            assert client.last_confirm_error is None
             assert await client.confirm_unique_code_delivery("A1B2C3D4E5F60718") is True
+            assert client.last_confirm_error is None
+            assert await client.confirm_unique_code_delivery("A1B2C3D4E5F60718") is True
+            assert client.last_confirm_error is None
             assert await client.confirm_unique_code_delivery("A1B2C3D4E5F60718") is False
+            assert client.last_confirm_error is not None
+            assert "Cannot confirm" in client.last_confirm_error
 
         # DRY_RUN=True skips PUT /deliver and returns True
         monkeypatch.setattr(settings, "DRY_RUN", True)

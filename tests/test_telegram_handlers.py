@@ -1351,3 +1351,154 @@ async def test_cmd_link_manual_price_xbox_url_usage_hint_and_dynamic_db_rate(
     assert "9PN8PREORDER" in bot.sent_messages[-1]
     assert "$119.99" in bot.sent_messages[-1]
     assert "$99.99" in bot.sent_messages[-1]
+
+
+# ------------------------------------------------------------------ #
+#  8. Quick Admin-to-Buyer Digiseller Chat (/chat & order_chat:)       #
+# ------------------------------------------------------------------ #
+
+
+async def test_chat_command_and_serverless_order_chat_inline_reply_flow(
+    db_setup, configured_settings, monkeypatch
+):
+    import json as _json
+    import time as _time
+    from src.modules.telegram_bot.handlers import (
+        ADMIN_CHAT_REPLY_PREFIX,
+        ADMIN_CHAT_REPLY_TTL_SECONDS,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.reply_to_chat = AsyncMock(return_value=None)
+
+    bot, dp1 = build_test_app(db_setup, digiseller_client=mock_digi)
+
+    # 1. Non-admin /chat and order_chat: callback blocked strictly
+    await dp1.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/chat 99887766 Hello", user_id=NON_ADMIN_ID, update_id=1),
+    )
+    await dp1.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_callback_update("order_chat:99887766", user_id=NON_ADMIN_ID, update_id=2),
+    )
+    assert bot.sent_messages == []
+    mock_digi.reply_to_chat.assert_not_awaited()
+
+    # 2. /chat without enough args shows usage hint
+    await dp1.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update("/chat 99887766", user_id=ADMIN_ID, update_id=3),
+    )
+    assert "Usage: /chat <invoice_id> <message>" in bot.sent_messages[-1]
+    mock_digi.reply_to_chat.assert_not_awaited()
+
+    # 3. /chat <invoice_id> <message> posts directly to Digiseller order chat
+    await dp1.feed_update(
+        bot,  # type: ignore[arg-type]
+        make_message_update(
+            "/chat 99887766 Hello! Please check your Xbox account region.",
+            user_id=ADMIN_ID,
+            update_id=4,
+        ),
+    )
+    mock_digi.reply_to_chat.assert_awaited_once_with(
+        "99887766", "Hello! Please check your Xbox account region."
+    )
+    assert "99887766" in bot.sent_messages[-1]
+    assert "Sent message to Digiseller order chat" in bot.sent_messages[-1]
+
+    # 4. Clicking order_chat:{invoice_id} persists SystemSetting(ADMIN_CHAT_REPLY:{admin_id}) with 30-min TTL
+    cb_reply = Update(
+        update_id=5,
+        callback_query=CallbackQuery(
+            id="cb_order_chat_1",
+            from_user=User(id=ADMIN_ID, is_bot=False, first_name="Admin"),
+            chat_instance="ci_chat",
+            data="order_chat:88776655",
+            message=Message(
+                message_id=50,
+                date=1700000000,
+                chat=Chat(id=ADMIN_ID, type="private"),
+                from_user=User(id=123456, is_bot=True, first_name="Bot"),
+                text="Fulfillment Card",
+            ),
+        ),
+    )
+    before_ts = _time.time()
+    await dp1.feed_update(bot, cb_reply)  # type: ignore[arg-type]
+    assert "88776655" in bot.sent_messages[-1]
+    assert "/cancel" in bot.sent_messages[-1]
+
+    async with db_setup() as session:
+        row = await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{ADMIN_ID}")
+        assert row is not None
+        payload = _json.loads(row.value)
+        assert payload["invoice_id"] == "88776655"
+        ttl_remaining = float(payload["expires_at"]) - before_ts
+        assert (ADMIN_CHAT_REPLY_TTL_SECONDS - 10) <= ttl_remaining <= (ADMIN_CHAT_REPLY_TTL_SECONDS + 10)
+
+    # 5. Simulate Vercel Serverless cold start (fresh Dispatcher + wiped MemoryStorage)
+    bot2, dp2 = build_test_app(db_setup, digiseller_client=mock_digi)
+    await dp2.feed_update(
+        bot2,  # type: ignore[arg-type]
+        make_message_update(
+            "Thanks! Please paste your 16-char unique_code here.",
+            user_id=ADMIN_ID,
+            update_id=6,
+        ),
+    )
+    mock_digi.reply_to_chat.assert_any_await(
+        "88776655", "Thanks! Please paste your 16-char unique_code here."
+    )
+    assert "88776655" in bot2.sent_messages[-1]
+    assert "Sent message to Digiseller order chat" in bot2.sent_messages[-1]
+
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{ADMIN_ID}") is None
+
+    # 6. /cancel aborts pending ADMIN_CHAT_REPLY across cold starts without calling reply_to_chat
+    cb_cancel = Update(
+        update_id=7,
+        callback_query=CallbackQuery(
+            id="cb_order_chat_2",
+            from_user=User(id=ADMIN_ID, is_bot=False, first_name="Admin"),
+            chat_instance="ci_chat",
+            data="order_chat:77665544",
+            message=Message(
+                message_id=51,
+                date=1700000000,
+                chat=Chat(id=ADMIN_ID, type="private"),
+                from_user=User(id=123456, is_bot=True, first_name="Bot"),
+                text="Delivered",
+            ),
+        ),
+    )
+    await dp2.feed_update(bot2, cb_cancel)  # type: ignore[arg-type]
+
+    bot3, dp3 = build_test_app(db_setup, digiseller_client=mock_digi)
+    await dp3.feed_update(
+        bot3,  # type: ignore[arg-type]
+        make_message_update("/cancel", user_id=ADMIN_ID, update_id=8),
+    )
+    assert "Operation cancelled" in bot3.sent_messages[-1]
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{ADMIN_ID}") is None
+    assert mock_digi.reply_to_chat.await_count == 2
+
+    # 7. Expired ADMIN_CHAT_REPLY intent is cleaned up cleanly and ignored
+    async with db_setup() as session:
+        session.add(
+            SystemSetting(
+                key=f"{ADMIN_CHAT_REPLY_PREFIX}{ADMIN_ID}",
+                value=_json.dumps({"invoice_id": "66554433", "expires_at": _time.time() - 5}),
+            )
+        )
+    await dp3.feed_update(
+        bot3,  # type: ignore[arg-type]
+        make_message_update("Random message after expiry", user_id=ADMIN_ID, update_id=9),
+    )
+    assert mock_digi.reply_to_chat.await_count == 2
+    async with db_setup() as session:
+        assert await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{ADMIN_ID}") is None

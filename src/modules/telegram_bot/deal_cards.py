@@ -85,6 +85,7 @@ ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
 ADMIN_DRAFT_EDIT_TTL_SECONDS = 3600  # 1 hour
 PUBLISH_CREATED_PID_PREFIX = "PUBLISH_CREATED_PID:"
 _ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
+_ADMIN_CHAT_REPLY_PREFIX = "ADMIN_CHAT_REPLY:"
 DIGISELLER_CREATE_INDEX_WAIT_SECONDS = 1.5
 DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS = 2.0
 
@@ -309,6 +310,7 @@ async def _save_admin_draft_edit(
         },
     )
     await _delete_setting(session, f"{_ADMIN_MANUAL_CODE_PREFIX}{admin_id}")
+    await _delete_setting(session, f"{_ADMIN_CHAT_REPLY_PREFIX}{admin_id}")
 
 
 async def _load_admin_draft_edit(

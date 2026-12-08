@@ -212,6 +212,7 @@ class DigisellerClient:
         self._http = http
         self._panic_checker = panic_checker
         self._base_url = base_url.rstrip("/")
+        self.last_confirm_error: Optional[str] = None
 
     @property
     def auth(self) -> DigisellerAuth:
@@ -256,7 +257,7 @@ class DigisellerClient:
         try:
             data = response.json()
         except ValueError as exc:
-            if allow_non_json_ok and response.status_code == 200:
+            if allow_non_json_ok and 200 <= response.status_code < 300:
                 raw_text = (response.text or "").strip()
                 if not raw_text:
                     return {"retval": 0, "raw_text": ""}
@@ -1081,13 +1082,18 @@ class DigisellerClient:
         Mark a Digiseller ``unique_code`` as delivered on Digiseller via
         ``PUT /api/purchases/unique-code/{unique_code}/deliver?token={token}``.
 
-        Accepts JSON ``retval == 0`` or empty/non-JSON HTTP 200 acknowledgments.
+        Accepts JSON ``retval == 0``, empty/non-JSON HTTP 2xx acknowledgments,
+        and idempotent already-delivered responses (``retval == 4`` /
+        ``"сообщение о доставке уже"``).
         Respects ``PANIC_STOP`` and ``settings.DRY_RUN``.
-        Returns ``True`` when confirmed (or simulated in DRY_RUN), ``False`` on failure.
+        Returns ``True`` when confirmed (or simulated in DRY_RUN), ``False`` on failure
+        (recording the exact error message in ``self.last_confirm_error``).
         """
+        self.last_confirm_error = None
         await self._ensure_not_panic_stopped()
         code = (unique_code or "").strip().upper()
         if not code:
+            self.last_confirm_error = "empty unique_code provided"
             logger.warning("confirm_unique_code_delivery: empty unique_code provided")
             return False
 
@@ -1103,10 +1109,22 @@ class DigisellerClient:
             )
             return True
         except DigisellerAPIError as exc:
+            err_msg = str(exc)
+            err_low = err_msg.lower()
+            if "сообщение о доставке уже" in err_low or (
+                "already" in err_low and "deliver" in err_low
+            ):
+                logger.info(
+                    "confirm_unique_code_delivery: code={}*** was already marked delivered on Digiseller ({})",
+                    code[:6],
+                    err_msg,
+                )
+                return True
+            self.last_confirm_error = err_msg
             logger.warning(
                 "confirm_unique_code_delivery failed for code={}***: {}",
                 code[:6],
-                exc,
+                err_msg,
             )
             return False
 

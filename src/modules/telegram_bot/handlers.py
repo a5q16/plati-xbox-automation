@@ -32,6 +32,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 from aiogram import F, Router
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -604,6 +605,7 @@ async def cmd_start_or_help(
         f"• /reprice — Run competitive auto-repricer now | تحديث الأسعار الآن\n"
         f"• /reprice_off <pid> — Pause auto-repricer for a listing (keep fulfillment active) | إيقاف التسعير الآلي\n"
         f"• /reprice_on <pid> — Resume auto-repricer for a listing | استئناف التسعير الآلي\n"
+        f"• /chat <invoice_id> <message> — Send message to buyer in Digiseller order chat | مراسلة العميل في الشات\n"
         f"• /panic_stop [reason] — Halt operations & pause active listings | إيقاف طارئ\n"
         f"• /resume — Clear PANIC_STOP (does not re-enable old listings) | استئناف التشغيل\n"
         f"• /cancel — Cancel active /add_acc wizard | إلغاء الإدخال الحالي"
@@ -613,6 +615,8 @@ async def cmd_start_or_help(
 
 _ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
 _ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
+ADMIN_CHAT_REPLY_PREFIX = "ADMIN_CHAT_REPLY:"
+ADMIN_CHAT_REPLY_TTL_SECONDS = 1800  # 30 minutes
 
 
 async def cmd_cancel(
@@ -620,7 +624,7 @@ async def cmd_cancel(
     state: FSMContext,
     session_factory: Optional[SessionFactory] = None,
 ) -> None:
-    """/cancel: clear any active FSM state and persisted admin edit/manual-code intent."""
+    """/cancel: clear any active FSM state and persisted admin edit/manual-code/chat intents."""
     current = await state.get_state()
     await state.clear()
 
@@ -630,7 +634,11 @@ async def cmd_cancel(
         try:
             sf = _resolve_session_factory(session_factory)
             async with sf() as session:
-                for prefix in (_ADMIN_DRAFT_EDIT_PREFIX, _ADMIN_MANUAL_CODE_PREFIX):
+                for prefix in (
+                    _ADMIN_DRAFT_EDIT_PREFIX,
+                    _ADMIN_MANUAL_CODE_PREFIX,
+                    ADMIN_CHAT_REPLY_PREFIX,
+                ):
                     row = await session.get(SystemSetting, f"{prefix}{uid}")
                     if row is not None:
                         await session.delete(row)
@@ -5630,6 +5638,214 @@ async def cb_reprice_pin(
 
 
 # ------------------------------------------------------------------ #
+#  Quick Admin-to-Buyer Digiseller Chat (/chat & order_chat:)          #
+# ------------------------------------------------------------------ #
+
+
+def _extract_admin_actor_uid(obj: Any) -> Optional[int]:
+    from_user = getattr(obj, "from_user", None)
+    uid = getattr(from_user, "id", None) if from_user is not None else None
+    if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+        return uid
+    if settings.TELEGRAM_ADMIN_ID > 0:
+        return int(settings.TELEGRAM_ADMIN_ID)
+    return None
+
+
+async def _save_admin_chat_reply_intent(
+    session: AsyncSession,
+    admin_id: int,
+    invoice_id: str,
+) -> None:
+    payload = json.dumps(
+        {
+            "invoice_id": invoice_id.strip(),
+            "expires_at": time.time() + ADMIN_CHAT_REPLY_TTL_SECONDS,
+        }
+    )
+    await upsert_system_setting(
+        session, f"{ADMIN_CHAT_REPLY_PREFIX}{admin_id}", payload
+    )
+    for stale_prefix in (_ADMIN_DRAFT_EDIT_PREFIX, _ADMIN_MANUAL_CODE_PREFIX):
+        stale = await session.get(SystemSetting, f"{stale_prefix}{admin_id}")
+        if stale is not None:
+            await session.delete(stale)
+
+
+async def _load_admin_chat_reply_intent(
+    session: AsyncSession,
+    admin_id: Optional[int],
+) -> Optional[str]:
+    if admin_id is None:
+        return None
+    row = await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{admin_id}")
+    if row is None or not row.value:
+        return None
+    try:
+        data = json.loads(row.value)
+        expires_at = float(data.get("expires_at") or 0.0)
+        invoice_id = str(data.get("invoice_id") or "").strip()
+    except Exception:
+        await session.delete(row)
+        return None
+    if expires_at < time.time() or not invoice_id:
+        await session.delete(row)
+        return None
+    return invoice_id
+
+
+async def _clear_admin_chat_reply_intent(
+    session: AsyncSession,
+    admin_id: Optional[int],
+) -> None:
+    if admin_id is None:
+        return
+    row = await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{admin_id}")
+    if row is not None:
+        await session.delete(row)
+
+
+async def _send_digiseller_chat_reply(
+    invoice_id: str,
+    chat_message: str,
+    *,
+    session_factory: SessionFactory,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> tuple[bool, str]:
+    clean_inv = invoice_id.strip()
+    clean_msg = chat_message.strip()
+    try:
+        async with _resolve_digiseller_client(
+            digiseller_client, session_factory
+        ) as client:
+            await client.reply_to_chat(clean_inv, clean_msg)
+    except Exception as exc:
+        logger.error(
+            "Failed sending Digiseller order chat message to invoice={}: {}",
+            clean_inv,
+            exc,
+        )
+        return (
+            False,
+            f"❌ Failed to send Digiseller order chat message for Invoice {clean_inv}: {exc}",
+        )
+
+    dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
+    return (
+        True,
+        f"✅ Sent message to Digiseller order chat{dry_note} | تم إرسال الرسالة لشات الطلب\n"
+        f"• Invoice ID: {clean_inv}\n"
+        f"• Message: {clean_msg}",
+    )
+
+
+async def cmd_chat(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """/chat <invoice_id> <message>: send a message directly to a buyer's Digiseller order chat."""
+    raw_args = (command.args if command is not None else None) or ""
+    if not raw_args and message.text:
+        parts_raw = message.text.split(None, 1)
+        raw_args = parts_raw[1] if len(parts_raw) > 1 else ""
+    tokens = raw_args.strip().split(None, 1)
+    if len(tokens) < 2 or not tokens[0].strip() or not tokens[1].strip():
+        await message.answer(
+            "Usage: /chat <invoice_id> <message>\n"
+            "Example: /chat 99887766 Hello! Please check your Microsoft account.\n"
+            "الاستخدام: /chat <رقم_الفاتورة> <الرسالة>"
+        )
+        return
+
+    invoice_id, chat_text = tokens[0].strip(), tokens[1].strip()
+    sf = _resolve_session_factory(session_factory)
+    _, reply_text = await _send_digiseller_chat_reply(
+        invoice_id,
+        chat_text,
+        session_factory=sf,
+        digiseller_client=digiseller_client,
+    )
+    await message.answer(reply_text)
+
+
+async def cb_order_chat(
+    callback: CallbackQuery,
+    state: Optional[FSMContext] = None,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+) -> None:
+    """Handle [💬 رسالة للعميل في الشات] (order_chat:{invoice_id}) inline callback."""
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot=bot)
+    raw = callback.data or ""
+    invoice_id = raw[len("order_chat:") :].strip() if raw.startswith("order_chat:") else ""
+    if not invoice_id:
+        await _answer_callback_safe(callback, bot_obj, "Invalid invoice ID.", show_alert=True)
+        return
+
+    if state is not None:
+        await state.clear()
+
+    actor_uid = _extract_admin_actor_uid(callback)
+    if actor_uid is not None:
+        sf = _resolve_session_factory(session_factory)
+        async with sf() as session:
+            await _save_admin_chat_reply_intent(session, actor_uid, invoice_id)
+            await session.flush()
+
+    await _answer_callback_safe(callback, bot_obj, f"Chat reply ready (#{invoice_id})")
+    await _send_wizard_message(
+        target_msg,
+        f"💬 Reply to Buyer in Digiseller Chat | الرد على العميل في الشات\n\n"
+        f"• Invoice ID: {invoice_id}\n"
+        "👉 Send your message text now (active for 30 min), or send /cancel to abort:\n"
+        "أرسل نص الرسالة الآن ليتم إرساله لشات الطلب على Digiseller (أو /cancel للإلغاء):",
+        bot=bot_obj,
+        chat_id=target_chat,
+    )
+
+
+async def fsm_admin_chat_reply_fallback(
+    message: Message,
+    state: Optional[FSMContext] = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> Any:
+    """Send admin text message to Digiseller order chat when ``ADMIN_CHAT_REPLY:{admin_id}`` is pending."""
+    sf = _resolve_session_factory(session_factory)
+    actor_uid = _extract_admin_actor_uid(message)
+    async with sf() as session:
+        invoice_id = await _load_admin_chat_reply_intent(session, actor_uid)
+        await session.flush()
+
+    if invoice_id is None:
+        return UNHANDLED
+
+    if not message.text or not message.text.strip():
+        await message.answer("❌ Please send the message as text (or /cancel).")
+        return None
+
+    ok, reply_text = await _send_digiseller_chat_reply(
+        invoice_id,
+        message.text.strip(),
+        session_factory=sf,
+        digiseller_client=digiseller_client,
+    )
+    if ok:
+        if state is not None:
+            await state.clear()
+        async with sf() as session:
+            await _clear_admin_chat_reply_intent(session, actor_uid)
+            await session.flush()
+    else:
+        reply_text += f"\n👉 Retry your message, run /chat {invoice_id} <message>, or send /cancel."
+
+    await message.answer(reply_text)
+    return None
+
+
+# ------------------------------------------------------------------ #
 #  Router Builder                                                      #
 # ------------------------------------------------------------------ #
 
@@ -5668,6 +5884,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_reprice, Command("reprice"))
     router.message.register(cmd_reprice_off, Command("reprice_off"))
     router.message.register(cmd_reprice_on, Command("reprice_on"))
+    router.message.register(cmd_chat, Command("chat"))
     router.message.register(cmd_panic_stop, Command("panic_stop"))
     router.message.register(cmd_resume, Command("resume"))
 
@@ -5694,6 +5911,11 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
         StateFilter(ManualLinkStates.waiting_for_target),
         non_cmd,
     )
+    router.message.register(
+        fsm_admin_chat_reply_fallback,
+        StateFilter(None),
+        non_cmd,
+    )
     router.callback_query.register(cb_add_acc_skip, F.data.startswith("add_acc_skip:"))
     router.callback_query.register(cb_pause_listing, F.data.startswith("pause_listing:"))
     router.callback_query.register(cb_reprice_exclude, F.data.startswith("reprice_exclude:"))
@@ -5703,5 +5925,6 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.callback_query.register(cb_autosync_unignore, F.data.startswith("autosync_unignore:"))
     router.callback_query.register(cb_autosync_manual, F.data.startswith("autosync_manual:"))
     router.callback_query.register(cb_autosync_review, F.data.startswith("autosync_review:"))
+    router.callback_query.register(cb_order_chat, F.data.startswith("order_chat:"))
 
     return router

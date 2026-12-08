@@ -65,7 +65,6 @@ from src.db.models import (
     MSAccountStatus,
     Order,
     OrderStatus,
-    SteamBonusKey,
     SystemSetting,
     XboxGame,
 )
@@ -95,6 +94,7 @@ DEFAULT_PULL_TIMEOUT_SECONDS = 180.0
 DEFAULT_PULL_INTERVAL_SECONDS = 10.0
 ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
 _ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
+_ADMIN_CHAT_REPLY_PREFIX = "ADMIN_CHAT_REPLY:"
 MANUAL_CODE_TTL_SECONDS = 3600
 
 _ACTIVE_PULL_ORDERS: set[int] = set()
@@ -221,6 +221,28 @@ def _is_manual_account(
     return _get_account_auth_type(account, encryption_key=encryption_key) == "manual"
 
 
+def build_order_chat_button(invoice_id: Optional[str]) -> Optional[InlineKeyboardButton]:
+    """Build the [💬 رسالة للعميل في الشات] inline button when ``invoice_id`` fits Telegram callback limits."""
+    clean_inv = (invoice_id or "").strip()
+    if not clean_inv:
+        return None
+    cb_data = f"order_chat:{clean_inv}"
+    if len(cb_data.encode("utf-8")) > 64:
+        return None
+    return InlineKeyboardButton(
+        text="💬 رسالة للعميل في الشات",
+        callback_data=cb_data,
+    )
+
+
+def build_order_chat_keyboard(invoice_id: Optional[str]) -> Optional[InlineKeyboardMarkup]:
+    """Build a single-button inline keyboard to reply to a buyer in Digiseller chat."""
+    btn = build_order_chat_button(invoice_id)
+    if btn is None:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
+
 def build_fulfillment_keyboard(
     order_id: int,
     account_id: int,
@@ -229,12 +251,14 @@ def build_fulfillment_keyboard(
     game_title: Optional[str] = None,
     is_manual: Optional[bool] = None,
     auth_type: Optional[str] = None,
+    invoice_id: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     """
     Build the mobile-first inline keyboard for an Admin Fulfillment Card:
       - Top direct URL buttons: Xbox US Store (or search link) + Microsoft Order History
       - Primary actions for all accounts: manual code entry & switch account
       - Secondary Outlook OAuth2 actions: only when account auth_type == 'outlook_oauth2'
+      - Quick buyer Digiseller chat reply button: order_chat:{invoice_id}
     """
     rows: list[list[InlineKeyboardButton]] = []
 
@@ -295,6 +319,10 @@ def build_fulfillment_keyboard(
                 ),
             ]
         )
+
+    chat_btn = build_order_chat_button(invoice_id)
+    if chat_btn is not None:
+        rows.append([chat_btn])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -370,38 +398,22 @@ def format_digiseller_delivery_message(
     xbox_key: str,
     *,
     game_title: Optional[str] = None,
-    include_steam_bonus: bool = True,
 ) -> str:
-    """Build bilingual RU/EN order-chat message containing the Xbox key & honest-review prompt."""
+    """Build bilingual RU/EN order-chat message containing the Xbox key, redemption guide & honest-review invite."""
     title_line = f" ({game_title})" if game_title else ""
-    if include_steam_bonus:
-        review_block = (
-            "🎁 Подарок к заказу! / Complimentary Bonus Gift!\n"
-            "В благодарность за покупку вы можете получить бесплатный бонусный Steam-ключ "
-            "через страницу выдачи по вашему уникальному коду (/bonus).\n"
-            "Если всё прошло успешно, будем очень благодарны за ваш честный отзыв!\n"
-            "As a thank-you for your purchase, you can claim a free bonus Steam key "
-            "via the delivery portal using your unique_code (/bonus).\n"
-            "If everything went well, we would truly appreciate your honest review!"
-        )
-    else:
-        review_block = (
-            "⭐ Будем благодарны за ваш честный отзыв! / We would appreciate your honest review!\n"
-            "Если всё прошло успешно, пожалуйста, оставьте честный отзыв о покупке — "
-            "это очень помогает нашему магазину!\n"
-            "If everything worked smoothly, please leave an honest review for your purchase — "
-            "it really helps our store!"
-        )
-
     return (
         f"🎮 Ваш цифровой ключ Xbox US{title_line} / Your Xbox US Digital Key{title_line}:\n"
         f"🔑 {xbox_key}\n\n"
         "📌 Инструкция по активации / Activation Guide:\n"
         "• Откройте https://redeem.microsoft.com, войдите в свой аккаунт Microsoft "
-        "(при необходимости используйте регион US) и активируйте ключ.\n"
+        "(при необходимости используйте регион/VPN US) и активируйте ключ.\n"
         "• Open https://redeem.microsoft.com, sign in to your Microsoft account "
         "(use US region/VPN if required), and redeem the 25-character key.\n\n"
-        f"{review_block}"
+        "⭐ Будем благодарны за ваш честный отзыв! / We would appreciate your honest review!\n"
+        "• Перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв — "
+        "это очень помогает нашему магазину!\n"
+        "• Open your order page and switch to the Feedback tab to leave an honest review — "
+        "it really helps our store!"
     )
 
 
@@ -638,6 +650,7 @@ async def dispatch_assisted_order(
         game_title=game.title,
         is_manual=is_manual,
         auth_type=auth_type,
+        invoice_id=order.invoice_id,
     )
     await _send_html_message(bot, target_chat_id, card_text, reply_markup=keyboard)
 
@@ -824,21 +837,10 @@ async def complete_order_delivery(
     order.error_log = None
     await session.flush()
 
-    available_steam_keys = (
-        await session.scalar(
-            select(func.count(SteamBonusKey.id)).where(
-                SteamBonusKey.is_used.is_(False)
-            )
-        )
-        or 0
-    )
-    has_steam_bonus = available_steam_keys > 0
-
     game_title = game.title if game is not None else order.xbox_product_id
     chat_message = format_digiseller_delivery_message(
         normalized_key,
         game_title=game_title,
-        include_steam_bonus=has_steam_bonus,
     )
 
     chat_delivery_ok = True
@@ -873,7 +875,12 @@ async def complete_order_delivery(
                         await res if inspect.isawaitable(res) else res
                     )
                     if not unique_code_confirmed:
-                        unique_code_confirm_error = "Digiseller returned unconfirmed/error status"
+                        err_attr = getattr(client, "last_confirm_error", None)
+                        unique_code_confirm_error = (
+                            err_attr.strip()
+                            if isinstance(err_attr, str) and err_attr.strip()
+                            else "Digiseller returned unconfirmed/error status"
+                        )
                 except Exception as exc:
                     unique_code_confirmed = False
                     unique_code_confirm_error = str(exc)
@@ -932,7 +939,7 @@ async def complete_order_delivery(
     if has_real_unique_code:
         if unique_code_confirmed is True:
             uc_status_line = (
-                "\n• <b>Digiseller Unique Code:</b> ✅ Unique Code Confirmed on Digiseller"
+                "\n• <b>Digiseller Delivery:</b> ✅ Digiseller Delivery Confirmed"
             )
         elif unique_code_confirmed is False:
             err_suffix = (
@@ -941,7 +948,7 @@ async def complete_order_delivery(
                 else ""
             )
             uc_status_line = (
-                f"\n• <b>Digiseller Unique Code:</b> ⚠️ Confirmation failed{err_suffix}"
+                f"\n• <b>Digiseller Delivery:</b> ⚠️ Confirmation failed{err_suffix}"
             )
         else:
             uc_status_line = ""
@@ -951,11 +958,7 @@ async def complete_order_delivery(
         )
 
     if chat_delivery_ok:
-        chat_note = (
-            f"Key + RU/EN bonus gift & honest review invite posted 💬 (Steam keys left: {available_steam_keys})"
-            if has_steam_bonus
-            else "Key + RU/EN honest review request posted 💬 (Steam bonus stock: 0)"
-        )
+        chat_note = "Key + RU/EN guide & honest review invite posted 💬"
         confirm_text = (
             f"✅ <b>Order #{order.id} Delivered{dry_note} | تم تسليم الطلب بنجاح</b>\n\n"
             f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
@@ -976,7 +979,12 @@ async def complete_order_delivery(
             f"{uc_status_line}"
         )
 
-    await _send_html_message(bot, target_chat_id, confirm_text)
+    await _send_html_message(
+        bot,
+        target_chat_id,
+        confirm_text,
+        reply_markup=build_order_chat_keyboard(order.invoice_id),
+    )
     return True
 
 
@@ -1124,6 +1132,7 @@ async def cb_pull_code(
                         xbox_product_id=order_obj.xbox_product_id,
                         is_manual=True,
                         auth_type="manual",
+                        invoice_id=order_obj.invoice_id,
                     ),
                 )
                 return
@@ -1189,9 +1198,10 @@ async def _save_manual_code_intent(
         session.add(SystemSetting(key=key, value=payload))
     else:
         row.value = payload
-    stale_edit = await session.get(SystemSetting, f"{_ADMIN_DRAFT_EDIT_PREFIX}{admin_id}")
-    if stale_edit is not None:
-        await session.delete(stale_edit)
+    for stale_prefix in (_ADMIN_DRAFT_EDIT_PREFIX, _ADMIN_CHAT_REPLY_PREFIX):
+        stale_row = await session.get(SystemSetting, f"{stale_prefix}{admin_id}")
+        if stale_row is not None:
+            await session.delete(stale_row)
 
 
 async def _load_manual_code_intent(
@@ -1495,6 +1505,7 @@ async def cb_switch_acc(
         game_title=game.title,
         is_manual=is_manual,
         auth_type=auth_type,
+        invoice_id=order.invoice_id,
     )
 
     await _safe_answer_callback(

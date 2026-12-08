@@ -138,6 +138,11 @@
     }
 
     .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      text-decoration: none;
       border: 0;
       border-radius: 10px;
       padding: 12px 18px;
@@ -245,8 +250,14 @@
       text-decoration: underline;
     }
 
-    .bonus-card {
-      border-color: rgba(34, 197, 94, 0.3);
+    .chat-action-box {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid #1e293b;
+    }
+
+    .feedback-card {
+      border-color: rgba(34, 197, 94, 0.35);
     }
 
     .hidden { display: none !important; }
@@ -315,29 +326,45 @@
           <h3 id="guide-title" style="margin: 10px 0 4px; font-size: 1rem;">Инструкция по активации</h3>
           <ol id="guide-steps" class="guide-list"></ol>
         </div>
+
+        <div id="order-chat-wrap" class="chat-action-box {% if not digiseller_order_url %}hidden{% endif %}">
+          <a
+            id="btn-order-chat"
+            class="btn btn-secondary"
+            href="{{ digiseller_order_url or '#' }}"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            💬 Открыть чат с продавцом (Digiseller)
+          </a>
+          <p id="order-chat-note" class="small-note" style="margin-bottom: 0;">
+            Вы можете закрыть эту страницу — ваш ключ также будет автоматически отправлен прямо в чат заказа на Digiseller.
+          </p>
+        </div>
       </div>
     </section>
 
-    <section id="bonus-card" class="card bonus-card hidden">
-      <h2 id="bonus-title" style="margin: 0 0 8px; font-size: 1.18rem;">🎁 Подарок к заказу — бонусный ключ Steam</h2>
-      <p id="bonus-desc" class="subtitle" style="margin-bottom: 14px;">
-        В благодарность за покупку получите бесплатный бонусный ключ Steam! Будем рады вашему честному отзыву на Oplata.info / Plati.market.
+    <section id="feedback-card" class="card feedback-card hidden">
+      <h2 id="feedback-title" style="margin: 0 0 8px; font-size: 1.18rem;">⭐ Оставить отзыв на Digiseller</h2>
+      <p id="feedback-desc" class="subtitle" style="margin-bottom: 14px;">
+        Спасибо за покупку! Перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв.
       </p>
-      <button id="btn-claim-bonus" class="btn btn-primary" type="button" onclick="claimBonus()">
-        Получить бонус Steam
-      </button>
-      <div id="bonus-feedback" class="status-box hidden"></div>
-      <div id="bonus-key-wrap" class="key-box hidden">
-        <code id="bonus-key-value" class="key-value"></code>
-        <button id="btn-copy-bonus" class="btn btn-secondary" type="button" onclick="copyText('bonus-key-value', this)">
-          Копировать / Copy
-        </button>
-      </div>
+      <a
+        id="btn-leave-feedback"
+        class="btn btn-primary"
+        href="{{ digiseller_order_url or '#' }}"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        ⭐ Оставить отзыв на Digiseller
+      </a>
     </section>
   </main>
 
   <script>
     const INITIAL_CODE = {{ uniquecode | tojson }};
+    const INITIAL_INVOICE_ID = {{ (invoice_id or none) | tojson }};
+    const INITIAL_ORDER_URL = {{ (digiseller_order_url or none) | tojson }};
     let currentLang = "ru";
     let pollTimer = null;
     let lastPayload = null;
@@ -361,10 +388,11 @@
         ],
         copy: "Копировать",
         copied: "Скопировано!",
-        bonusTitle: "🎁 Подарок к заказу — бонусный Steam-ключ",
-        bonusDesc: "В благодарность за покупку вы можете получить бесплатный бонусный Steam-ключ. Будем рады вашему честному отзыву на Oplata.info / Plati.market!",
-        bonusBtn: "Получить бонусный Steam-ключ",
-        bonusSuccess: "Спасибо за покупку! Ваш бонусный Steam-ключ:"
+        chatBtn: "💬 Открыть чат с продавцом (Digiseller)",
+        chatNote: "Вы можете закрыть эту страницу — ваш ключ также будет автоматически отправлен прямо в чат заказа на Digiseller.",
+        feedbackTitle: "⭐ Оставить отзыв на Digiseller",
+        feedbackDesc: "Спасибо за покупку! Перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв.",
+        feedbackBtn: "⭐ Оставить отзыв на Digiseller"
       },
       en: {
         pageTitle: "Xbox (US) Digital Key Fulfillment Portal",
@@ -383,10 +411,11 @@
         ],
         copy: "Copy",
         copied: "Copied!",
-        bonusTitle: "🎁 Complimentary Bonus Steam Key",
-        bonusDesc: "As a thank-you for your purchase, claim a free bonus Steam key below. We would appreciate your honest review on Oplata.info / Plati.market!",
-        bonusBtn: "Claim Bonus Steam Key",
-        bonusSuccess: "Thank you for your purchase! Your bonus Steam key:"
+        chatBtn: "💬 Open Order Chat on Digiseller",
+        chatNote: "You can safely close this page — your key is also sent directly to your Digiseller order chat.",
+        feedbackTitle: "⭐ Leave Feedback on Digiseller",
+        feedbackDesc: "Thank you for your purchase! Open your order page and switch to the Feedback tab to leave an honest review.",
+        feedbackBtn: "⭐ Leave Feedback on Digiseller"
       }
     };
 
@@ -402,10 +431,11 @@
       document.getElementById("btn-submit-code").textContent = t.submitBtn;
       document.getElementById("guide-title").textContent = t.guideTitle;
       document.getElementById("btn-copy-xbox").textContent = t.copy;
-      document.getElementById("btn-copy-bonus").textContent = t.copy;
-      document.getElementById("bonus-title").textContent = t.bonusTitle;
-      document.getElementById("bonus-desc").textContent = t.bonusDesc;
-      document.getElementById("btn-claim-bonus").textContent = t.bonusBtn;
+      document.getElementById("btn-order-chat").textContent = t.chatBtn;
+      document.getElementById("order-chat-note").textContent = t.chatNote;
+      document.getElementById("feedback-title").textContent = t.feedbackTitle;
+      document.getElementById("feedback-desc").textContent = t.feedbackDesc;
+      document.getElementById("btn-leave-feedback").textContent = t.feedbackBtn;
 
       const guideEl = document.getElementById("guide-steps");
       guideEl.innerHTML = t.guideSteps.map((s) => `<li>${s}</li>`).join("");
@@ -433,17 +463,33 @@
       }
     }
 
+    function updateOrderLinks(orderUrl) {
+      const chatWrap = document.getElementById("order-chat-wrap");
+      const chatBtn = document.getElementById("btn-order-chat");
+      const feedbackBtn = document.getElementById("btn-leave-feedback");
+      if (orderUrl) {
+        chatBtn.href = orderUrl;
+        feedbackBtn.href = orderUrl;
+        chatWrap.classList.remove("hidden");
+      } else {
+        chatWrap.classList.add("hidden");
+      }
+    }
+
     function renderError(errObj) {
       lastError = errObj;
       const t = I18N[currentLang];
       const banner = document.getElementById("status-banner");
       banner.className = "status-box status-error";
       document.getElementById("status-spinner").classList.add("hidden");
+      document.getElementById("delivered-panel").classList.add("hidden");
+      document.getElementById("feedback-card").classList.add("hidden");
       document.getElementById("status-heading").textContent = t.errorTitle;
       const msg = currentLang === "ru"
         ? (errObj.message_ru || errObj.detail || "Ошибка проверки заказа.")
         : (errObj.message_en || errObj.detail || "Unable to verify order.");
       document.getElementById("status-message").textContent = msg;
+      updateOrderLinks(errObj.digiseller_order_url || INITIAL_ORDER_URL || "");
     }
 
     function renderStatus(data) {
@@ -453,7 +499,10 @@
       const banner = document.getElementById("status-banner");
       const spinner = document.getElementById("status-spinner");
       const deliveredPanel = document.getElementById("delivered-panel");
-      const bonusCard = document.getElementById("bonus-card");
+      const feedbackCard = document.getElementById("feedback-card");
+      const orderUrl = data.digiseller_order_url || INITIAL_ORDER_URL || "";
+
+      updateOrderLinks(orderUrl);
 
       if (data.status === "delivered") {
         banner.className = "status-box status-delivered";
@@ -464,13 +513,16 @@
         document.getElementById("delivered-game-title").textContent = data.game_title || "Xbox Digital Key (US)";
         document.getElementById("xbox-key-value").textContent = data.xbox_key || "";
         deliveredPanel.classList.remove("hidden");
-        bonusCard.classList.remove("hidden");
-
-        if (data.bonus_claimed && data.bonus_key) {
-          showBonusKey(data.bonus_key);
+        if (orderUrl) {
+          feedbackCard.classList.remove("hidden");
+        } else {
+          feedbackCard.classList.add("hidden");
         }
         return;
       }
+
+      deliveredPanel.classList.add("hidden");
+      feedbackCard.classList.add("hidden");
 
       if (data.status === "processing" || data.status === "new") {
         banner.className = "status-box status-processing";
@@ -492,16 +544,6 @@
           : (data.message_en || "Please contact seller support on Plati.");
     }
 
-    function showBonusKey(keyVal) {
-      const wrap = document.getElementById("bonus-key-wrap");
-      const fb = document.getElementById("bonus-feedback");
-      fb.className = "status-box status-delivered";
-      fb.textContent = I18N[currentLang].bonusSuccess;
-      fb.classList.remove("hidden");
-      document.getElementById("bonus-key-value").textContent = keyVal;
-      wrap.classList.remove("hidden");
-    }
-
     async function pollOrderStatus() {
       if (!INITIAL_CODE) return;
       try {
@@ -517,36 +559,6 @@
         }
       } catch (_err) {
         pollTimer = setTimeout(pollOrderStatus, 5000);
-      }
-    }
-
-    async function claimBonus() {
-      if (!INITIAL_CODE) return;
-      const btn = document.getElementById("btn-claim-bonus");
-      const fb = document.getElementById("bonus-feedback");
-      btn.disabled = true;
-      try {
-        const resp = await fetch("/api/claim-bonus", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ uniquecode: INITIAL_CODE })
-        });
-        const data = await resp.json();
-        if (resp.ok && data.bonus_key) {
-          showBonusKey(data.bonus_key);
-        } else {
-          fb.className = "status-box status-processing";
-          fb.textContent = currentLang === "ru"
-            ? (data.message_ru || data.detail || "Не удалось выдать бонусный ключ.")
-            : (data.message_en || data.detail || "Unable to claim bonus key.");
-          fb.classList.remove("hidden");
-        }
-      } catch (_err) {
-        fb.className = "status-box status-error";
-        fb.textContent = currentLang === "ru" ? "Ошибка сети. Попробуйте позже." : "Network error. Please retry.";
-        fb.classList.remove("hidden");
-      } finally {
-        btn.disabled = false;
       }
     }
 

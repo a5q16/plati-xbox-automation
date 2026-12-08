@@ -25,6 +25,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Optional
+from urllib.parse import quote
 
 import httpx
 from aiogram.types import Update
@@ -75,6 +76,7 @@ from src.modules.market_scanner.scanner_service import (
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
 from src.modules.ms_gifter_worker.outlook_oauth import DRY_RUN_XBOX_GIFT_CODE
+from src.modules.telegram_bot._helpers import send_telegram_text
 from src.modules.telegram_bot.bot import create_bot_and_dispatcher
 from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts
 from src.modules.telegram_bot.scheduler import BotScheduler
@@ -252,24 +254,50 @@ def _extract_purchase_metadata(verify_data: dict[str, Any], unique_code: str) ->
     return digiseller_pid, invoice_id, price_usd
 
 
-async def _try_confirm_unique_code_delivery(client: Any, unique_code: str) -> None:
+def _build_digiseller_order_url(invoice_id: Optional[str]) -> Optional[str]:
+    """Build the direct Digiseller buyer order page (Chat + Feedback tabs)."""
+    inv = (invoice_id or "").strip()
+    if not inv or inv == "0":
+        return None
+    return f"https://digiseller.me/info/buy.asp?id_i={quote(inv, safe='')}"
+
+
+async def _try_confirm_unique_code_delivery(
+    client: Any,
+    unique_code: str,
+) -> tuple[bool, Optional[str]]:
     """Best-effort non-fatal Digiseller PUT /unique-code/{code}/deliver call."""
     if not is_real_digiseller_unique_code(unique_code):
-        return
+        return False, "Invalid unique_code format."
     confirm_fn = getattr(client, "confirm_unique_code_delivery", None)
     if not callable(confirm_fn):
-        return
+        return False, "confirm_unique_code_delivery unavailable."
     clean_code = unique_code.strip().upper()
     try:
         res = confirm_fn(clean_code)
         if inspect.isawaitable(res):
-            await res
+            confirmed = bool(await res)
+        elif isinstance(res, bool):
+            confirmed = res
+        else:
+            # Unconfigured plain MagicMock child without AsyncMock/coroutine
+            return False, "confirm_unique_code_delivery not awaited."
+        if confirmed:
+            return True, None
+        err_attr = getattr(client, "last_confirm_error", None)
+        err_msg = (
+            err_attr.strip()
+            if isinstance(err_attr, str) and err_attr.strip()
+            else "Digiseller returned unconfirmed/error status."
+        )
+        return False, err_msg
     except Exception as exc:
         logger.warning(
             "Non-fatal confirm_unique_code_delivery failed on /redeem for code={}***: {}",
             clean_code[:6],
             exc,
         )
+        return False, str(exc)
 
 
 async def _build_order_status_payload(
@@ -278,6 +306,7 @@ async def _build_order_status_payload(
 ) -> dict[str, Any]:
     game = await session.get(XboxGame, order.xbox_product_id)
     game_title = game.title if game is not None else order.xbox_product_id
+    order_url = _build_digiseller_order_url(order.invoice_id)
 
     if order.status == OrderStatus.delivered.value:
         bonus_key_val: Optional[str] = None
@@ -290,6 +319,7 @@ async def _build_order_status_payload(
             "status": "delivered",
             "order_id": order.id,
             "invoice_id": order.invoice_id,
+            "digiseller_order_url": order_url,
             "game_title": game_title,
             "xbox_key": order.delivered_xbox_key,
             "bonus_claimed": order.bonus_steam_key_id is not None,
@@ -306,6 +336,7 @@ async def _build_order_status_payload(
             "status": "processing",
             "order_id": order.id,
             "invoice_id": order.invoice_id,
+            "digiseller_order_url": order_url,
             "game_title": game_title,
             "message_ru": (
                 "Заказ оплачен и находится в обработке. "
@@ -322,6 +353,7 @@ async def _build_order_status_payload(
             "status": "refunded",
             "order_id": order.id,
             "invoice_id": order.invoice_id,
+            "digiseller_order_url": order_url,
             "game_title": game_title,
             "message_ru": "По данному заказу оформлен возврат средств.",
             "message_en": "This order has been refunded.",
@@ -331,6 +363,7 @@ async def _build_order_status_payload(
         "status": order.status,
         "order_id": order.id,
         "invoice_id": order.invoice_id,
+        "digiseller_order_url": order_url,
         "game_title": game_title,
         "message_ru": "Заказ передан в ручную обработку. Пожалуйста, напишите нам в чат заказа на Oplata.info.",
         "message_en": "Order requires manual assistance. Please message us in your Oplata.info order chat.",
@@ -408,6 +441,8 @@ async def _sync_order_status_for_unique_code(
         )
 
         merged_delivered = False
+        late_captured_for_delivered = False
+        target_order_id: Optional[int] = None
         result_payload: Optional[dict[str, Any]] = None
 
         async with sf() as session:
@@ -415,6 +450,9 @@ async def _sync_order_status_for_unique_code(
                 select(Order).where(Order.invoice_id == invoice_id).with_for_update()
             )
             if existing_by_inv is not None:
+                had_real_before = is_real_digiseller_unique_code(
+                    existing_by_inv.unique_code
+                )
                 if existing_by_inv.unique_code != code:
                     logger.info(
                         "Merged real unique_code onto existing Order #{} (invoice={}) replacing {!r}",
@@ -425,6 +463,8 @@ async def _sync_order_status_for_unique_code(
                     existing_by_inv.unique_code = code
                     await session.flush()
                 merged_delivered = existing_by_inv.status == OrderStatus.delivered.value
+                late_captured_for_delivered = merged_delivered and not had_real_before
+                target_order_id = existing_by_inv.id
                 result_payload = await _build_order_status_payload(session, existing_by_inv)
             else:
                 listing = await session.scalar(
@@ -472,13 +512,18 @@ async def _sync_order_status_for_unique_code(
                     )
                     if concurrent is None:
                         raise
+                    had_real_before = is_real_digiseller_unique_code(
+                        concurrent.unique_code
+                    )
                     if (
                         concurrent.unique_code != code
-                        and not is_real_digiseller_unique_code(concurrent.unique_code)
+                        and not had_real_before
                     ):
                         concurrent.unique_code = code
                         await session.flush()
                     merged_delivered = concurrent.status == OrderStatus.delivered.value
+                    late_captured_for_delivered = merged_delivered and not had_real_before
+                    target_order_id = concurrent.id
                     result_payload = await _build_order_status_payload(session, concurrent)
                 else:
                     if settings.DRY_RUN:
@@ -498,7 +543,35 @@ async def _sync_order_status_for_unique_code(
                     result_payload = await _build_order_status_payload(session, new_order)
 
         if merged_delivered and needs_digiseller_confirm:
-            await _try_confirm_unique_code_delivery(client, code)
+            confirmed_ok, confirm_err = await _try_confirm_unique_code_delivery(
+                client, code
+            )
+            if late_captured_for_delivered and target_order_id is not None:
+                bot = getattr(request.app.state, "bot", None)
+                if bot is None:
+                    bot, _ = _resolve_bot_and_dispatcher(request)
+                if bot is not None and settings.TELEGRAM_ADMIN_ID > 0:
+                    masked_code = f"{code[:4]}...{code[-4:]}"
+                    notice = (
+                        (
+                            f"✅ Unique Code captured & order automatically marked Delivered on Digiseller\n"
+                            f"• Order: #{target_order_id} (Invoice {invoice_id})\n"
+                            f"• Code: {masked_code}"
+                        )
+                        if confirmed_ok
+                        else (
+                            f"⚠️ Unique Code captured for delivered Order #{target_order_id} "
+                            f"(Invoice {invoice_id}, {masked_code}), but Digiseller delivery confirmation failed: "
+                            f"{confirm_err or 'Unknown error'}"
+                        )
+                    )
+                    try:
+                        await send_telegram_text(bot, settings.TELEGRAM_ADMIN_ID, notice)
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-fatal Telegram notification failed after late unique_code capture: {}",
+                            exc,
+                        )
 
         assert result_payload is not None
         return 200, result_payload
@@ -519,27 +592,52 @@ async def redeem_page(
     """
     templates = _get_templates(request)
     clean_code = _normalize_unique_code(uniquecode)
+    sf = _get_session_factory(request)
+    invoice_id: Optional[str] = None
+    digiseller_order_url: Optional[str] = None
+
     if clean_code and (
         getattr(request.app.state, "digiseller_client", None) is not None
         or settings.DIGISELLER_SELLER_ID > 0
     ):
         try:
             await _ensure_db_ready(request)
-            await _sync_order_status_for_unique_code(
-                request, _get_session_factory(request), clean_code
+            _, synced_payload = await _sync_order_status_for_unique_code(
+                request, sf, clean_code
             )
+            if isinstance(synced_payload, dict) and synced_payload.get("invoice_id"):
+                invoice_id = str(synced_payload["invoice_id"])
+                digiseller_order_url = synced_payload.get(
+                    "digiseller_order_url"
+                ) or _build_digiseller_order_url(invoice_id)
         except Exception as exc:
             logger.warning(
                 "Non-fatal pre-sync on /redeem failed for code={}***: {}",
                 clean_code[:6],
                 exc,
             )
+
+    if clean_code and not invoice_id:
+        try:
+            await _ensure_db_ready(request)
+            async with sf() as session:
+                order_row = await session.scalar(
+                    select(Order).where(Order.unique_code == clean_code)
+                )
+                if order_row is not None:
+                    invoice_id = order_row.invoice_id
+                    digiseller_order_url = _build_digiseller_order_url(invoice_id)
+        except Exception as exc:
+            logger.debug("Non-fatal /redeem DB invoice lookup skipped: {}", exc)
+
     return templates.TemplateResponse(
         request=request,
         name="redeem.html",
         context={
             "request": request,
             "uniquecode": clean_code,
+            "invoice_id": invoice_id,
+            "digiseller_order_url": digiseller_order_url,
         },
     )
 

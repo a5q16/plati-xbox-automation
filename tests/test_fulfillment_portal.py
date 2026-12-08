@@ -245,16 +245,28 @@ async def test_redeem_html_bilingual_and_never_leaks_key_in_source(
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app), base_url="http://testserver"
     ) as client:
-        # With uniquecode: bilingual RU/EN HTML, dynamic JS polling, NO key in raw HTML
+        # With uniquecode: bilingual RU/EN HTML, dynamic JS polling, NO key in raw HTML,
+        # NO Steam Bonus Key card, direct Digiseller Chat & Feedback buttons present
         resp = await client.get("/redeem?uniquecode=UNIQUECODE123456")
         assert resp.status_code == 200
         html_body = resp.text
         assert "Русский" in html_body and "English" in html_body
         assert "/api/order-status" in html_body
-        assert "/api/claim-bonus" in html_body
+        assert "https://digiseller.me/info/buy.asp?id_i=INV-HTML-1" in html_body
+        assert "Open Order Chat on Digiseller" in html_body
+        assert "Открыть чат с продавцом (Digiseller)" in html_body
+        assert "Leave Feedback on Digiseller" in html_body
+        assert "Оставить отзыв на Digiseller" in html_body
+        assert "Digiseller order chat" in html_body
+        assert "/api/claim-bonus" not in html_body
+        assert "Complimentary Bonus Steam Key" not in html_body
+        assert "temporarily out of stock" not in html_body.lower()
+        assert "бонусный ключ steam" not in html_body.lower()
+        assert "бонусный steam-ключ" not in html_body.lower()
         assert "положительный отзыв" not in html_body.lower()
         assert "positive review" not in html_body.lower()
         assert "honest review" in html_body.lower()
+        assert "честный отзыв" in html_body.lower()
         assert secret_xbox_key not in html_body
         assert secret_bonus_key not in html_body
 
@@ -308,6 +320,11 @@ async def test_api_order_status_rejects_unpaid_and_dispatches_idempotently(
         assert first.status_code == 200
         first_data = first.json()
         assert first_data["status"] == "processing"
+        assert first_data["invoice_id"] == "INV-PAID-1"
+        assert (
+            first_data["digiseller_order_url"]
+            == "https://digiseller.me/info/buy.asp?id_i=INV-PAID-1"
+        )
         assert first_data["game_title"] == "Elden Ring"
         assert "message_ru" in first_data and "message_en" in first_data
 
@@ -342,6 +359,7 @@ async def test_api_order_status_rejects_unpaid_and_dispatches_idempotently(
             "status": "delivered",
             "order_id": 1,
             "invoice_id": "INV-PAID-1",
+            "digiseller_order_url": "https://digiseller.me/info/buy.asp?id_i=INV-PAID-1",
             "game_title": "Elden Ring",
             "xbox_key": "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
             "bonus_claimed": False,
@@ -1339,14 +1357,25 @@ async def test_redeem_merges_unique_code_onto_poller_order_and_displays_delivere
         assert bot.sent_payloads == []
 
         # 2. Returning buyer on already-delivered poller Order merges code, confirms on Digiseller,
-        #    and immediately displays delivered Xbox key + allows bonus claim
+        #    notifies admin without duplicate Fulfillment Cards, and immediately displays delivered Xbox key
         status_deliv = await client.get("/api/order-status?uniquecode=CAFEBABE12345678")
         assert status_deliv.status_code == 200
         deliv_data = status_deliv.json()
         assert deliv_data["status"] == "delivered"
         assert deliv_data["xbox_key"] == "ZZZZZ-11111-22222-33333-44444"
+        assert (
+            deliv_data["digiseller_order_url"]
+            == "https://digiseller.me/info/buy.asp?id_i=99002233"
+        )
         digiseller.confirm_unique_code_delivery.assert_awaited_once_with("CAFEBABE12345678")
-        assert bot.sent_payloads == []
+        assert not any("Order Fulfillment Card" in p["text"] for p in bot.sent_payloads)
+        assert any(
+            "✅ Unique Code captured & order automatically marked Delivered on Digiseller"
+            in p["text"]
+            for p in bot.sent_payloads
+        )
+        bot.sent_payloads.clear()
+        bot.sent_messages.clear()
 
         bonus_resp = await client.post("/api/claim-bonus", json={"uniquecode": "cafebabe12345678"})
         assert bonus_resp.status_code == 200
@@ -1447,3 +1476,162 @@ async def test_sales_poller_auto_captures_unique_code_from_order_chat(
         order = await session.scalar(select(Order).where(Order.invoice_id == "88776655"))
         assert order is not None
         assert order.unique_code == "AABBCCDDEEFF0011"
+
+
+async def test_redeem_and_order_status_digiseller_url_all_states_and_clean_ui(
+    db_setup, configured_settings: bytes
+):
+    await _seed_catalog_and_account(db_setup, configured_settings)
+    async with db_setup() as session:
+        session.add_all(
+            [
+                Order(
+                    invoice_id="55001",
+                    unique_code="AAAABBBBCCCC0001",
+                    digiseller_product_id=777001,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    status=OrderStatus.new.value,
+                ),
+                Order(
+                    invoice_id="55002",
+                    unique_code="AAAABBBBCCCC0002",
+                    digiseller_product_id=777001,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    status=OrderStatus.processing.value,
+                ),
+                Order(
+                    invoice_id="55003",
+                    unique_code="AAAABBBBCCCC0003",
+                    digiseller_product_id=777001,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    delivered_xbox_key="QWERT-YUIOP-ASDFG-HJKLZ-XCVBN",
+                    status=OrderStatus.delivered.value,
+                ),
+                Order(
+                    invoice_id="55004",
+                    unique_code="AAAABBBBCCCC0004",
+                    digiseller_product_id=777001,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    status=OrderStatus.failed.value,
+                ),
+            ]
+        )
+
+    app = create_app(session_factory=db_setup)
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        for inv, code, expected_status in (
+            ("55001", "AAAABBBBCCCC0001", "processing"),
+            ("55002", "AAAABBBBCCCC0002", "processing"),
+            ("55003", "AAAABBBBCCCC0003", "delivered"),
+            ("55004", "AAAABBBBCCCC0004", "failed"),
+        ):
+            expected_url = f"https://digiseller.me/info/buy.asp?id_i={inv}"
+            status_resp = await client.get(f"/api/order-status?uniquecode={code}")
+            assert status_resp.status_code == 200
+            data = status_resp.json()
+            assert data["status"] == expected_status
+            assert data["invoice_id"] == inv
+            assert data["digiseller_order_url"] == expected_url
+
+            page_resp = await client.get(f"/redeem?uniquecode={code}")
+            assert page_resp.status_code == 200
+            html_body = page_resp.text
+            assert expected_url in html_body
+            assert 'target="_blank"' in html_body
+            assert 'rel="noopener noreferrer"' in html_body
+            assert "btn-order-chat" in html_body
+            assert "btn-leave-feedback" in html_body
+            assert "bonus-card" not in html_body
+            assert "Complimentary Bonus Steam Key" not in html_body
+            assert "out of stock" not in html_body.lower()
+
+
+async def test_scheduler_late_unique_code_capture_on_already_delivered_order_confirms_digiseller(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    digi_pid, _ = await _seed_catalog_and_account(db_setup, configured_settings)
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    async with db_setup() as session:
+        session.add_all(
+            [
+                Order(
+                    invoice_id="55667788",
+                    unique_code="INV-55667788",
+                    digiseller_product_id=digi_pid,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    delivered_xbox_key="AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+                    status=OrderStatus.delivered.value,
+                ),
+                Order(
+                    invoice_id="55667799",
+                    unique_code="INV-55667799",
+                    digiseller_product_id=digi_pid,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    delivered_xbox_key="FFFFF-GGGGG-HHHHH-IIIII-JJJJJ",
+                    status=OrderStatus.delivered.value,
+                ),
+            ]
+        )
+
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.list_seller_sales = AsyncMock(
+        return_value={
+            "retval": 0,
+            "rows": [
+                {
+                    "invoice_id": "55667799",
+                    "product_id": digi_pid,
+                    "unique_code": "1234567890ABCDEF",
+                    "returned": 0,
+                }
+            ],
+        }
+    )
+    digiseller.get_chat_messages = AsyncMock(
+        return_value=[
+            {"id": 1, "buyer": 1, "seller": 0, "message": "My code: deadbeefcafebabe"}
+        ]
+    )
+    digiseller.verify_unique_code = AsyncMock(
+        return_value={"retval": 0, "inv": 55667788, "invoice_id": "55667788", "id_goods": digi_pid}
+    )
+    digiseller.confirm_unique_code_delivery = AsyncMock(side_effect=[True, False])
+    digiseller.last_confirm_error = "HTTP 500 - Temporary error"
+
+    sched = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        admin_id=ADMIN_ID,
+    )
+    res = await sched.run_chat_redirect_worker()
+    assert res["captured_from_chat"] == 1
+
+    digiseller.confirm_unique_code_delivery.assert_any_await("1234567890ABCDEF")
+    digiseller.confirm_unique_code_delivery.assert_any_await("DEADBEEFCAFEBABE")
+    assert digiseller.confirm_unique_code_delivery.await_count == 2
+
+    assert any(
+        "✅ Unique Code captured & order automatically marked Delivered on Digiseller" in m
+        for m in bot.sent_messages
+    )
+    assert any(
+        "Digiseller delivery confirmation failed: HTTP 500 - Temporary error" in m
+        for m in bot.sent_messages
+    )
+
+    async with db_setup() as session:
+        o1 = await session.scalar(select(Order).where(Order.invoice_id == "55667788"))
+        o2 = await session.scalar(select(Order).where(Order.invoice_id == "55667799"))
+        assert o1 is not None and o1.unique_code == "DEADBEEFCAFEBABE"
+        assert o2 is not None and o2.unique_code == "1234567890ABCDEF"
