@@ -1243,3 +1243,207 @@ async def test_sales_poller_dispatches_on_demand_orders_idempotently_and_respect
         delivered_order = await session.get(Order, order_id)
         assert delivered_order is not None
         assert delivered_order.status == OrderStatus.delivered.value
+
+
+async def test_redeem_merges_unique_code_onto_poller_order_and_displays_delivered_key_without_duplicate_cards(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    digi_pid, _ = await _seed_catalog_and_account(db_setup, configured_settings)
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    # Seed two orders previously created by the sales poller with INV-... placeholder codes:
+    # 1) Processing order (not yet delivered)
+    # 2) Already delivered order (admin fulfilled using invoice before buyer visited /redeem)
+    async with db_setup() as session:
+        session.add_all(
+            [
+                Order(
+                    invoice_id="99001122",
+                    unique_code="INV-99001122",
+                    digiseller_product_id=digi_pid,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    status=OrderStatus.processing.value,
+                ),
+                Order(
+                    invoice_id="99002233",
+                    unique_code="INV-99002233",
+                    digiseller_product_id=digi_pid,
+                    xbox_product_id="9NBLGGH537BL",
+                    sell_price_usd=39.99,
+                    status=OrderStatus.delivered.value,
+                    delivered_xbox_key="ZZZZZ-11111-22222-33333-44444",
+                ),
+                SteamBonusKey(key_value="STEAM-MERGE-00001", is_used=False),
+            ]
+        )
+
+    bot = RecordingBot()
+    digiseller = MagicMock()
+
+    async def _verify(code: str, **_kw: Any) -> dict[str, Any]:
+        mapping = {
+            "A1B2C3D4E5F60718": {
+                "retval": 0,
+                "inv": 99001122,
+                "invoice_id": "99001122",
+                "id_goods": digi_pid,
+                "product_id": digi_pid,
+                "amount_usd": 39.99,
+                "date_pay": "2026-12-08 18:30:00",
+                "unique_code_state": {"state": 1},
+            },
+            "CAFEBABE12345678": {
+                "retval": 0,
+                "inv": 99002233,
+                "invoice_id": "99002233",
+                "id_goods": digi_pid,
+                "product_id": digi_pid,
+                "amount_usd": 39.99,
+                "date_pay": "2026-12-08 18:31:00",
+                "unique_code_state": {"state": 1},
+            },
+            "DEADBEEF00001111": {
+                "retval": 0,
+                "inv": 99003344,
+                "invoice_id": "99003344",
+                "id_goods": digi_pid,
+                "product_id": digi_pid,
+                "amount_usd": 39.99,
+                "date_pay": "2026-12-08 18:32:00",
+                "unique_code_state": {"state": 1},
+            },
+        }
+        return mapping[code]
+
+    digiseller.verify_unique_code = AsyncMock(side_effect=_verify)
+    digiseller.confirm_unique_code_delivery = AsyncMock(return_value=True)
+
+    app = create_app(
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        bot=bot,
+    )
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        # 1. Landing on /redeem?uniquecode=a1b2... merges real unique_code onto processing poller Order
+        redeem_html = await client.get("/redeem?uniquecode=a1b2c3d4e5f60718")
+        assert redeem_html.status_code == 200
+        status_proc = await client.get("/api/order-status?uniquecode=a1b2c3d4e5f60718")
+        assert status_proc.status_code == 200
+        assert status_proc.json()["status"] == "processing"
+        assert status_proc.json()["invoice_id"] == "99001122"
+        # Zero duplicate Telegram cards for already-dispatched poller Order
+        assert bot.sent_payloads == []
+
+        # 2. Returning buyer on already-delivered poller Order merges code, confirms on Digiseller,
+        #    and immediately displays delivered Xbox key + allows bonus claim
+        status_deliv = await client.get("/api/order-status?uniquecode=CAFEBABE12345678")
+        assert status_deliv.status_code == 200
+        deliv_data = status_deliv.json()
+        assert deliv_data["status"] == "delivered"
+        assert deliv_data["xbox_key"] == "ZZZZZ-11111-22222-33333-44444"
+        digiseller.confirm_unique_code_delivery.assert_awaited_once_with("CAFEBABE12345678")
+        assert bot.sent_payloads == []
+
+        bonus_resp = await client.post("/api/claim-bonus", json={"uniquecode": "cafebabe12345678"})
+        assert bonus_resp.status_code == 200
+        assert bonus_resp.json()["bonus_key"] == "STEAM-MERGE-00001"
+
+        # 3. Brand-new order hitting /redeem before poller dispatches Telegram card immediately
+        redeem_new = await client.get("/redeem?uniquecode=DEADBEEF00001111")
+        assert redeem_new.status_code == 200
+        assert len(bot.sent_payloads) == 1
+        assert "🔐 Unique Code: VERIFIED (DEAD...1111)" in bot.sent_payloads[0]["text"]
+
+    async with db_setup() as session:
+        orders = (await session.scalars(select(Order).order_by(Order.id.asc()))).all()
+        assert len(orders) == 3
+        assert orders[0].unique_code == "A1B2C3D4E5F60718"
+        assert orders[1].unique_code == "CAFEBABE12345678"
+        assert orders[2].unique_code == "DEADBEEF00001111"
+
+
+async def test_sales_poller_auto_captures_unique_code_from_order_chat(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    digi_pid, _ = await _seed_catalog_and_account(db_setup, configured_settings)
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.list_seller_sales = AsyncMock(
+        return_value={
+            "retval": 0,
+            "rows": [
+                {
+                    "invoice_id": "88776655",
+                    "product_id": digi_pid,
+                    "unique_code": "",
+                    "returned": 0,
+                }
+            ],
+        }
+    )
+
+    chat_turns = iter(
+        [
+            # Run 1: no buyer unique_code in chat yet
+            [],
+            # Run 2: seller message + wrong-invoice code + real lowercase code from buyer
+            [
+                {
+                    "id": 10,
+                    "buyer": 0,
+                    "seller": 1,
+                    "message": "Please share code FFFF0000FFFF0000 if needed.",
+                },
+                {
+                    "id": 11,
+                    "buyer": 1,
+                    "seller": 0,
+                    "message": "Oops old code 1111222233334444, real one is aabbccddeeff0011",
+                },
+            ],
+        ]
+    )
+    digiseller.get_chat_messages = AsyncMock(side_effect=lambda _inv: next(chat_turns))
+
+    async def _verify(code: str, **_kw: Any) -> dict[str, Any]:
+        if code == "1111222233334444":
+            return {"retval": 0, "inv": 11111111, "invoice_id": "11111111", "id_goods": digi_pid}
+        if code == "AABBCCDDEEFF0011":
+            return {"retval": 0, "inv": 88776655, "invoice_id": "88776655", "id_goods": digi_pid}
+        raise AssertionError(f"Unexpected code checked: {code}")
+
+    digiseller.verify_unique_code = AsyncMock(side_effect=_verify)
+    digiseller.reply_to_chat = AsyncMock(return_value=None)
+
+    sched = BotScheduler(
+        bot,
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        admin_id=ADMIN_ID,
+    )
+
+    # Run 1: dispatches card with NOT CAPTURED YET warning badge
+    res1 = await sched.run_chat_redirect_worker()
+    assert res1["dispatched"] == 1
+    assert res1["captured_from_chat"] == 0
+    assert (
+        "⚠️ Unique Code: NOT CAPTURED YET (wait for auto-redirect or ask buyer in chat before releasing key)"
+        in bot.sent_payloads[0]["text"]
+    )
+
+    # Run 2: captures buyer's 16-char code from chat, ignores wrong-invoice code, updates Order
+    res2 = await sched.run_chat_redirect_worker()
+    assert res2["dispatched"] == 0
+    assert res2["captured_from_chat"] == 1
+    assert any("Unique Code captured from chat" in msg and "AABB...0011" in msg for msg in bot.sent_messages)
+
+    async with db_setup() as session:
+        order = await session.scalar(select(Order).where(Order.invoice_id == "88776655"))
+        assert order is not None
+        assert order.unique_code == "AABBCCDDEEFF0011"

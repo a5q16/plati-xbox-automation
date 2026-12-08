@@ -1561,3 +1561,101 @@ async def test_complete_order_delivery_stocked_lot_decrement_and_exhausted_notic
     async with db_setup() as session:
         lot_after_3 = await session.get(InventoryLot, lot_id)
         assert lot_after_3 is not None and lot_after_3.quantity_remaining == 0
+
+
+async def test_fulfillment_card_unique_code_badges_and_delivery_confirmation(
+    db_setup, configured_settings: bytes
+):
+    fernet_key = configured_settings
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.reply_to_chat = AsyncMock(return_value=None)
+    digiseller.confirm_unique_code_delivery = AsyncMock(side_effect=[True, False])
+
+    async with db_setup() as session:
+        acc = _make_manual_account(
+            acc_id=1,
+            email="ucverify@hotmail.com",
+            password="UcPassword!1",
+            balance_usd=200.0,
+            fernet_key=fernet_key,
+        )
+        game = XboxGame(
+            product_id="9NUCVERIFY01",
+            title="Forza Horizon 5",
+            us_list_price_usd=29.99,
+            is_on_sale=False,
+        )
+        session.add_all([acc, game])
+        await session.flush()
+
+        o_verified = Order(
+            invoice_id="INV-UC-1",
+            unique_code="A1B2C3D4E5F60718",
+            digiseller_product_id=444010,
+            xbox_product_id="9NUCVERIFY01",
+            sell_price_usd=39.99,
+            status=OrderStatus.new.value,
+        )
+        o_placeholder = Order(
+            invoice_id="INV-UC-2",
+            unique_code="INV-9988002",
+            digiseller_product_id=444010,
+            xbox_product_id="9NUCVERIFY01",
+            sell_price_usd=39.99,
+            status=OrderStatus.new.value,
+        )
+        o_fail_confirm = Order(
+            invoice_id="INV-UC-3",
+            unique_code="CAFEBABE12345678",
+            digiseller_product_id=444010,
+            xbox_product_id="9NUCVERIFY01",
+            sell_price_usd=39.99,
+            assigned_ms_account_id=acc.id,
+            status=OrderStatus.processing.value,
+        )
+        session.add_all([o_verified, o_placeholder, o_fail_confirm])
+        await session.flush()
+
+        await dispatch_assisted_order(session, o_verified.id, bot)
+        await dispatch_assisted_order(session, o_placeholder.id, bot)
+        o_ver_id, o_ph_id, o_fail_id = o_verified.id, o_placeholder.id, o_fail_confirm.id
+
+    assert "🔐 Unique Code: VERIFIED (A1B2...0718)" in bot.sent_payloads[0]["text"]
+    assert (
+        "⚠️ Unique Code: NOT CAPTURED YET (wait for auto-redirect or ask buyer in chat before releasing key)"
+        in bot.sent_payloads[1]["text"]
+    )
+
+    # 1. Real 16-char hex code confirms delivery on Digiseller
+    async with db_setup() as session:
+        assert (
+            await complete_order_delivery(
+                session, o_ver_id, "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE", digiseller, bot
+            )
+            is True
+        )
+    digiseller.confirm_unique_code_delivery.assert_awaited_once_with("A1B2C3D4E5F60718")
+    assert "✅ Unique Code Confirmed on Digiseller" in bot.sent_messages[-1]
+
+    # 2. Placeholder unique_code skips confirm_unique_code_delivery
+    async with db_setup() as session:
+        assert (
+            await complete_order_delivery(
+                session, o_ph_id, "BBBBB-CCCCC-DDDDD-EEEEE-FFFFF", digiseller, bot
+            )
+            is True
+        )
+    assert digiseller.confirm_unique_code_delivery.await_count == 1
+    assert "Placeholder only" in bot.sent_messages[-1]
+
+    # 3. Failed confirm_unique_code_delivery is non-fatal and shows warning
+    async with db_setup() as session:
+        assert (
+            await complete_order_delivery(
+                session, o_fail_id, "CCCCC-DDDDD-EEEEE-FFFFF-GGGGG", digiseller, bot
+            )
+            is True
+        )
+    assert digiseller.confirm_unique_code_delivery.await_count == 2
+    assert "Confirmation failed" in bot.sent_messages[-1]

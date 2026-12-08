@@ -1669,3 +1669,33 @@ async def test_publish_activation_help_error_logs_and_displays_exact_code_messag
         "create_activation_help_option failure" in line and "400" in line and "variant-9" in line
         for line in captured_logs
     )
+
+
+async def test_publish_opportunity_wires_auto_verify_without_leaking_portal_in_descriptions(
+    db_setup, configured_settings, monkeypatch
+):
+    from src.modules.telegram_bot import deal_cards
+    from src.modules.telegram_bot.deal_cards import publish_opportunity_listing
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "PORTAL_BASE_URL", "https://my-shop.vercel.app")
+    monkeypatch.setattr(deal_cards, "DIGISELLER_CREATE_INDEX_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(deal_cards, "DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS", 0.0)
+    opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NAUTOVERIFY",
+        title="Halo Infinite",
+    )
+    mock_digi = build_mock_digiseller(product_id=777456)
+    ok, reply_text = await publish_opportunity_listing(
+        opp_id,
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+    )
+    assert ok is True
+    assert "Unique Code Verification: Automatic (https://my-shop.vercel.app/redeem)" in reply_text
+    kw = mock_digi.create_uniquefixed_product.await_args.kwargs
+    assert kw["auto_verify"] is True
+    assert kw["verify_url"] == "https://my-shop.vercel.app/redeem"
+    assert ".vercel.app" not in kw["description"]
+    assert ".vercel.app" not in kw["description_ru"]

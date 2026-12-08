@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +53,12 @@ from src.db.models import (
 )
 from src.db.session import get_session, init_db
 from src.modules.digiseller_client.auth import DigisellerAuth
-from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.digiseller_client.client import (
+    DigisellerClient,
+    _first_not_none,
+    is_real_digiseller_unique_code,
+    is_unique_code_delivery_confirmed,
+)
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepricerService
 from src.modules.market_scanner.scanner_service import (
@@ -204,37 +210,66 @@ def _to_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _normalize_unique_code(raw_code: Optional[str]) -> str:
+    cleaned = (raw_code or "").strip()
+    if is_real_digiseller_unique_code(cleaned):
+        return cleaned.upper()
+    return cleaned
+
+
 def _extract_purchase_metadata(verify_data: dict[str, Any], unique_code: str) -> tuple[int, str, Optional[float]]:
     content = verify_data.get("content") if isinstance(verify_data.get("content"), dict) else {}
 
-    raw_pid = (
-        verify_data.get("id_goods")
-        or verify_data.get("product_id")
-        or content.get("id_goods")
-        or content.get("product_id")
+    raw_pid = _first_not_none(
+        verify_data.get("product_id"),
+        verify_data.get("id_goods"),
+        content.get("product_id"),
+        content.get("id_goods"),
     )
     digiseller_pid = _to_int(raw_pid, default=0)
 
-    raw_invoice = (
-        verify_data.get("inv")
-        or verify_data.get("invoice_id")
-        or verify_data.get("id_i")
-        or content.get("inv")
-        or content.get("invoice_id")
-        or content.get("id_i")
+    raw_invoice = _first_not_none(
+        verify_data.get("invoice_id"),
+        verify_data.get("inv"),
+        verify_data.get("id_i"),
+        content.get("invoice_id"),
+        content.get("inv"),
+        content.get("id_i"),
     )
     invoice_id = str(raw_invoice).strip() if raw_invoice not in (None, "") else f"INV-{unique_code[:24]}"
 
-    raw_amount = (
-        verify_data.get("amount")
-        or verify_data.get("price")
-        or content.get("amount")
-        or content.get("price")
+    raw_amount = _first_not_none(
+        verify_data.get("amount_usd"),
+        content.get("amount_usd"),
+        verify_data.get("amount"),
+        verify_data.get("price"),
+        content.get("amount"),
+        content.get("price"),
     )
     parsed_amount = _to_float(raw_amount, default=-1.0)
     price_usd = parsed_amount if parsed_amount >= 0.0 else None
 
     return digiseller_pid, invoice_id, price_usd
+
+
+async def _try_confirm_unique_code_delivery(client: Any, unique_code: str) -> None:
+    """Best-effort non-fatal Digiseller PUT /unique-code/{code}/deliver call."""
+    if not is_real_digiseller_unique_code(unique_code):
+        return
+    confirm_fn = getattr(client, "confirm_unique_code_delivery", None)
+    if not callable(confirm_fn):
+        return
+    clean_code = unique_code.strip().upper()
+    try:
+        res = confirm_fn(clean_code)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:
+        logger.warning(
+            "Non-fatal confirm_unique_code_delivery failed on /redeem for code={}***: {}",
+            clean_code[:6],
+            exc,
+        )
 
 
 async def _build_order_status_payload(
@@ -321,6 +356,154 @@ async def health(request: Request) -> dict[str, Any]:
     }
 
 
+async def _sync_order_status_for_unique_code(
+    request: Request,
+    sf: SessionFactory,
+    code: str,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Look up or verify/deduplicate an Order for ``code``.
+
+    1. Fast DB lookup by ``Order.unique_code == code``.
+    2. If missing, verify via ``client.verify_unique_code(code)`` to extract ``inv`` + ``id_goods``.
+    3. Critical Dedup: check if ``Order`` already exists for ``Order.invoice_id == str(inv)``
+       (created earlier by the sales poller with a placeholder ``unique_code``):
+       - If found: merge ``Order.unique_code = code`` in place without creating a duplicate
+         Order or duplicate Telegram card; if ``delivered``, return the key immediately and
+         confirm unique_code delivery on Digiseller if not yet confirmed.
+       - If not found: create ``Order`` with real ``unique_code`` + ``invoice_id`` and
+         immediately dispatch Telegram Fulfillment Card via ``dispatch_assisted_order``.
+    """
+    async with sf() as session:
+        existing = await session.scalar(select(Order).where(Order.unique_code == code))
+        if existing is not None:
+            return 200, await _build_order_status_payload(session, existing)
+
+    async with _resolve_digiseller_client(request, sf) as client:
+        try:
+            verify_data = await client.verify_unique_code(code)
+        except DigisellerPaymentUnverifiedError as exc:
+            logger.info("Unverified unique_code lookup rejected (402): {}", exc)
+            return 402, {
+                "status": "unverified",
+                "detail": str(exc),
+                "message_ru": "Оплата по данному unique_code не подтверждена или код недействителен.",
+                "message_en": "Payment for this unique_code is not verified or the code is invalid.",
+            }
+        except DigisellerAPIError as exc:
+            logger.error("Digiseller verify_unique_code API error: {}", exc)
+            return 502, {
+                "status": "upstream_error",
+                "detail": str(exc),
+                "message_ru": "Не удалось связаться с Digiseller для проверки оплаты. Попробуйте позже.",
+                "message_en": "Failed to verify payment with Digiseller. Please retry shortly.",
+            }
+
+        digiseller_pid, invoice_id, verified_price = _extract_purchase_metadata(
+            verify_data, code
+        )
+        needs_digiseller_confirm = (
+            is_real_digiseller_unique_code(code)
+            and not is_unique_code_delivery_confirmed(verify_data)
+        )
+
+        merged_delivered = False
+        result_payload: Optional[dict[str, Any]] = None
+
+        async with sf() as session:
+            existing_by_inv = await session.scalar(
+                select(Order).where(Order.invoice_id == invoice_id).with_for_update()
+            )
+            if existing_by_inv is not None:
+                if existing_by_inv.unique_code != code:
+                    logger.info(
+                        "Merged real unique_code onto existing Order #{} (invoice={}) replacing {!r}",
+                        existing_by_inv.id,
+                        invoice_id,
+                        existing_by_inv.unique_code,
+                    )
+                    existing_by_inv.unique_code = code
+                    await session.flush()
+                merged_delivered = existing_by_inv.status == OrderStatus.delivered.value
+                result_payload = await _build_order_status_payload(session, existing_by_inv)
+            else:
+                listing = await session.scalar(
+                    select(DigisellerListing).where(
+                        DigisellerListing.digiseller_product_id == digiseller_pid
+                    )
+                )
+                if listing is None:
+                    logger.warning(
+                        "No DigisellerListing found for digiseller_product_id={} (code={}***)",
+                        digiseller_pid,
+                        code[:6],
+                    )
+                    return 404, {
+                        "status": "listing_not_found",
+                        "detail": f"No DigisellerListing configured for product_id={digiseller_pid}.",
+                        "message_ru": "Товар не найден в системе выдачи. Обратитесь в поддержку продавца.",
+                        "message_en": "Product listing not found in delivery system. Please contact seller support.",
+                    }
+
+                sell_price = (
+                    verified_price
+                    if verified_price is not None and verified_price >= 0.0
+                    else float(listing.current_price_usd)
+                )
+                new_order = Order(
+                    invoice_id=invoice_id,
+                    unique_code=code,
+                    digiseller_product_id=digiseller_pid,
+                    xbox_product_id=listing.xbox_product_id,
+                    sell_price_usd=sell_price,
+                    status=OrderStatus.new.value,
+                )
+                session.add(new_order)
+                try:
+                    await session.flush()
+                except IntegrityError:
+                    await session.rollback()
+                    concurrent = await session.scalar(
+                        select(Order)
+                        .where(
+                            (Order.unique_code == code) | (Order.invoice_id == invoice_id)
+                        )
+                        .with_for_update()
+                    )
+                    if concurrent is None:
+                        raise
+                    if (
+                        concurrent.unique_code != code
+                        and not is_real_digiseller_unique_code(concurrent.unique_code)
+                    ):
+                        concurrent.unique_code = code
+                        await session.flush()
+                    merged_delivered = concurrent.status == OrderStatus.delivered.value
+                    result_payload = await _build_order_status_payload(session, concurrent)
+                else:
+                    if settings.DRY_RUN:
+                        new_order.status = OrderStatus.delivered.value
+                        new_order.delivered_xbox_key = DRY_RUN_XBOX_GIFT_CODE
+                        await session.flush()
+                        logger.info(
+                            "[DRY_RUN] Simulated delivery for Order #{} (invoice={})",
+                            new_order.id,
+                            new_order.invoice_id,
+                        )
+                    else:
+                        bot = getattr(request.app.state, "bot", None)
+                        if bot is None:
+                            bot, _ = _resolve_bot_and_dispatcher(request)
+                        await dispatch_assisted_order(session, new_order.id, bot)
+                    result_payload = await _build_order_status_payload(session, new_order)
+
+        if merged_delivered and needs_digiseller_confirm:
+            await _try_confirm_unique_code_delivery(client, code)
+
+        assert result_payload is not None
+        return 200, result_payload
+
+
 @router.get("/redeem", response_class=HTMLResponse)
 async def redeem_page(
     request: Request,
@@ -329,11 +512,28 @@ async def redeem_page(
     """
     Serve bilingual RU/EN dark-themed fulfillment page.
 
-    NEVER embeds the raw Xbox key in server-rendered HTML; the client fetches
-    status dynamically from ``GET /api/order-status?uniquecode=...``.
+    Pre-syncs/deduplicates ``uniquecode`` when provided (dispatching immediately
+    or merging onto an existing poller-created Order) while NEVER embedding the
+    raw Xbox key in server-rendered HTML; the client fetches status dynamically
+    from ``GET /api/order-status?uniquecode=...``.
     """
     templates = _get_templates(request)
-    clean_code = (uniquecode or "").strip()
+    clean_code = _normalize_unique_code(uniquecode)
+    if clean_code and (
+        getattr(request.app.state, "digiseller_client", None) is not None
+        or settings.DIGISELLER_SELLER_ID > 0
+    ):
+        try:
+            await _ensure_db_ready(request)
+            await _sync_order_status_for_unique_code(
+                request, _get_session_factory(request), clean_code
+            )
+        except Exception as exc:
+            logger.warning(
+                "Non-fatal pre-sync on /redeem failed for code={}***: {}",
+                clean_code[:6],
+                exc,
+            )
     return templates.TemplateResponse(
         request=request,
         name="redeem.html",
@@ -363,11 +563,13 @@ async def get_order_status(
 
     - Existing delivered Order -> returns key + bonus state.
     - Existing processing/new Order -> returns bilingual processing message.
+    - Existing Order matched by ``invoice_id`` (poller placeholder) -> merges
+      real ``unique_code`` in place without duplicating Telegram cards.
     - Missing Order -> verifies payment via Digiseller API (HTTP 402 if invalid),
       inserts Order with ``IntegrityError`` idempotency guard, and dispatches
       assisted fulfillment (or returns simulated delivered state in ``DRY_RUN=True``).
     """
-    code = uniquecode.strip()
+    code = _normalize_unique_code(uniquecode)
     if not code:
         return JSONResponse(
             status_code=400,
@@ -381,109 +583,8 @@ async def get_order_status(
 
     sf = _get_session_factory(request)
     await _ensure_db_ready(request)
-
-    # Fast path: Order already exists in DB
-    async with sf() as session:
-        existing = await session.scalar(select(Order).where(Order.unique_code == code))
-        if existing is not None:
-            payload = await _build_order_status_payload(session, existing)
-            return JSONResponse(status_code=200, content=payload)
-
-    # Not in DB yet: verify payment with Digiseller API before inserting
-    async with _resolve_digiseller_client(request, sf) as client:
-        try:
-            verify_data = await client.verify_unique_code(code)
-        except DigisellerPaymentUnverifiedError as exc:
-            logger.info("Unverified unique_code lookup rejected (402): {}", exc)
-            return JSONResponse(
-                status_code=402,
-                content={
-                    "status": "unverified",
-                    "detail": str(exc),
-                    "message_ru": "Оплата по данному unique_code не подтверждена или код недействителен.",
-                    "message_en": "Payment for this unique_code is not verified or the code is invalid.",
-                },
-            )
-        except DigisellerAPIError as exc:
-            logger.error("Digiseller verify_unique_code API error: {}", exc)
-            return JSONResponse(
-                status_code=502,
-                content={
-                    "status": "upstream_error",
-                    "detail": str(exc),
-                    "message_ru": "Не удалось связаться с Digiseller для проверки оплаты. Попробуйте позже.",
-                    "message_en": "Failed to verify payment with Digiseller. Please retry shortly.",
-                },
-            )
-
-    digiseller_pid, invoice_id, verified_price = _extract_purchase_metadata(verify_data, code)
-    bot = getattr(request.app.state, "bot", None)
-
-    async with sf() as session:
-        # Resolve matching listing -> xbox_product_id
-        listing = await session.scalar(
-            select(DigisellerListing).where(
-                DigisellerListing.digiseller_product_id == digiseller_pid
-            )
-        )
-        if listing is None:
-            logger.warning(
-                "No DigisellerListing found for digiseller_product_id={} (code={}***)",
-                digiseller_pid,
-                code[:6],
-            )
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "status": "listing_not_found",
-                    "detail": f"No DigisellerListing configured for product_id={digiseller_pid}.",
-                    "message_ru": "Товар не найден в системе выдачи. Обратитесь в поддержку продавца.",
-                    "message_en": "Product listing not found in delivery system. Please contact seller support.",
-                },
-            )
-
-        sell_price = (
-            verified_price
-            if verified_price is not None and verified_price >= 0.0
-            else float(listing.current_price_usd)
-        )
-        new_order = Order(
-            invoice_id=invoice_id,
-            unique_code=code,
-            digiseller_product_id=digiseller_pid,
-            xbox_product_id=listing.xbox_product_id,
-            sell_price_usd=sell_price,
-            status=OrderStatus.new.value,
-        )
-        session.add(new_order)
-        try:
-            await session.flush()
-        except IntegrityError:
-            await session.rollback()
-            concurrent = await session.scalar(
-                select(Order).where(
-                    (Order.unique_code == code) | (Order.invoice_id == invoice_id)
-                )
-            )
-            if concurrent is None:
-                raise
-            payload = await _build_order_status_payload(session, concurrent)
-            return JSONResponse(status_code=200, content=payload)
-
-        if settings.DRY_RUN:
-            new_order.status = OrderStatus.delivered.value
-            new_order.delivered_xbox_key = DRY_RUN_XBOX_GIFT_CODE
-            await session.flush()
-            logger.info(
-                "[DRY_RUN] Simulated delivery for Order #{} (invoice={})",
-                new_order.id,
-                new_order.invoice_id,
-            )
-        else:
-            await dispatch_assisted_order(session, new_order.id, bot)
-
-        payload = await _build_order_status_payload(session, new_order)
-        return JSONResponse(status_code=200, content=payload)
+    status_code, payload = await _sync_order_status_for_unique_code(request, sf, code)
+    return JSONResponse(status_code=status_code, content=payload)
 
 
 @router.post("/api/claim-bonus")
@@ -496,7 +597,7 @@ async def claim_bonus(
     Strict 1-key-per-order guarantee enforced via DB lock + FK, with zero
     review-gating or rating conditions.
     """
-    code = body.uniquecode.strip()
+    code = _normalize_unique_code(body.uniquecode)
     if not code:
         return JSONResponse(
             status_code=400,

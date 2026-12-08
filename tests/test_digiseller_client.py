@@ -661,3 +661,214 @@ class TestDigisellerClient:
             "/api/dictionary/platforms/categories/1",
             "/api/dictionary/platforms/categories/plati",
         ]
+
+    @pytest.mark.asyncio
+    async def test_verify_unique_code_accepts_live_digiseller_schema_without_paid_flag(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+
+        # Synthetic payloads mirroring Digiseller's live GET /api/purchases/unique-code/{code} schema
+        responses = {
+            "A1B2C3D4E5F60718": (
+                200,
+                {
+                    "retval": 0,
+                    "retdesc": None,
+                    "inv": 99887766,
+                    "id_goods": 6420751,
+                    "amount": 34.99,
+                    "profit": 33.24,
+                    "type_curr": "WMT",
+                    "amount_usd": 34.99,
+                    "date_pay": "2026-12-08 18:10:00",
+                    "method": "WebMoney",
+                    "email": "buyer@example.com",
+                    "name_invoice": "Synthetic Game Key",
+                    "lang": "ru-RU",
+                    "agent_id": 0,
+                    "agent_percent": 0.0,
+                    "query_string": "",
+                    "unit_goods": None,
+                    "cnt_goods": 1.0,
+                    "unique_code_state": {
+                        "state": 1,
+                        "options": 0,
+                        "date_check": "",
+                        "date_confirmed": "",
+                        "date_delivery": "",
+                    },
+                    "options": [],
+                },
+            ),
+            "CAFEBABE12345678": (
+                200,
+                {
+                    "retval": 0,
+                    "retdesc": None,
+                    "inv": 99887767,
+                    "id_goods": 6420751,
+                    "amount_usd": 34.99,
+                    "date_pay": "2026-12-08 18:12:00",
+                    "unique_code_state": {
+                        "state": 3,
+                        "options": 3,
+                        "date_check": "2026-12-08 18:12:05",
+                        "date_confirmed": "2026-12-08 18:15:00",
+                        "date_delivery": "2026-12-08 18:13:00",
+                    },
+                },
+            ),
+            "BADSTATE44444444": (
+                200,
+                {
+                    "retval": 0,
+                    "inv": 99887768,
+                    "id_goods": 6420751,
+                    "date_pay": "2026-12-08 18:12:00",
+                    "unique_code_state": {"state": 4, "date_refuted": "2026-12-08 18:20:00"},
+                },
+            ),
+            "MISSINGINV000000": (
+                200,
+                {
+                    "retval": 0,
+                    "inv": 0,
+                    "id_goods": 6420751,
+                    "unique_code_state": {"state": 1},
+                },
+            ),
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-real-schema"})
+            if path.startswith("/api/purchases/unique-code/"):
+                code = path.rsplit("/", 1)[-1]
+                status_code, payload = responses[code]
+                return httpx.Response(status_code, json=payload)
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+
+            res1 = await client.verify_unique_code("A1B2C3D4E5F60718", expected_product_id=6420751)
+            assert res1["invoice_id"] == "99887766"
+            assert res1["product_id"] == 6420751
+            assert res1["unique_code_state"]["state"] == 1
+            assert res1["raw"]["inv"] == 99887766
+            assert "paid" not in res1["raw"]
+
+            res3 = await client.verify_unique_code("CAFEBABE12345678")
+            assert res3["invoice_id"] == "99887767"
+            assert res3["unique_code_state"]["state"] == 3
+
+            with pytest.raises(DigisellerPaymentUnverifiedError, match="refuted"):
+                await client.verify_unique_code("BADSTATE44444444")
+
+            with pytest.raises(DigisellerPaymentUnverifiedError, match="invoice"):
+                await client.verify_unique_code("MISSINGINV000000")
+
+    @pytest.mark.asyncio
+    async def test_reply_to_chat_non_json_http_200_and_confirm_unique_code_delivery(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        seen: list[tuple[str, str, dict]] = []
+        debate_responses = iter(
+            [
+                httpx.Response(200, text=""),
+                httpx.Response(200, text="<response><retval>0</retval></response>"),
+                httpx.Response(200, text="OK"),
+                httpx.Response(200, text="<html><body>500 Error</body></html>"),
+            ]
+        )
+        deliver_responses = iter(
+            [
+                httpx.Response(200, json={"retval": 0, "unique_code_state": {"state": 2}}),
+                httpx.Response(200, text=""),
+                httpx.Response(400, json={"retval": -1, "retdesc": "Cannot confirm"}),
+            ]
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            qs = parse_qs(urlparse(str(request.url)).query)
+            seen.append((request.method, path, qs))
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-chat-deliv"})
+            if path == "/api/debates/v2" and request.method == "POST":
+                return next(debate_responses)
+            if path == "/api/purchases/unique-code/A1B2C3D4E5F60718/deliver":
+                assert request.method == "PUT"
+                assert qs.get("token") == ["tok-chat-deliv"]
+                return next(deliver_responses)
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+
+            await client.reply_to_chat("99887766", "Your key is ready.")
+            await client.reply_to_order_chat("99887766", "Follow-up.")
+            await client.reply_to_chat("99887766", "Plain text OK.")
+            with pytest.raises(DigisellerAPIError):
+                await client.reply_to_chat("99887766", "HTML fail")
+
+            assert await client.confirm_unique_code_delivery("a1b2c3d4e5f60718") is True
+            assert await client.confirm_unique_code_delivery("A1B2C3D4E5F60718") is True
+            assert await client.confirm_unique_code_delivery("A1B2C3D4E5F60718") is False
+
+        # DRY_RUN=True skips PUT /deliver and returns True
+        monkeypatch.setattr(settings, "DRY_RUN", True)
+        seen.clear()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            dry_client = DigisellerClient(auth, http)
+            assert await dry_client.confirm_unique_code_delivery("A1B2C3D4E5F60718") is True
+        assert seen == []
+
+    @pytest.mark.asyncio
+    async def test_create_uniquefixed_product_wires_automatic_verify_code(self, monkeypatch):
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        monkeypatch.setattr(settings, "PORTAL_BASE_URL", "https://portal.example.com/")
+        bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/api/apilogin":
+                return httpx.Response(200, json={"retval": 0, "token": "tok-create-verify"})
+            if path == "/api/product/create/uniquefixed":
+                bodies.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(200, json={"retval": 0, "content": {"product_id": 778899}})
+            raise AssertionError(f"Unexpected call: {request.method} {path}")
+
+        auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DigisellerClient(auth, http)
+            pid = await client.create_uniquefixed_product(
+                name="Forza Horizon 5 — Xbox KEY (US)",
+                price_usd=Decimal("29.99"),
+                category_id=20887,
+                description="Official 25-digit US key",
+            )
+            assert pid == 778899
+
+            pid2 = await client.create_uniquefixed_product(
+                name="Alan Wake 2 — Xbox KEY (US)",
+                price_usd=Decimal("34.99"),
+                category_id=20887,
+                description="Official 25-digit US key",
+                verify_url="https://custom-portal.example.com/redeem",
+            )
+            assert pid2 == 778899
+
+        assert bodies[0]["verify_code"] == {
+            "auto_verify": True,
+            "verify_url": "https://portal.example.com/redeem",
+        }
+        assert bodies[1]["verify_code"] == {
+            "auto_verify": True,
+            "verify_url": "https://custom-portal.example.com/redeem",
+        }

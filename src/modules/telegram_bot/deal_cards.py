@@ -1683,6 +1683,8 @@ async def publish_opportunity_listing(
                     image_url=game_data.cover_image_url,
                     name_ru=title_ru,
                     description_ru=desc_ru,
+                    auto_verify=True,
+                    verify_url=delivery_form_url,
                 )
                 if product_id > 0:
                     async with session_factory() as session:
@@ -1894,6 +1896,7 @@ async def publish_opportunity_listing(
         f"• Plati Listing URL: {plati_url}\n"
         f"• Plati Category: {category_name} (ID: {category_id})\n"
         f"{opt_live_line}"
+        f"• Unique Code Verification: Automatic ({delivery_form_url})\n"
         f"• Delivery Redirect URL: {delivery_form_url}\n"
         f"• Opportunity: #{opp_id} → published\n"
         f"• Xbox Store ID: {game_data.product_id}\n"

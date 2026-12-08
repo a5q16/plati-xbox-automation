@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import inspect
 import json
 import re
 import time
@@ -70,7 +71,10 @@ from src.db.models import (
 )
 from src.db.session import get_session
 from src.modules.digiseller_client.auth import DigisellerAuth
-from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.digiseller_client.client import (
+    DigisellerClient,
+    is_real_digiseller_unique_code,
+)
 from src.modules.ms_gifter_worker.account_parser import (
     decrypt_account_password,
     decrypt_account_secret,
@@ -295,6 +299,18 @@ def build_fulfillment_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def format_unique_code_badge(unique_code: Optional[str]) -> str:
+    """Render the 1-line unique_code verification badge for Admin Fulfillment Cards."""
+    if is_real_digiseller_unique_code(unique_code):
+        clean = (unique_code or "").strip().upper()
+        masked = f"{clean[:4]}...{clean[-4:]}"
+        return f"🔐 Unique Code: VERIFIED ({html.escape(masked)})"
+    return (
+        "⚠️ Unique Code: NOT CAPTURED YET "
+        "(wait for auto-redirect or ask buyer in chat before releasing key)"
+    )
+
+
 def format_fulfillment_card(
     *,
     order: Order,
@@ -314,6 +330,7 @@ def format_fulfillment_card(
     mode_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
     edition_label = f" ({html.escape(game.edition)})" if game.edition else ""
     manual_mode = _is_manual_account(account) if is_manual is None else is_manual
+    unique_code_badge = format_unique_code_badge(order.unique_code)
 
     extra_account_lines: list[str] = []
     if manual_mode:
@@ -330,6 +347,7 @@ def format_fulfillment_card(
         f"🎁 <b>Order Fulfillment Card #{order.id}{mode_tag} | بطاقة تنفيذ الطلب</b>\n\n"
         f"🧾 <b>Order ID:</b> #{order.id}\n"
         f"📄 <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
+        f"{unique_code_badge}\n"
         f"🎮 <b>Game:</b> {html.escape(game.title)}{edition_label}\n"
         f"💵 <b>Xbox US Price:</b> ${xbox_price_usd:.2f}\n"
         f"{store_label} {html.escape(store_url)}\n\n"
@@ -825,25 +843,54 @@ async def complete_order_delivery(
 
     chat_delivery_ok = True
     chat_error: Optional[str] = None
-    try:
-        if digiseller_client is not None:
-            await digiseller_client.reply_to_chat(order.invoice_id, chat_message)
-        else:
-            from src.db.session import get_session
+    has_real_unique_code = is_real_digiseller_unique_code(order.unique_code)
+    unique_code_confirmed: Optional[bool] = None
+    unique_code_confirm_error: Optional[str] = None
 
-            async with resolve_digiseller_client(None, get_session) as managed_client:
-                await managed_client.reply_to_chat(order.invoice_id, chat_message)
-    except Exception as exc:
-        chat_delivery_ok = False
-        chat_error = str(exc)
-        order.error_log = f"Digiseller chat post failed: {chat_error}"
-        await session.flush()
-        logger.error(
-            "complete_order_delivery: Digiseller reply_to_chat failed for Order #{} (invoice={}): {}",
-            order.id,
-            order.invoice_id,
-            exc,
-        )
+    async def _run_digiseller_post_delivery(client: DigisellerClient) -> None:
+        nonlocal chat_delivery_ok, chat_error, unique_code_confirmed, unique_code_confirm_error
+        try:
+            await client.reply_to_chat(order.invoice_id, chat_message)
+        except Exception as exc:
+            chat_delivery_ok = False
+            chat_error = str(exc)
+            order.error_log = f"Digiseller chat post failed: {chat_error}"
+            await session.flush()
+            logger.error(
+                "complete_order_delivery: Digiseller reply_to_chat failed for Order #{} (invoice={}): {}",
+                order.id,
+                order.invoice_id,
+                exc,
+            )
+
+        if has_real_unique_code:
+            real_code = (order.unique_code or "").strip().upper()
+            confirm_fn = getattr(client, "confirm_unique_code_delivery", None)
+            if callable(confirm_fn):
+                try:
+                    res = confirm_fn(real_code)
+                    unique_code_confirmed = bool(
+                        await res if inspect.isawaitable(res) else res
+                    )
+                    if not unique_code_confirmed:
+                        unique_code_confirm_error = "Digiseller returned unconfirmed/error status"
+                except Exception as exc:
+                    unique_code_confirmed = False
+                    unique_code_confirm_error = str(exc)
+                    logger.warning(
+                        "complete_order_delivery: confirm_unique_code_delivery failed for Order #{} (code={}***): {}",
+                        order.id,
+                        real_code[:6],
+                        exc,
+                    )
+
+    if digiseller_client is not None:
+        await _run_digiseller_post_delivery(digiseller_client)
+    else:
+        from src.db.session import get_session
+
+        async with resolve_digiseller_client(None, get_session) as managed_client:
+            await _run_digiseller_post_delivery(managed_client)
 
     target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
     retire_notice = ""
@@ -882,6 +929,26 @@ async def complete_order_delivery(
                 f"Switch back via <code>/set_stock {lot_digi_pid} on_demand</code> or restock."
             )
     dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
+    if has_real_unique_code:
+        if unique_code_confirmed is True:
+            uc_status_line = (
+                "\n• <b>Digiseller Unique Code:</b> ✅ Unique Code Confirmed on Digiseller"
+            )
+        elif unique_code_confirmed is False:
+            err_suffix = (
+                f" ({html.escape(unique_code_confirm_error)})"
+                if unique_code_confirm_error
+                else ""
+            )
+            uc_status_line = (
+                f"\n• <b>Digiseller Unique Code:</b> ⚠️ Confirmation failed{err_suffix}"
+            )
+        else:
+            uc_status_line = ""
+    else:
+        uc_status_line = (
+            "\n• <b>Digiseller Unique Code:</b> ⚠️ Placeholder only — not yet confirmed on Digiseller"
+        )
 
     if chat_delivery_ok:
         chat_note = (
@@ -896,6 +963,7 @@ async def complete_order_delivery(
             f"• <b>Xbox Key:</b> <code>{html.escape(normalized_key)}</code>\n"
             f"{acc_summary}{stock_notice}\n"
             f"• <b>Digiseller Chat:</b> {chat_note}"
+            f"{uc_status_line}"
         )
     else:
         confirm_text = (
@@ -905,6 +973,7 @@ async def complete_order_delivery(
             f"{acc_summary}{stock_notice}\n"
             f"• <b>Error:</b> {html.escape(chat_error or 'Unknown')}\n"
             "👉 Please send the key manually in Digiseller order chat."
+            f"{uc_status_line}"
         )
 
     await _send_html_message(bot, target_chat_id, confirm_text)

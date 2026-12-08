@@ -9,6 +9,7 @@ APScheduler-driven background jobs for Module C:
 from __future__ import annotations
 
 import inspect
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
@@ -22,6 +23,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
+from src.core.exceptions import DigisellerAPIError, DigisellerPaymentUnverifiedError
 from src.core.pricing import select_best_ms_account
 from src.db.models import (
     DigisellerListing,
@@ -33,7 +35,10 @@ from src.db.models import (
     SystemSetting,
     XboxGame,
 )
-from src.modules.digiseller_client.client import DigisellerClient
+from src.modules.digiseller_client.client import (
+    DigisellerClient,
+    is_real_digiseller_unique_code,
+)
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepriceRunResult, RepricerService
 from src.modules.market_scanner.scanner_service import ScanResult, ScannerService
@@ -51,6 +56,135 @@ from src.modules.telegram_bot._helpers import (
 from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts, send_deal_card
 
 _TWO_DP = Decimal("0.01")
+_CHAT_HEX_CODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Fa-f0-9]{16}(?![A-Za-z0-9])")
+
+
+def extract_digiseller_unique_codes(messages: Any) -> list[str]:
+    """Extract candidate 16-char uppercase hex Digiseller unique codes from chat messages."""
+    if not isinstance(messages, list):
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("deleted") in (1, "1", True):
+            continue
+        buyer_flag = msg.get("buyer")
+        seller_flag = msg.get("seller")
+        if buyer_flag in (0, "0", False) and seller_flag not in (None, 0, "0", False):
+            continue
+        text = str(msg.get("message") or msg.get("Message") or msg.get("text") or "")
+        if not text:
+            continue
+        for match in _CHAT_HEX_CODE_RE.findall(text):
+            cand = match.upper()
+            if cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+    return candidates
+
+
+def _resolve_async_client_method(client: Any, attr: str) -> Any:
+    fn = getattr(client, attr, None)
+    if not callable(fn):
+        return None
+    if (
+        isinstance(client, DigisellerClient)
+        or isinstance(fn, AsyncMock)
+        or inspect.iscoroutinefunction(fn)
+    ):
+        return fn
+    return None
+
+
+async def try_capture_unique_code_from_chat(
+    session: Any,
+    order: Order,
+    client: Any,
+) -> Optional[str]:
+    """
+    For an open Order whose ``unique_code`` is still a placeholder, inspect Digiseller
+    order chat for a 16-char hex code, verify it via ``verify_unique_code()`` against
+    ``order.invoice_id``, and update ``order.unique_code`` in place.
+    """
+    if is_real_digiseller_unique_code(order.unique_code):
+        return None
+
+    get_chat_fn = _resolve_async_client_method(client, "get_chat_messages") or (
+        _resolve_async_client_method(client, "get_order_chat_messages")
+    )
+    verify_fn = _resolve_async_client_method(client, "verify_unique_code")
+    if get_chat_fn is None or verify_fn is None:
+        return None
+
+    try:
+        messages = await get_chat_fn(order.invoice_id)
+    except Exception as exc:
+        logger.warning(
+            "Chat unique_code check failed for Order #{} (invoice={}): {}",
+            order.id,
+            order.invoice_id,
+            exc,
+        )
+        return None
+
+    candidates = extract_digiseller_unique_codes(messages)
+    if not candidates:
+        return None
+
+    for cand in candidates:
+        try:
+            verify_data = await verify_fn(cand)
+        except (DigisellerPaymentUnverifiedError, DigisellerAPIError, Exception) as exc:
+            logger.debug(
+                "Chat unique_code candidate {}*** failed verify for Order #{}: {}",
+                cand[:4],
+                order.id,
+                exc,
+            )
+            continue
+
+        if not isinstance(verify_data, dict):
+            continue
+        verified_inv = str(
+            verify_data.get("invoice_id")
+            or verify_data.get("inv")
+            or verify_data.get("id_i")
+            or ""
+        ).strip()
+        if not verified_inv or verified_inv != str(order.invoice_id).strip():
+            logger.debug(
+                "Chat unique_code candidate {}*** invoice={} != order.invoice_id={}",
+                cand[:4],
+                verified_inv,
+                order.invoice_id,
+            )
+            continue
+
+        conflict = await session.scalar(
+            select(Order).where(Order.unique_code == cand, Order.id != order.id)
+        )
+        if conflict is not None:
+            logger.warning(
+                "Chat unique_code {}*** already assigned to Order #{}; skipping Order #{}",
+                cand[:4],
+                conflict.id,
+                order.id,
+            )
+            continue
+
+        order.unique_code = cand
+        await session.flush()
+        logger.info(
+            "Captured & verified unique_code {}*** from chat for Order #{} (invoice={})",
+            cand[:4],
+            order.id,
+            order.invoice_id,
+        )
+        return cand
+
+    return None
 
 
 def _resolve_xbox_price(game: XboxGame) -> Decimal:
@@ -581,6 +715,7 @@ class BotScheduler:
                     "checked": 0,
                     "welcomed": 0,
                     "dispatched": 0,
+                    "captured_from_chat": 0,
                     "skipped_stocked": 0,
                     "skipped_untracked": 0,
                     "dry_run_simulated": 0,
@@ -614,10 +749,12 @@ class BotScheduler:
 
             welcomed = 0
             dispatched = 0
+            captured_from_chat = 0
             skipped_stocked = 0
             skipped_untracked = 0
             dry_run_simulated = 0
             checked = 0
+            checked_chat_order_ids: set[int] = set()
 
             for item in raw_rows:
                 if not isinstance(item, dict):
@@ -647,6 +784,8 @@ class BotScheduler:
                     or item.get("code")
                 )
                 unique_code = str(raw_code).strip() if raw_code not in (None, "") else ""
+                if is_real_digiseller_unique_code(unique_code):
+                    unique_code = unique_code.upper()
                 resolved_unique_code = unique_code or f"INV-{invoice_id}"
                 digi_pid = self._extract_sale_product_id(item)
 
@@ -689,6 +828,12 @@ class BotScheduler:
                             )
                         )
                         if existing_order is not None:
+                            if (
+                                is_real_digiseller_unique_code(unique_code)
+                                and not is_real_digiseller_unique_code(existing_order.unique_code)
+                            ):
+                                existing_order.unique_code = unique_code
+                                await session.flush()
                             logger.debug(
                                 "Sales poller: Order already exists for invoice={} / unique_code={}; idempotent skip.",
                                 invoice_id,
@@ -728,6 +873,14 @@ class BotScheduler:
                             )
                             self._remember_processed_invoice(invoice_id)
                             continue
+
+                        if not is_real_digiseller_unique_code(new_order.unique_code):
+                            checked_chat_order_ids.add(new_order.id)
+                            captured = await try_capture_unique_code_from_chat(
+                                session, new_order, client
+                            )
+                            if captured is not None:
+                                captured_from_chat += 1
 
                         await dispatch_assisted_order(
                             session,
@@ -798,11 +951,57 @@ class BotScheduler:
                 self._remember_processed_invoice(invoice_id)
                 welcomed += 1
 
+            # Fallback pass: for any open (new/awaiting_code/processing) Order still holding
+            # a placeholder unique_code, check order chat for a buyer-pasted 16-char code.
+            captured_notices: list[tuple[int, str, str]] = []
+            async with self._session_factory() as session:
+                open_orders = (
+                    await session.scalars(
+                        select(Order)
+                        .where(
+                            Order.status.in_(
+                                [
+                                    OrderStatus.new.value,
+                                    OrderStatus.awaiting_code.value,
+                                    OrderStatus.processing.value,
+                                ]
+                            )
+                        )
+                        .order_by(Order.id.asc())
+                    )
+                ).all()
+                for open_order in open_orders:
+                    if (
+                        open_order.id in checked_chat_order_ids
+                        or is_real_digiseller_unique_code(open_order.unique_code)
+                    ):
+                        continue
+                    captured = await try_capture_unique_code_from_chat(
+                        session, open_order, client
+                    )
+                    if captured is not None:
+                        captured_from_chat += 1
+                        captured_notices.append(
+                            (open_order.id, open_order.invoice_id, captured)
+                        )
+
+        if captured_notices and self._bot is not None and self._target_admin_id() > 0:
+            target_admin = self._target_admin_id()
+            for oid, inv_id, code_val in captured_notices:
+                masked = f"{code_val[:4]}...{code_val[-4:]}"
+                await send_telegram_text(
+                    self._bot,
+                    target_admin,
+                    f"🔐 Unique Code captured from chat for Order #{oid} "
+                    f"(Invoice {inv_id}): {masked} — verified & safe to release key.",
+                )
+
         return {
             "skipped_panic": False,
             "checked": checked,
             "welcomed": welcomed,
             "dispatched": dispatched,
+            "captured_from_chat": captured_from_chat,
             "skipped_stocked": skipped_stocked,
             "skipped_untracked": skipped_untracked,
             "dry_run_simulated": dry_run_simulated,

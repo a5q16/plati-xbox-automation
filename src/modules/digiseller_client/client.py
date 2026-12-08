@@ -32,29 +32,66 @@ from src.modules.digiseller_client.auth import DIGISELLER_API_BASE, DigisellerAu
 
 _TWO_DP = Decimal("0.01")
 _MSK_TZ = timezone(timedelta(hours=3))
+DIGISELLER_UNIQUE_CODE_RE = re.compile(r"^[A-F0-9]{16}$")
+_VALID_PAID_UNIQUE_CODE_STATES = frozenset({1, 2, 3, 5})
+_CONFIRMED_OR_DELIVERED_UNIQUE_CODE_STATES = frozenset({2, 3})
 
 
-def _normalize_delivery_address(raw_url: str) -> str:
-    """Ensure delivery form address is clean and starts strictly with http:// or https://."""
+def is_real_digiseller_unique_code(unique_code: Optional[str]) -> bool:
+    """Return True if ``unique_code`` is a real 16-char uppercase hex Digiseller code."""
+    cleaned = (unique_code or "").strip().upper()
+    return bool(DIGISELLER_UNIQUE_CODE_RE.fullmatch(cleaned))
+
+
+def is_unique_code_delivery_confirmed(verify_data: dict[str, Any]) -> bool:
+    """Return True if Digiseller's ``unique_code_state`` already shows delivered/confirmed (state 2 or 3)."""
+    ucs = verify_data.get("unique_code_state")
+    if isinstance(ucs, dict):
+        state = _to_int(ucs.get("state"), default=0)
+        if state in _CONFIRMED_OR_DELIVERED_UNIQUE_CODE_STATES:
+            return True
+        if str(ucs.get("date_delivery") or "").strip():
+            return True
+    return False
+
+
+def _normalize_delivery_address(
+    raw_url: str,
+    *,
+    context: str = "configure_delivery_form",
+) -> str:
+    """Ensure delivery form / verify_url address is clean and starts strictly with http:// or https://."""
     cleaned = (raw_url or "").strip().strip("'\"")
     if not cleaned:
         raise DigisellerAPIError(
-            -1, "configure_delivery_form: delivery address URL must not be empty."
+            -1, f"{context}: delivery address URL must not be empty."
         )
     if not cleaned.lower().startswith(("http://", "https://")):
         if "://" in cleaned or any(ch.isspace() for ch in cleaned):
             raise DigisellerAPIError(
                 -1,
-                f"configure_delivery_form: address must start with http:// or https:// (got {cleaned!r}).",
+                f"{context}: address must start with http:// or https:// (got {cleaned!r}).",
             )
         cleaned = f"https://{cleaned.lstrip('/')}"
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise DigisellerAPIError(
             -1,
-            f"configure_delivery_form: invalid HTTP(S) delivery address {cleaned!r}.",
+            f"{context}: invalid HTTP(S) delivery address {cleaned!r}.",
         )
     return cleaned
+
+
+def build_redeem_verify_url(raw_base_or_url: Optional[str]) -> Optional[str]:
+    """Build a normalized ``https://.../redeem`` URL for Digiseller ``verify_code.verify_url``."""
+    cleaned = (raw_base_or_url or "").strip().strip("'\"").rstrip("/")
+    if not cleaned:
+        return None
+    normalized = _normalize_delivery_address(cleaned, context="create_uniquefixed_product")
+    parsed = urlparse(normalized)
+    if parsed.path.rstrip("/").lower().endswith("/redeem"):
+        return normalized.rstrip("/")
+    return f"{normalized.rstrip('/')}/redeem"
 
 
 def _first_not_none(*values: Any) -> Any:
@@ -319,9 +356,12 @@ class DigisellerClient:
         description_ru: Optional[str] = None,
         partner_commission_pct: float = 1.0,
         enabled: bool = True,
+        auto_verify: bool = True,
+        verify_url: Optional[str] = None,
     ) -> int:
         """
-        Create a 'uniquefixed' product in USD with DigisellerCode content.
+        Create a 'uniquefixed' product in USD with DigisellerCode content and
+        automatic unique_code verification configured via ``verify_code``.
         POST /api/product/create/uniquefixed
         """
         await self._ensure_not_panic_stopped()
@@ -349,6 +389,20 @@ class DigisellerClient:
             "comission_partner": partner_commission_pct,
             "enabled": enabled,
         }
+
+        raw_verify_source = (
+            verify_url
+            if verify_url is not None
+            else getattr(settings, "PORTAL_BASE_URL", "")
+        )
+        resolved_verify_url = build_redeem_verify_url(raw_verify_source)
+        if auto_verify and resolved_verify_url:
+            payload["verify_code"] = {
+                "auto_verify": True,
+                "verify_url": resolved_verify_url,
+            }
+        elif not auto_verify:
+            payload["verify_code"] = {"auto_verify": False}
 
         if self._is_dry_run("create_uniquefixed_product", {**payload, "image_url": image_url}):
             return 0
@@ -870,6 +924,7 @@ class DigisellerClient:
             params={"id_i": invoice_id},
             json_body=payload,
             context="reply_to_order_chat",
+            allow_non_json_ok=True,
         )
 
     async def reply_to_chat(self, invoice_id: str, message: str) -> None:
@@ -884,7 +939,15 @@ class DigisellerClient:
     ) -> dict[str, Any]:
         """
         Verify a Digiseller buyer ``unique_code`` via GET /api/purchases/unique-code/{unique_code}.
-        Raises ``DigisellerPaymentUnverifiedError`` if unpaid, invalid, or mismatched.
+
+        Validates against Digiseller's live response schema (``retval == 0``, valid
+        ``inv`` & ``id_goods``, and paid/non-refuted ``unique_code_state``; Digiseller
+        does not include a ``paid`` field on live responses, though ``paid == 0`` is
+        still rejected if explicitly present).
+
+        Returns a normalized dict containing ``invoice_id``, ``product_id``,
+        ``unique_code_state``, ``raw``, plus top-level Digiseller fields.
+        Raises ``DigisellerPaymentUnverifiedError`` if unpaid, refuted, invalid, or mismatched.
         """
         code = unique_code.strip()
         if not code:
@@ -920,31 +983,132 @@ class DigisellerClient:
             raise DigisellerPaymentUnverifiedError("Invalid unique_code verification response")
 
         retval = data.get("retval")
-        if retval not in (0, "0", None):
+        if retval not in (0, "0"):
             raise DigisellerPaymentUnverifiedError(
                 f"Unique code rejected (retval={retval}): {_extract_error_message(data)}"
             )
 
         content = data.get("content") if isinstance(data.get("content"), dict) else {}
-        paid = data.get("paid") if "paid" in data else content.get("paid")
-        if paid not in (1, "1", True):
+
+        # Reject if an explicit paid flag is present and falsy/0 (e.g. test fixtures or legacy wrappers)
+        if "paid" in data or "paid" in content:
+            paid_flag = data.get("paid") if "paid" in data else content.get("paid")
+            if paid_flag not in (1, "1", True):
+                raise DigisellerPaymentUnverifiedError(
+                    f"Unique code {code[:6]}*** is not paid (paid={paid_flag!r})"
+                )
+        else:
+            paid_flag = None
+
+        raw_inv = _first_not_none(
+            data.get("inv"),
+            data.get("invoice_id"),
+            data.get("id_i"),
+            content.get("inv"),
+            content.get("invoice_id"),
+            content.get("id_i"),
+        )
+        invoice_id = str(raw_inv).strip() if raw_inv not in (None, "") else ""
+        if not invoice_id or invoice_id == "0" or (invoice_id.isdigit() and int(invoice_id) <= 0):
             raise DigisellerPaymentUnverifiedError(
-                f"Unique code {code[:6]}*** is not paid (paid={paid!r})"
+                f"Unique code {code[:6]}*** missing valid invoice ID (inv={raw_inv!r})"
             )
 
-        if expected_product_id is not None:
-            raw_pid = _first_not_none(
-                data.get("id_goods"),
-                data.get("product_id"),
-                content.get("id_goods"),
-                content.get("product_id"),
+        raw_pid = _first_not_none(
+            data.get("id_goods"),
+            data.get("product_id"),
+            content.get("id_goods"),
+            content.get("product_id"),
+        )
+        product_id = _to_int(raw_pid, default=0)
+        if product_id <= 0:
+            raise DigisellerPaymentUnverifiedError(
+                f"Unique code {code[:6]}*** missing valid product ID (id_goods={raw_pid!r})"
             )
-            if _to_int(raw_pid, default=0) != expected_product_id:
+
+        raw_ucs = _first_not_none(
+            data.get("unique_code_state"),
+            content.get("unique_code_state"),
+        )
+        ucs_dict: dict[str, Any] = {}
+        ucs_state: Optional[int] = None
+        if isinstance(raw_ucs, dict):
+            ucs_dict = dict(raw_ucs)
+            if raw_ucs.get("state") is not None:
+                ucs_state = _to_int(raw_ucs.get("state"), default=-1)
+                ucs_dict["state"] = ucs_state
+        elif raw_ucs is not None:
+            ucs_state = _to_int(raw_ucs, default=-1)
+            ucs_dict = {"state": ucs_state}
+
+        if ucs_state is not None:
+            if ucs_state == 4:
                 raise DigisellerPaymentUnverifiedError(
-                    f"Unique code product_id={raw_pid!r} does not match expected {expected_product_id}"
+                    f"Unique code {code[:6]}*** delivery was refuted/rejected (unique_code_state=4)"
+                )
+            if ucs_state not in _VALID_PAID_UNIQUE_CODE_STATES:
+                raise DigisellerPaymentUnverifiedError(
+                    f"Unique code {code[:6]}*** has invalid unique_code_state={ucs_state!r}"
+                )
+        else:
+            date_pay = str(
+                _first_not_none(data.get("date_pay"), content.get("date_pay"), "")
+            ).strip()
+            if paid_flag not in (1, "1", True) and not date_pay:
+                raise DigisellerPaymentUnverifiedError(
+                    f"Unique code {code[:6]}*** missing payment state (no unique_code_state, paid, or date_pay)"
                 )
 
-        return data
+        if expected_product_id is not None and product_id != expected_product_id:
+            raise DigisellerPaymentUnverifiedError(
+                f"Unique code product_id={raw_pid!r} does not match expected {expected_product_id}"
+            )
+
+        raw_payload = dict(data)
+        normalized = dict(data)
+        normalized.update(
+            {
+                "invoice_id": invoice_id,
+                "product_id": product_id,
+                "unique_code_state": ucs_dict,
+                "raw": raw_payload,
+            }
+        )
+        return normalized
+
+    async def confirm_unique_code_delivery(self, unique_code: str) -> bool:
+        """
+        Mark a Digiseller ``unique_code`` as delivered on Digiseller via
+        ``PUT /api/purchases/unique-code/{unique_code}/deliver?token={token}``.
+
+        Accepts JSON ``retval == 0`` or empty/non-JSON HTTP 200 acknowledgments.
+        Respects ``PANIC_STOP`` and ``settings.DRY_RUN``.
+        Returns ``True`` when confirmed (or simulated in DRY_RUN), ``False`` on failure.
+        """
+        await self._ensure_not_panic_stopped()
+        code = (unique_code or "").strip().upper()
+        if not code:
+            logger.warning("confirm_unique_code_delivery: empty unique_code provided")
+            return False
+
+        if self._is_dry_run("confirm_unique_code_delivery", {"unique_code": code}):
+            return True
+
+        try:
+            await self._request(
+                "PUT",
+                f"/api/purchases/unique-code/{code}/deliver",
+                context="confirm_unique_code_delivery",
+                allow_non_json_ok=True,
+            )
+            return True
+        except DigisellerAPIError as exc:
+            logger.warning(
+                "confirm_unique_code_delivery failed for code={}***: {}",
+                code[:6],
+                exc,
+            )
+            return False
 
     async def get_product_data(self, product_id: int) -> dict[str, Any]:
         """
