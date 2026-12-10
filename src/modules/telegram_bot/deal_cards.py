@@ -57,6 +57,7 @@ from src.modules.market_scanner._editions import (
     strip_edition_markers,
 )
 from src.modules.market_scanner.repricer import PLATI_COMP_CACHE_PREFIX
+from src.modules.market_scanner.scanner_service import save_listing_pause_reason
 from src.modules.telegram_bot._helpers import (
     SessionFactory,
     ensure_utc,
@@ -1977,6 +1978,12 @@ async def pause_listings_from_alerts(
                 )
                 if listing is not None:
                     listing.is_active = False
+                    await save_listing_pause_reason(
+                        session,
+                        pid,
+                        reason=alert.reason,
+                        xbox_product_id=alert.xbox_product_id,
+                    )
 
             paused_pids.append(pid)
             sale_end_str = (

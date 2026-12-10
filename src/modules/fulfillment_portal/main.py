@@ -39,6 +39,7 @@ def create_app(
     dp: Any = None,
     scanner_service: Optional[ScannerService] = None,
     plati_analyzer: Optional[PlatiAnalyzer] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
     repricer_service: Optional[RepricerService] = None,
     portal_base_url: Optional[str] = None,
     init_db_on_startup: bool = False,
@@ -151,6 +152,7 @@ def create_app(
     application.state.dp = dp
     application.state.scanner_service = scanner_service
     application.state.plati_analyzer = plati_analyzer
+    application.state.xbox_catalog = xbox_catalog
     application.state.repricer_service = repricer_service
     application.state.portal_base_url = portal_base_url or settings.PORTAL_BASE_URL
     application.state.init_db_on_startup = init_db_on_startup

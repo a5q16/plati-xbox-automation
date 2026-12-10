@@ -335,9 +335,13 @@ async def compute_historical_demand_metrics(
         spread_ratio = float(price_7d_max - price_7d_min) / float(price_7d_max)
         price_stability_score = round(max(0.0, min(1.0, 1.0 - spread_ratio)), 4)
 
-    is_high_velocity = (recent_reviews_7d >= int(settings.WINNER_HIGH_VELOCITY_REVIEWS_7D)) or (
-        sales_delta_24h is not None
-        and sales_delta_24h >= int(settings.WINNER_HIGH_VELOCITY_SALES_DELTA_24H)
+    is_high_velocity = (
+        recent_reviews_7d >= int(settings.WINNER_LOW_TICKET_REVIEWS_7D)
+        or (
+            sales_delta_24h is not None
+            and sales_delta_24h >= int(settings.WINNER_LOW_TICKET_SALES_DELTA_24H)
+        )
+        or cumulative_top3_sales >= int(settings.WINNER_LOW_TICKET_TOP3_SALES)
     )
 
     return DemandMetrics(

@@ -70,6 +70,7 @@ from src.modules.market_scanner.scanner_service import (
     ScanProgress,
     ScannerService,
     acquire_scan_lease,
+    check_and_reactivate_paused_listings,
     check_expiry_and_profit_guard,
     release_scan_lease,
 )
@@ -163,6 +164,7 @@ def _resolve_bot_and_dispatcher(request: Request) -> tuple[Any, Any]:
         digiseller_client=getattr(state, "digiseller_client", None),
         scanner_service=getattr(state, "scanner_service", None),
         plati_analyzer=getattr(state, "plati_analyzer", None),
+        xbox_catalog=getattr(state, "xbox_catalog", None),
         enable_scheduler=False,
     )
     state.bot = bot_inst
@@ -928,9 +930,10 @@ async def cron_fast(
 
     injected_digi = getattr(request.app.state, "digiseller_client", None)
     injected_analyzer = getattr(request.app.state, "plati_analyzer", None)
+    injected_xbox = getattr(request.app.state, "xbox_catalog", None)
     repricer_svc = getattr(request.app.state, "repricer_service", None) or RepricerService()
 
-    owns_http = injected_digi is None or injected_analyzer is None
+    owns_http = injected_digi is None or injected_analyzer is None or injected_xbox is None
     managed_http = (
         httpx.AsyncClient(timeout=30.0, follow_redirects=True)
         if owns_http
@@ -955,6 +958,16 @@ async def cron_fast(
             assert managed_http is not None
             analyzer = PlatiAnalyzer(managed_http)
 
+        if injected_xbox is not None:
+            xbox_client = injected_xbox
+        else:
+            assert managed_http is not None
+            xbox_client = XboxCatalogClient(
+                managed_http,
+                max_retries=1,
+                timeout_s=8.0,
+            )
+
         sched = BotScheduler(
             bot,
             session_factory=sf,
@@ -965,6 +978,20 @@ async def cron_fast(
         )
 
         errors: list[str] = []
+        try:
+            async with sf() as session:
+                reactivation_payload = await check_and_reactivate_paused_listings(
+                    session,
+                    digi_client,
+                    xbox_client,
+                    bot,
+                    admin_id=settings.TELEGRAM_ADMIN_ID,
+                )
+        except Exception as exc:
+            logger.exception("/api/cron/fast auto_reactivation failed: {}", exc)
+            errors.append(f"auto_reactivation: {exc}")
+            reactivation_payload = {"error": str(exc)}
+
         try:
             expiry_payload = await _run_fast_sale_expiry_guard(
                 session_factory=sf,
@@ -1013,6 +1040,7 @@ async def cron_fast(
             content={
                 "status": "partial_error" if errors else "ok",
                 "dry_run": bool(settings.DRY_RUN),
+                "auto_reactivation": reactivation_payload,
                 "expiry_guard": expiry_payload,
                 "reprice": reprice_payload,
                 "chat_redirect": chat_payload,

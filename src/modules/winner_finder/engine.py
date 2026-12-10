@@ -77,10 +77,12 @@ from src.modules.winner_finder.schemas import (
     DemandMetrics,
     DiscoveredCandidateCluster,
     DiscoveryStats,
+    NearMissCandidate,
     PlatiRawListing,
     ProfitTier,
     WinnerCandidateEvaluation,
     WinnerFinderReport,
+    WinnerMode,
 )
 
 _TWO_DP = Decimal("0.01")
@@ -148,35 +150,56 @@ def evaluate_profit_tier(
     suggested_sell_price_usd: Decimal,
     expected_net_profit_usd: Decimal,
     is_high_velocity: bool,
+    mode: WinnerMode = "balanced",
     low_ticket_max_price_usd: Optional[Decimal] = None,
     low_ticket_min_profit_usd: Optional[Decimal] = None,
     standard_min_profit_usd: Optional[Decimal] = None,
 ) -> tuple[bool, ProfitTier, Decimal]:
     """
-    Enforce the Phase 3 Tiered Profit Gate:
-      - ``suggested_sell_price_usd < $50.00`` AND ``is_high_velocity`` ->
-        ``high_velocity_under_50`` requiring ``>= $1.75``
-      - Otherwise -> ``standard_350`` requiring ``>= MIN_NET_PROFIT_USD ($3.50)``
+    Enforce Tiered Profit Gate (balanced vs rotation):
+      - Tier A (``< $30.00`` AND active demand ``is_high_velocity``):
+          balanced ``>= $1.50``, rotation ``>= $1.25`` (``tier_a_under_30``)
+      - Tier B (``$30.00 - $50.00`` AND active demand ``is_high_velocity``):
+          balanced ``>= $1.75``, rotation ``>= $1.50`` (``tier_b_30_to_50``)
+      - Tier C (``>= $50.00`` OR slow unproven demand):
+          balanced ``>= MIN_NET_PROFIT_USD ($3.50)``, rotation ``>= $3.00`` (``tier_c_standard``)
     """
+    is_rotation = str(mode).lower() == "rotation"
+    tier_a_max = settings.winner_tier_a_max_price_decimal
     max_low = (
         low_ticket_max_price_usd
         if low_ticket_max_price_usd is not None
         else settings.winner_low_ticket_max_price_decimal
     )
-    min_low_profit = (
+    min_tier_a = (
+        settings.winner_tier_a_rotation_min_profit_decimal
+        if is_rotation
+        else settings.winner_tier_a_balanced_min_profit_decimal
+    )
+    min_tier_b = (
         low_ticket_min_profit_usd
         if low_ticket_min_profit_usd is not None
-        else settings.winner_low_ticket_min_profit_decimal
+        else (
+            settings.winner_tier_b_rotation_min_profit_decimal
+            if is_rotation
+            else settings.winner_tier_b_balanced_min_profit_decimal
+        )
     )
-    min_std_profit = (
+    min_tier_c = (
         standard_min_profit_usd
         if standard_min_profit_usd is not None
-        else settings.min_net_profit_decimal
+        else (
+            settings.winner_tier_c_rotation_min_profit_decimal
+            if is_rotation
+            else settings.min_net_profit_decimal
+        )
     )
 
-    if suggested_sell_price_usd < max_low and is_high_velocity:
-        return expected_net_profit_usd >= min_low_profit, "high_velocity_under_50", min_low_profit
-    return expected_net_profit_usd >= min_std_profit, "standard_350", min_std_profit
+    if is_high_velocity and suggested_sell_price_usd < tier_a_max and suggested_sell_price_usd < max_low:
+        return expected_net_profit_usd >= min_tier_a, "tier_a_under_30", min_tier_a
+    if is_high_velocity and suggested_sell_price_usd < max_low:
+        return expected_net_profit_usd >= min_tier_b, "tier_b_30_to_50", min_tier_b
+    return expected_net_profit_usd >= min_tier_c, "tier_c_standard", min_tier_c
 
 
 def score_winner_candidate(
@@ -185,12 +208,14 @@ def score_winner_candidate(
     now: Optional[datetime] = None,
 ) -> tuple[float, dict[str, float]]:
     """
-    Compute transparent 0–100 composite ranking score for a Hard-Gate winner:
-      - ``demand_score`` (0–35): 7d reviews + 24h sales delta + cumulative top-3 sales
-      - ``profit_roi_score`` (0–30): net profit USD + ROI % on capital
-      - ``competition_score`` (0–15): active market sweet spot (2–6 verified sellers)
-      - ``stability_score`` (0–10): 7d competitor price stability
-      - ``runway_score`` (0–10): evergreen list-price margin or long sale runway
+    Compute transparent 0-100 composite ranking score for a Hard-Gate winner:
+      - ``demand`` (0-35): 7d reviews + 24h sales delta + cumulative top-3 sales
+      - ``profit_roi`` (0-30): net profit USD + ROI % on capital
+      - ``competition`` (0-15): active market sweet spot (2-6 verified sellers)
+      - ``stability`` (0-10): 7d competitor price stability
+      - ``runway`` (0-10): evergreen list-price margin or long sale runway
+      - ``evergreen_bonus`` (0-8): bonus for non-discounted full-price / pre-order titles
+      - ``capital_velocity_bonus`` (0-10): ROI % x active velocity bonus
     """
     now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
     d = winner.demand
@@ -221,7 +246,9 @@ def score_winner_candidate(
     game = winner.xbox_game
     if not game.is_on_sale:
         runway_score = 10.0
+        evergreen_bonus = 8.0
     else:
+        evergreen_bonus = 0.0
         end_utc = _ensure_utc(game.sale_end_at)
         if end_utc is None:
             runway_score = 5.0
@@ -236,8 +263,25 @@ def score_winner_candidate(
             else:
                 runway_score = 0.0
 
+    velocity_scalar = (
+        max(0, d.recent_reviews_7d)
+        + max(0, d.sales_delta_24h or 0) * 2
+        + (max(0, d.cumulative_top3_sales) / 50.0)
+    )
+    roi_val = max(0.0, float(winner.roi_pct))
+    capital_velocity_bonus = round(min(10.0, (roi_val * min(velocity_scalar, 5.0)) / 15.0), 2)
+
     total = round(
-        demand_score + profit_roi_score + competition_score + stability_score + runway_score,
+        min(
+            100.0,
+            demand_score
+            + profit_roi_score
+            + competition_score
+            + stability_score
+            + runway_score
+            + evergreen_bonus
+            + capital_velocity_bonus,
+        ),
         2,
     )
     breakdown = {
@@ -246,6 +290,8 @@ def score_winner_candidate(
         "competition": competition_score,
         "stability": stability_score,
         "runway": runway_score,
+        "evergreen_bonus": evergreen_bonus,
+        "capital_velocity_bonus": capital_velocity_bonus,
     }
     return total, breakdown
 
@@ -324,6 +370,69 @@ async def _upsert_winner_comp_cache(
         existing.value = serialized
 
 
+def _format_near_miss_reason(ev: WinnerCandidateEvaluation) -> str:
+    raw = str(ev.gate_failure_reason or "").strip()
+    if "gate4_profit_below_" in raw:
+        req = ev.required_profit_usd
+        if req is not None:
+            return f"profit ${ev.expected_net_profit_usd:.2f} < ${req:.2f}"
+        return f"profit ${ev.expected_net_profit_usd:.2f} below tier"
+    if raw == "gate2_no_verified_key_competitors":
+        return "no verified 25-digit competitor"
+    if raw.startswith("gate6_cost_exceeds_max_account_balance"):
+        return "cost > max_account_balance"
+    if raw in ("gate5_already_in_live_store", "gate5_already_listed_in_digiseller"):
+        return "already in store"
+    if raw.startswith("gate5_"):
+        return raw.removeprefix("gate5_").replace("_", " ")
+    return raw or "rejected"
+
+
+def build_top_near_misses(
+    rejected_candidates: Sequence[WinnerCandidateEvaluation],
+    *,
+    limit: int = 10,
+) -> list[NearMissCandidate]:
+    """Select Top-N highest-profit rejected candidates for diagnostic visibility."""
+    ordered = sorted(
+        rejected_candidates,
+        key=lambda ev: (
+            1 if ev.verified_competitors else 0,
+            ev.expected_net_profit_usd,
+            ev.demand.recent_reviews_7d,
+            ev.demand.cumulative_top3_sales,
+        ),
+        reverse=True,
+    )
+    items: list[NearMissCandidate] = []
+    for ev in ordered[: max(1, int(limit))]:
+        has_price = bool(ev.verified_competitors and ev.suggested_sell_price_usd > Decimal("0.00"))
+        req = ev.required_profit_usd
+        profit_gap = (
+            _round2(req - ev.expected_net_profit_usd)
+            if (has_price and req is not None)
+            else None
+        )
+        items.append(
+            NearMissCandidate(
+                xbox_product_id=ev.xbox_game.product_id,
+                title=ev.xbox_game.title,
+                edition=ev.xbox_game.edition or "Standard",
+                xbox_cost_usd=ev.xbox_cost_usd,
+                suggested_sell_price_usd=ev.suggested_sell_price_usd if has_price else None,
+                expected_net_profit_usd=ev.expected_net_profit_usd if has_price else None,
+                required_profit_usd=req,
+                profit_gap_usd=profit_gap,
+                rejection_reason=_format_near_miss_reason(ev),
+                is_on_sale=bool(ev.xbox_game.is_on_sale),
+                verified_competitors_count=len(ev.verified_competitors),
+                reviews_7d=ev.demand.recent_reviews_7d,
+                top3_sales=ev.demand.cumulative_top3_sales,
+            )
+        )
+    return items
+
+
 class WinnerFinderEngine:
     """Orchestrates discovery, 4-layer classification, demand velocity, gates, and ranking."""
 
@@ -337,6 +446,7 @@ class WinnerFinderEngine:
         use_llm: bool = True,
         undercut_usd: Decimal = DEFAULT_WINNER_UNDERCUT_USD,
         reviews_probe_top_n: int = 3,
+        mode: WinnerMode = "balanced",
     ) -> None:
         self._http = httpx_client
         self._rate_http = RateLimitedHttpClient(
@@ -356,6 +466,7 @@ class WinnerFinderEngine:
             self._classifier = FourLayerClassifier(llm_client=llm_client, use_llm=use_llm)
         self._undercut_usd = max(Decimal("0.00"), _round2(Decimal(str(undercut_usd))))
         self._reviews_probe_top_n = max(1, int(reviews_probe_top_n))
+        self._mode: WinnerMode = "rotation" if str(mode).lower() == "rotation" else "balanced"
 
     async def evaluate_cluster(
         self,
@@ -369,6 +480,7 @@ class WinnerFinderEngine:
         review_cache: dict[tuple[int, int], tuple[int, Optional[datetime]]],
         now_utc: datetime,
         store_index: Optional[StoreOwnedIndex] = None,
+        mode: Optional[WinnerMode] = None,
     ) -> Optional[WinnerCandidateEvaluation]:
         game = cluster.xbox_game
         if game is None:
@@ -526,19 +638,54 @@ class WinnerFinderEngine:
                 llm_calls_made=llm_calls_made,
             )
 
+        resolved_mode: WinnerMode = (
+            "rotation" if str(mode or self._mode).lower() == "rotation" else "balanced"
+        )
+        active_account_balances = [
+            _round2(Decimal(str(acc.balance_usd)))
+            for acc in accounts
+            if str(getattr(getattr(acc, "status", None), "value", getattr(acc, "status", ""))).lower()
+            == "active"
+        ]
+        max_account_balance: Optional[Decimal] = (
+            max(active_account_balances) if active_account_balances else None
+        )
+
         if db_skip_reason is not None:
+            skip_sell = Decimal("0.00")
+            skip_profit = Decimal("0.00")
+            skip_roi = Decimal("0.00")
+            skip_tier: ProfitTier = "tier_c_standard"
+            skip_req_profit: Optional[Decimal] = None
+            if verified_competitors:
+                skip_sell = _round2(
+                    max(Decimal("0.01"), verified_competitors[0].price_usd - self._undercut_usd)
+                )
+                skip_profit = calculate_net_profit(
+                    sell_price_usd=skip_sell,
+                    xbox_us_price_usd=xbox_cost_usd,
+                    funding_rate=effective_rate,
+                    total_fee_pct=settings.total_fee_decimal,
+                )
+                cap_cost = _round2(xbox_cost_usd * effective_rate)
+                if cap_cost > Decimal("0.00"):
+                    skip_roi = _round2((skip_profit / cap_cost) * Decimal("100"))
+                _, skip_tier, skip_req_profit = evaluate_profit_tier(
+                    suggested_sell_price_usd=skip_sell,
+                    expected_net_profit_usd=skip_profit,
+                    is_high_velocity=demand_metrics.is_high_velocity,
+                    mode=resolved_mode,
+                )
             return WinnerCandidateEvaluation(
                 xbox_game=game,
                 xbox_cost_usd=xbox_cost_usd,
                 effective_funding_rate=effective_rate,
-                suggested_sell_price_usd=(
-                    _round2(max(Decimal("0.01"), verified_competitors[0].price_usd - self._undercut_usd))
-                    if verified_competitors
-                    else Decimal("0.00")
-                ),
-                expected_net_profit_usd=Decimal("0.00"),
-                roi_pct=Decimal("0.00"),
-                profit_tier="standard_350",
+                suggested_sell_price_usd=skip_sell,
+                expected_net_profit_usd=skip_profit,
+                roi_pct=skip_roi,
+                profit_tier=skip_tier,
+                required_profit_usd=skip_req_profit,
+                mode=resolved_mode,
                 is_eligible=False,
                 gate_failure_reason=f"gate5_{db_skip_reason}",
                 verified_competitors=verified_competitors,
@@ -558,7 +705,9 @@ class WinnerFinderEngine:
                 suggested_sell_price_usd=Decimal("0.00"),
                 expected_net_profit_usd=Decimal("0.00"),
                 roi_pct=Decimal("0.00"),
-                profit_tier="standard_350",
+                profit_tier="tier_c_standard",
+                required_profit_usd=None,
+                mode=resolved_mode,
                 is_eligible=False,
                 gate_failure_reason="gate2_no_verified_key_competitors",
                 verified_competitors=[],
@@ -586,14 +735,22 @@ class WinnerFinderEngine:
             else Decimal("0.00")
         )
 
-        # Gate 4: Tiered Profit Gate
+        # Gate 4: Tiered Profit Gate + Account Coverage Balance Check
         passes_profit, profit_tier, required_profit = evaluate_profit_tier(
             suggested_sell_price_usd=suggested_sell,
             expected_net_profit_usd=expected_profit,
             is_high_velocity=demand_metrics.is_high_velocity,
+            mode=resolved_mode,
         )
         gate_failure: Optional[str] = None
-        if not passes_profit:
+        is_eligible = passes_profit
+        if max_account_balance is not None and xbox_cost_usd > max_account_balance:
+            is_eligible = False
+            gate_failure = (
+                f"gate6_cost_exceeds_max_account_balance "
+                f"(${xbox_cost_usd:.2f} > ${max_account_balance:.2f})"
+            )
+        elif not passes_profit:
             gate_failure = (
                 f"gate4_profit_below_{profit_tier} "
                 f"(${expected_profit:.2f} < ${required_profit:.2f})"
@@ -612,7 +769,9 @@ class WinnerFinderEngine:
             expected_net_profit_usd=expected_profit,
             roi_pct=roi_pct,
             profit_tier=profit_tier,
-            is_eligible=passes_profit,
+            required_profit_usd=required_profit,
+            mode=resolved_mode,
+            is_eligible=is_eligible,
             gate_failure_reason=gate_failure,
             verified_competitors=verified_competitors,
             excluded_competitor_pids=excluded_pids,
@@ -624,7 +783,7 @@ class WinnerFinderEngine:
         )
 
         # Stage qualifying winners to MarketOpportunity(status="pending_approval") & PLATI_COMP_CACHE
-        if passes_profit and session is not None:
+        if is_eligible and session is not None:
             await upsert_xbox_games(session, [eval_game], now=now_utc)
             pending_opp = pending_opp_by_pid.get(eval_game.product_id)
             total_sales_sum = sum(max(0, c.sales_count) for c in verified_competitors)
@@ -674,6 +833,7 @@ class WinnerFinderEngine:
         seed_sellers: Optional[Sequence[str]] = None,
         digiseller_client: Optional[Any] = None,
         fetch_live_store: bool = True,
+        mode: Optional[WinnerMode] = None,
         now: Optional[datetime] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> WinnerFinderReport:
@@ -683,6 +843,9 @@ class WinnerFinderEngine:
         """
         wall_start = time.monotonic()
         started_at = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+        active_mode: WinnerMode = (
+            "rotation" if str(mode or self._mode).lower() == "rotation" else "balanced"
+        )
         db_dialect = _detect_db_dialect(settings.DATABASE_URL)
         resolved_max_candidates = max(
             1,
@@ -702,6 +865,7 @@ class WinnerFinderEngine:
                 finished_at=finished_at,
                 elapsed_seconds=round((finished_at - started_at).total_seconds(), 2),
                 dry_run=bool(settings.DRY_RUN),
+                mode=active_mode,
                 panic_stopped=True,
                 database_dialect=db_dialect,
             )
@@ -836,6 +1000,7 @@ class WinnerFinderEngine:
                     review_cache=review_cache,
                     now_utc=started_at,
                     store_index=store_index,
+                    mode=active_mode,
                 )
             except Exception as exc:
                 eval_skipped_errors += 1
@@ -889,6 +1054,7 @@ class WinnerFinderEngine:
             await session.commit()
 
         ranked_winners = rank_winners(raw_winners, now=started_at)
+        near_misses = build_top_near_misses(rejected_candidates, limit=10)
         finished_at = datetime.now(tz=timezone.utc)
         elapsed = round(max(0.0, (finished_at - started_at).total_seconds()), 2)
         wall_elapsed = max(0.0, time.monotonic() - wall_start)
@@ -896,7 +1062,7 @@ class WinnerFinderEngine:
 
         _emit_progress(
             progress_cb,
-            f"[4/4] Completed in {wall_elapsed:.1f}s | Winners: {len(ranked_winners)} | Anomalies filtered: {total_rejected_comps} | Groq calls: {llm_calls_total}",
+            f"[4/4] Completed in {wall_elapsed:.1f}s | Mode={active_mode} | Winners: {len(ranked_winners)} | Anomalies filtered: {total_rejected_comps} | Groq calls: {llm_calls_total}",
         )
 
         return WinnerFinderReport(
@@ -904,12 +1070,14 @@ class WinnerFinderEngine:
             finished_at=finished_at,
             elapsed_seconds=elapsed,
             dry_run=bool(settings.DRY_RUN),
+            mode=active_mode,
             panic_stopped=False,
             database_dialect=db_dialect,
             discovery_stats=discovery_stats,
             evaluations_total=len(ranked_winners) + len(rejected_candidates),
             winners=ranked_winners,
             rejected_candidates=rejected_candidates,
+            near_misses=near_misses,
             total_competitors_classified=total_classified,
             total_competitors_rejected=total_rejected_comps,
             rejection_counts_by_type=rejection_counts,
@@ -928,6 +1096,7 @@ async def run_winner_finder(
     undercut_usd: Decimal = DEFAULT_WINNER_UNDERCUT_USD,
     seed_sellers: Optional[Sequence[str]] = None,
     digiseller_client: Optional[Any] = None,
+    mode: WinnerMode = "balanced",
     now: Optional[datetime] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> WinnerFinderReport:
@@ -937,12 +1106,14 @@ async def run_winner_finder(
         digiseller_client=digiseller_client,
         use_llm=use_llm,
         undercut_usd=undercut_usd,
+        mode=mode,
     )
     return await engine.run(
         session,
         max_candidates=max_candidates,
         seed_sellers=seed_sellers,
         digiseller_client=digiseller_client,
+        mode=mode,
         now=now,
         progress_cb=progress_cb,
     )

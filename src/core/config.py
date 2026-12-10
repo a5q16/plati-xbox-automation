@@ -126,8 +126,17 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     WINNER_LOW_TICKET_MAX_PRICE_USD: Decimal = Decimal("50.00")
     WINNER_LOW_TICKET_MIN_PROFIT_USD: Decimal = Decimal("1.75")
-    WINNER_HIGH_VELOCITY_REVIEWS_7D: int = 3
-    WINNER_HIGH_VELOCITY_SALES_DELTA_24H: int = 2
+    WINNER_LOW_TICKET_REVIEWS_7D: int = 1
+    WINNER_LOW_TICKET_SALES_DELTA_24H: int = 1
+    WINNER_LOW_TICKET_TOP3_SALES: int = 25
+    WINNER_HIGH_VELOCITY_REVIEWS_7D: int = 1
+    WINNER_HIGH_VELOCITY_SALES_DELTA_24H: int = 1
+    WINNER_TIER_A_MAX_PRICE_USD: Decimal = Decimal("30.00")
+    WINNER_TIER_A_BALANCED_MIN_PROFIT_USD: Decimal = Decimal("1.50")
+    WINNER_TIER_A_ROTATION_MIN_PROFIT_USD: Decimal = Decimal("1.25")
+    WINNER_TIER_B_BALANCED_MIN_PROFIT_USD: Decimal = Decimal("1.75")
+    WINNER_TIER_B_ROTATION_MIN_PROFIT_USD: Decimal = Decimal("1.50")
+    WINNER_TIER_C_ROTATION_MIN_PROFIT_USD: Decimal = Decimal("3.00")
     WINNER_LLM_CONFIDENCE_THRESHOLD: float = 0.80
     WINNER_SEED_SELLERS: str = (
         "NeMeNi,LMAO_94,FreshKeys,Gamesfor_Xbox,ossis,xboxigri,GamesSales,GamingParadise"
@@ -217,6 +226,30 @@ class Settings(BaseSettings):
     @property
     def winner_low_ticket_min_profit_decimal(self) -> Decimal:
         return Decimal(str(self.WINNER_LOW_TICKET_MIN_PROFIT_USD))
+
+    @property
+    def winner_tier_a_max_price_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_TIER_A_MAX_PRICE_USD))
+
+    @property
+    def winner_tier_a_balanced_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_TIER_A_BALANCED_MIN_PROFIT_USD))
+
+    @property
+    def winner_tier_a_rotation_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_TIER_A_ROTATION_MIN_PROFIT_USD))
+
+    @property
+    def winner_tier_b_balanced_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_TIER_B_BALANCED_MIN_PROFIT_USD))
+
+    @property
+    def winner_tier_b_rotation_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_TIER_B_ROTATION_MIN_PROFIT_USD))
+
+    @property
+    def winner_tier_c_rotation_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_TIER_C_ROTATION_MIN_PROFIT_USD))
 
     @property
     def winner_seed_sellers_list(self) -> list[str]:

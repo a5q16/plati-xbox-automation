@@ -23,7 +23,15 @@ DeliveryType = Literal[
     "unknown",
 ]
 
-ProfitTier = Literal["high_velocity_under_50", "standard_350"]
+WinnerMode = Literal["balanced", "rotation"]
+
+ProfitTier = Literal[
+    "tier_a_under_30",
+    "tier_b_30_to_50",
+    "tier_c_standard",
+    "high_velocity_under_50",
+    "standard_350",
+]
 
 
 class LLMClassificationResult(BaseModel):
@@ -125,6 +133,8 @@ class WinnerCandidateEvaluation(BaseModel):
     expected_net_profit_usd: Decimal
     roi_pct: Decimal
     profit_tier: ProfitTier
+    required_profit_usd: Optional[Decimal] = None
+    mode: WinnerMode = "balanced"
     is_eligible: bool
     gate_failure_reason: Optional[str] = None
     rank_score: float = 0.0
@@ -139,6 +149,24 @@ class WinnerCandidateEvaluation(BaseModel):
     llm_calls_made: int = 0
 
 
+class NearMissCandidate(BaseModel):
+    """Diagnostic record for a top rejected candidate surfaced in the Near-Miss report."""
+
+    xbox_product_id: str
+    title: str
+    edition: str = "Standard"
+    xbox_cost_usd: Decimal
+    suggested_sell_price_usd: Optional[Decimal] = None
+    expected_net_profit_usd: Optional[Decimal] = None
+    required_profit_usd: Optional[Decimal] = None
+    profit_gap_usd: Optional[Decimal] = None
+    rejection_reason: str
+    is_on_sale: bool = False
+    verified_competitors_count: int = 0
+    reviews_7d: int = 0
+    top3_sales: int = 0
+
+
 class DiscoveryStats(BaseModel):
     """Counts summarizing Plati-First discovery, seller spy, and Xbox matching."""
 
@@ -147,6 +175,8 @@ class DiscoveryStats(BaseModel):
     source_b_auto_sellers_discovered: int = 0
     source_b_seller_items: int = 0
     source_d_xbox_deals: int = 0
+    source_d_xbox_expanded: int = 0
+    edition_expansions: int = 0
     store_owned_excluded_count: int = 0
     noise_filtered_pre_cluster: int = 0
     clusters_formed: int = 0
@@ -165,12 +195,14 @@ class WinnerFinderReport(BaseModel):
     finished_at: datetime
     elapsed_seconds: float
     dry_run: bool
+    mode: WinnerMode = "balanced"
     panic_stopped: bool = False
     database_dialect: str
     discovery_stats: DiscoveryStats = Field(default_factory=DiscoveryStats)
     evaluations_total: int = 0
     winners: list[WinnerCandidateEvaluation] = Field(default_factory=list)
     rejected_candidates: list[WinnerCandidateEvaluation] = Field(default_factory=list)
+    near_misses: list[NearMissCandidate] = Field(default_factory=list)
     total_competitors_classified: int = 0
     total_competitors_rejected: int = 0
     rejection_counts_by_type: dict[str, int] = Field(default_factory=dict)

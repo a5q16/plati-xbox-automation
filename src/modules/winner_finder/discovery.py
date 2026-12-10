@@ -40,8 +40,10 @@ from src.core.schemas import XboxGameData
 from src.db.models import CompetitorPriceHistory
 from src.modules.market_scanner._editions import (
     editions_match,
+    extract_all_editions,
     extract_edition,
     normalize_title_punctuation,
+    strip_edition_markers,
 )
 from src.modules.market_scanner._http import RateLimitedHttpClient, _purge_non_ascii_cookies
 from src.modules.market_scanner.plati_analyzer import (
@@ -187,7 +189,11 @@ def _is_precluster_xbox_game_candidate(title: str, alt_titles: Sequence[str] = (
     return True
 
 
-def _parse_cataloguer_popular_items(payload: Any) -> list[PlatiRawListing]:
+def _parse_cataloguer_popular_items(
+    payload: Any,
+    *,
+    source_tag: str = "cataloguer_popular",
+) -> list[PlatiRawListing]:
     """Parse ``api.digiseller.com/api/cataloguer/front/products`` JSON items."""
     if not isinstance(payload, dict):
         return []
@@ -259,7 +265,7 @@ def _parse_cataloguer_popular_items(payload: Any) -> list[PlatiRawListing]:
                 in_stock=True,
                 section_id=section_id,
                 from_xbox_code_facet=False,
-                sources=["cataloguer_popular"],
+                sources=[source_tag],
             )
         )
     return parsed
@@ -502,19 +508,21 @@ class PlatiFirstDiscovery:
         self._max_detail_fetches = max(1, max_detail_fetches)
         self._prehydrate_limit = max(1, prehydrate_limit)
 
-    async def fetch_popular_xbox_catalog(self) -> list[PlatiRawListing]:
-        """
-        Source A: Query Plati Xbox catalog up to ``self._popular_pages`` pages (default 6 = 600 items) via
-        ``GET https://api.digiseller.com/api/cataloguer/front/products``.
-        """
-        collected: dict[int, PlatiRawListing] = {}
-        for page in range(1, self._popular_pages + 1):
+    async def _fetch_cataloguer_sort(
+        self,
+        *,
+        sort_by: str,
+        max_pages: int,
+        source_tag: str,
+        collected: dict[int, PlatiRawListing],
+    ) -> None:
+        for page in range(1, max(1, max_pages) + 1):
             params: list[tuple[str, Any]] = [
                 ("ownerId", "plati"),
                 ("categoryId", str(PLATI_GAMES_CATEGORY_ID)),
                 ("getProductsRecursive", "true"),
                 ("attributes[]", XBOX_PLATFORM_ATTRIBUTE),
-                ("sortBy", "popular"),
+                ("sortBy", sort_by),
                 ("currency", "USD"),
                 ("page", str(page)),
                 ("count", str(self._popular_page_size)),
@@ -526,9 +534,13 @@ class PlatiFirstDiscovery:
                     params=params,
                     headers={"Accept": "application/json"},
                 )
-                items = _parse_cataloguer_popular_items(resp.json())
+                items = _parse_cataloguer_popular_items(
+                    resp.json(), source_tag=source_tag
+                )
             except (httpx.HTTPError, ValueError) as exc:
-                logger.warning("Source A cataloguer page {} failed: {}", page, exc)
+                logger.warning(
+                    "Source A cataloguer ({}) page {} failed: {}", sort_by, page, exc
+                )
                 break
 
             if not items:
@@ -541,6 +553,26 @@ class PlatiFirstDiscovery:
             if len(items) < self._popular_page_size:
                 break
 
+    async def fetch_popular_xbox_catalog(self) -> list[PlatiRawListing]:
+        """
+        Source A: Query Plati Xbox catalog (``sortBy=popular`` up to ``self._popular_pages``
+        plus ``sortBy=new`` up to 3 pages) via
+        ``GET https://api.digiseller.com/api/cataloguer/front/products``.
+        """
+        collected: dict[int, PlatiRawListing] = {}
+        await self._fetch_cataloguer_sort(
+            sort_by="popular",
+            max_pages=self._popular_pages,
+            source_tag="cataloguer_popular",
+            collected=collected,
+        )
+        new_pages = min(3, self._popular_pages)
+        await self._fetch_cataloguer_sort(
+            sort_by="new",
+            max_pages=new_pages,
+            source_tag="cataloguer_new",
+            collected=collected,
+        )
         return list(collected.values())
 
     async def fetch_seller_goods(
@@ -764,6 +796,10 @@ class PlatiFirstDiscovery:
                 if not entry.get("seller_name") and seed_item.seller_name:
                     entry["seller_name"] = seed_item.seller_name
 
+        # Harvest related Deluxe/Gold/Ultimate editions surfaced on Plati for this game
+        surfaced_editions: set[str] = set()
+        _expansion_editions = {"Deluxe", "Gold", "Ultimate"}
+
         # Partition into non-trap facet items, non-trap search items, and up to 8 cheap traps
         # BEFORE slicing `top_pre` so >40 cheap rentals/accounts never evict real Xbox Code keys!
         facet_survivors: list[tuple[Decimal, int, dict[str, Any]]] = []
@@ -781,6 +817,12 @@ class PlatiFirstDiscovery:
                 ]
                 if t and str(t).strip()
             ]
+            if target_edition == "Standard":
+                for t in titles:
+                    if _shares_game_tokens(xbox_game.title, t):
+                        for ed in extract_all_editions(t):
+                            if ed in _expansion_editions:
+                                surfaced_editions.add(ed)
             if not titles:
                 continue
             if not any(_shares_game_tokens(xbox_game.title, t) for t in titles):
@@ -1023,6 +1065,7 @@ class PlatiFirstDiscovery:
             "id_cs": list(id_cs),
             "cataloguer_q": query_base,
             "edition": target_edition,
+            "surfaced_editions": sorted(surfaced_editions),
         }
         return meta, competitor_listings
 
@@ -1232,6 +1275,76 @@ class PlatiFirstDiscovery:
                 cluster.id_cs = list(meta.get("id_cs") or [])
                 cluster.cataloguer_q = str(meta.get("cataloguer_q") or cluster.canonical_title)
                 matched_clusters.append(cluster)
+
+                # Xbox Edition Expansion: when a Standard base game matches on Plati,
+                # check Deluxe/Gold/Ultimate editions on Xbox US when surfaced in Plati titles.
+                if (cluster.edition or "Standard") == "Standard" and len(matched_clusters) < resolved_max_candidates:
+                    surfaced_eds: set[str] = set(meta.get("surfaced_editions") or [])
+                    for listing in all_listings_by_pid.values():
+                        if _shares_game_tokens(game.title, listing.title):
+                            for ed in extract_all_editions(listing.title):
+                                if ed in {"Deluxe", "Gold", "Ultimate"}:
+                                    surfaced_eds.add(ed)
+                    for ed in sorted(surfaced_eds):
+                        if len(matched_clusters) >= resolved_max_candidates:
+                            break
+                        ed_ckey = canonical_store_key(cluster.canonical_title, ed)
+                        if ed_ckey in store_title_keys:
+                            continue
+                        try:
+                            ed_game = await self._xbox.search_xbox_product_by_title(
+                                cluster.canonical_title,
+                                edition=ed,
+                            )
+                            if ed_game is None:
+                                continue
+                            if (
+                                ed_game.product_id in seen_xbox_pids
+                                or ed_game.product_id in store_xbox_pids
+                                or canonical_store_key(ed_game.title, ed_game.edition or ed) in store_title_keys
+                            ):
+                                continue
+                            resolved_ed = ed_game.edition or extract_edition(ed_game.title)
+                            if resolved_ed != ed:
+                                continue
+                            try:
+                                refreshed_ed = await self._xbox.fetch_products_by_ids([ed_game.product_id])
+                                if refreshed_ed:
+                                    ed_game = refreshed_ed[0]
+                            except (httpx.HTTPError, ValueError):
+                                pass
+                            if not ed_game.is_giftable:
+                                continue
+                            seen_xbox_pids.add(ed_game.product_id)
+                            ed_meta, ed_comps = await self._collect_option_c_competitors(
+                                ed_game,
+                                cluster_seed_listings=[],
+                            )
+                            stats.edition_expansions += 1
+                            stats.clusters_evaluated += 1
+                            stats.xbox_matched_giftable += 1
+                            matched_clusters.append(
+                                DiscoveredCandidateCluster(
+                                    cluster_key=canonical_store_key(ed_game.title, resolved_ed),
+                                    canonical_title=ed_game.title,
+                                    edition=resolved_ed,
+                                    xbox_game=ed_game,
+                                    seed_listings=[],
+                                    competitor_listings=ed_comps,
+                                    id_cb=ed_meta.get("id_cb"),
+                                    id_cs=list(ed_meta.get("id_cs") or []),
+                                    cataloguer_q=str(ed_meta.get("cataloguer_q") or ed_game.title),
+                                    discovered_via=[*cluster.discovered_via, "xbox_edition_expansion"],
+                                    popularity_signal=max(10, cluster.popularity_signal - 5),
+                                )
+                            )
+                        except Exception as ed_exc:
+                            logger.debug(
+                                "Edition expansion {} ({}) skipped: {}",
+                                cluster.canonical_title,
+                                ed,
+                                ed_exc,
+                            )
                 return True
             except Exception as exc:
                 if added_xbox_pid is not None:
@@ -1332,36 +1445,73 @@ class PlatiFirstDiscovery:
                             f"[2/4] Wave 2 matched {extra.canonical_title} ({extra.edition}) -> {len(extra.competitor_listings)} comps",
                         )
 
-        # 5. Source D — Xbox US Active Deals Cross-Feed
+        # 5. Source D — Xbox US Expanded Catalog & Active Deals Cross-Feed
         if len(matched_clusters) < resolved_max_candidates:
-            deal_games: list[XboxGameData] = []
-            deals_fn = getattr(self._xbox, "fetch_deals_and_top_games", None)
-            if callable(deals_fn):
-                try:
-                    params = inspect.signature(deals_fn).parameters
-                    accepts_kw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                    )
-                    deal_limit = min(120, max(60, resolved_max_candidates * 2))
-                    if accepts_kw or ("deals_only" in params and "max_items" in params):
-                        maybe_deals = deals_fn(deals_only=True, max_items=deal_limit)
-                    else:
-                        maybe_deals = deals_fn()
-                    if inspect.isawaitable(maybe_deals):
-                        res_deals = await maybe_deals
-                        if isinstance(res_deals, list):
-                            deal_games = res_deals
-                except Exception as exc:
-                    logger.debug("Source D Xbox US Deals cross-feed fallback: {}", exc)
+            source_d_games: list[XboxGameData] = []
+            used_expanded_feed = False
+            deal_limit = min(180, max(80, resolved_max_candidates * 2))
 
-            # Sort biggest dollar US discounts first
+            expanded_fn = getattr(self._xbox, "fetch_expanded_catalog", None)
+            if callable(expanded_fn):
+                try:
+                    exp_params = inspect.signature(expanded_fn).parameters
+                    exp_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in exp_params.values()
+                    )
+                    if exp_kw or "max_items" in exp_params:
+                        maybe_exp = expanded_fn(max_items=deal_limit)
+                    else:
+                        maybe_exp = expanded_fn()
+                    if inspect.isawaitable(maybe_exp):
+                        res_exp = await maybe_exp
+                        if isinstance(res_exp, list) and res_exp:
+                            source_d_games = res_exp
+                            used_expanded_feed = True
+                except Exception as exc:
+                    logger.debug("Source D fetch_expanded_catalog fallback: {}", exc)
+
+            if not source_d_games:
+                deals_fn = getattr(self._xbox, "fetch_deals_and_top_games", None)
+                if callable(deals_fn):
+                    try:
+                        params = inspect.signature(deals_fn).parameters
+                        accepts_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                        if accepts_kw or ("deals_only" in params and "max_items" in params):
+                            maybe_deals = deals_fn(deals_only=False, max_items=deal_limit)
+                        else:
+                            maybe_deals = deals_fn()
+                        if inspect.isawaitable(maybe_deals):
+                            res_deals = await maybe_deals
+                            if isinstance(res_deals, list):
+                                source_d_games = res_deals
+                    except Exception as exc:
+                        logger.debug("Source D Xbox US Deals cross-feed fallback: {}", exc)
+
+            # Interleave biggest discounted deals and full-price/pre-order evergreen titles
+            # so non-discounted US titles always enter evaluation alongside deals.
             def _deal_discount_usd(g: XboxGameData) -> Decimal:
                 if g.is_on_sale and g.us_sale_price_usd is not None:
                     return max(Decimal("0.00"), g.us_list_price_usd - g.us_sale_price_usd)
                 return Decimal("0.00")
 
-            sorted_deals = sorted(deal_games, key=_deal_discount_usd, reverse=True)
-            for game in sorted_deals:
+            discounted_d = sorted(
+                [g for g in source_d_games if g.is_on_sale and g.us_sale_price_usd is not None],
+                key=_deal_discount_usd,
+                reverse=True,
+            )
+            evergreen_d = [
+                g for g in source_d_games if not (g.is_on_sale and g.us_sale_price_usd is not None)
+            ]
+            ordered_source_d: list[XboxGameData] = []
+            for idx in range(max(len(discounted_d), len(evergreen_d))):
+                if idx < len(discounted_d):
+                    ordered_source_d.append(discounted_d[idx])
+                if idx < len(evergreen_d):
+                    ordered_source_d.append(evergreen_d[idx])
+
+            for game in ordered_source_d:
                 if len(matched_clusters) >= resolved_max_candidates:
                     break
                 added_deal_pid: Optional[str] = None
@@ -1383,8 +1533,15 @@ class PlatiFirstDiscovery:
                     )
 
                     stats.source_d_xbox_deals += 1
+                    if used_expanded_feed or not game.is_on_sale:
+                        stats.source_d_xbox_expanded += 1
                     stats.clusters_evaluated += 1
                     stats.xbox_matched_giftable += 1
+                    via_tag = (
+                        "xbox_deals_cross_feed"
+                        if (game.is_on_sale and game.us_sale_price_usd is not None)
+                        else "xbox_expanded_catalog"
+                    )
                     matched_clusters.append(
                         DiscoveredCandidateCluster(
                             cluster_key=ckey,
@@ -1396,20 +1553,20 @@ class PlatiFirstDiscovery:
                             id_cb=meta.get("id_cb"),
                             id_cs=list(meta.get("id_cs") or []),
                             cataloguer_q=str(meta.get("cataloguer_q") or game.title),
-                            discovered_via=["xbox_deals_cross_feed"],
+                            discovered_via=[via_tag],
                             popularity_signal=15,
                         )
                     )
                     _emit_progress(
                         progress_cb,
-                        f"[2/4] Source D deal matched: {game.title} ({game.edition}) -> {len(comp_listings)} comps",
+                        f"[2/4] Source D matched ({via_tag}): {game.title} ({game.edition}) -> {len(comp_listings)} comps",
                     )
                 except Exception as exc:
                     if added_deal_pid is not None:
                         seen_xbox_pids.discard(added_deal_pid)
                     stats.skipped_errors += 1
                     logger.warning(
-                        "Skipping Source D deal {!r} ({}) during discovery enrichment: {}",
+                        "Skipping Source D candidate {!r} ({}) during discovery enrichment: {}",
                         getattr(game, "title", "?"),
                         getattr(game, "product_id", "?"),
                         exc,

@@ -48,6 +48,27 @@ def _format_age(dt: Optional[datetime], now_utc: datetime) -> str:
 
 
 def _format_profit_tier_label(winner: WinnerCandidateEvaluation) -> str:
+    if winner.profit_tier == "tier_a_under_30":
+        req = winner.required_profit_usd or (
+            settings.winner_tier_a_rotation_min_profit_decimal
+            if winner.mode == "rotation"
+            else settings.winner_tier_a_balanced_min_profit_decimal
+        )
+        return f"Tier A (<$30 Active) >=${req:.2f} [{winner.mode}]"
+    if winner.profit_tier == "tier_b_30_to_50":
+        req = winner.required_profit_usd or (
+            settings.winner_tier_b_rotation_min_profit_decimal
+            if winner.mode == "rotation"
+            else settings.winner_tier_b_balanced_min_profit_decimal
+        )
+        return f"Tier B ($30-$50 Active) >=${req:.2f} [{winner.mode}]"
+    if winner.profit_tier == "tier_c_standard":
+        req = winner.required_profit_usd or (
+            settings.winner_tier_c_rotation_min_profit_decimal
+            if winner.mode == "rotation"
+            else settings.min_net_profit_decimal
+        )
+        return f"Tier C (>=$50/Slow) >=${req:.2f} [{winner.mode}]"
     if winner.profit_tier == "high_velocity_under_50":
         min_low = settings.winner_low_ticket_min_profit_decimal
         return f"<$50 High-Velocity >=${min_low:.2f}"

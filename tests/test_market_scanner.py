@@ -2265,13 +2265,14 @@ async def test_scan_cycle_prioritizes_discounts_respects_cooldown_and_slices_bat
         await session.commit()
 
     # Catalog returns 6 eligible/cooldown games with discounts: 90% (cooldown), 80%, 70%, 60% (stale), 50%, 20%
+    future_end = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     dc_products = [
-        make_dc_product(product_id="9NCOOLDOWN01", title="Recently Checked Game", list_price=10.00, msrp=100.00),
-        make_dc_product(product_id="9NDISC20PCT0", title="Small Discount 20", list_price=40.00, msrp=50.00),
-        make_dc_product(product_id="9NDISC50PCT0", title="Half Off 50", list_price=25.00, msrp=50.00),
-        make_dc_product(product_id="9NDISC80PCT0", title="Mega Deal 80", list_price=10.00, msrp=50.00),
-        make_dc_product(product_id="9NOLDCACHE01", title="Stale Checked Game", list_price=20.00, msrp=50.00),
-        make_dc_product(product_id="9NDISC70PCT0", title="Great Deal 70", list_price=15.00, msrp=50.00),
+        make_dc_product(product_id="9NCOOLDOWN01", title="Recently Checked Game", list_price=10.00, msrp=100.00, end_date=future_end),
+        make_dc_product(product_id="9NDISC20PCT0", title="Small Discount 20", list_price=40.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NDISC50PCT0", title="Half Off 50", list_price=25.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NDISC80PCT0", title="Mega Deal 80", list_price=10.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NOLDCACHE01", title="Stale Checked Game", list_price=20.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NDISC70PCT0", title="Great Deal 70", list_price=15.00, msrp=50.00, end_date=future_end),
     ]
 
     xbox_calls = 0
@@ -2812,11 +2813,12 @@ async def test_immediate_catalog_commit_per_game_commit_and_timeout_step_telemet
             )
         )
 
+    future_end = (now + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     dc_products = [
-        make_dc_product(product_id="9NPGAME80000", title="Deal 80", list_price=10.00, msrp=50.00),
-        make_dc_product(product_id="9NPGAME70000", title="Deal 70", list_price=15.00, msrp=50.00),
-        make_dc_product(product_id="9NPGAME60000", title="Deal 60", list_price=20.00, msrp=50.00),
-        make_dc_product(product_id="9NPGAME50000", title="Deal 50", list_price=25.00, msrp=50.00),
+        make_dc_product(product_id="9NPGAME80000", title="Deal 80", list_price=10.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NPGAME70000", title="Deal 70", list_price=15.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NPGAME60000", title="Deal 60", list_price=20.00, msrp=50.00, end_date=future_end),
+        make_dc_product(product_id="9NPGAME50000", title="Deal 50", list_price=25.00, msrp=50.00, end_date=future_end),
     ]
     xbox_http_calls = 0
 
@@ -4551,3 +4553,363 @@ async def test_rate_limited_http_client_purges_non_ascii_cookies_and_sanitizes_h
     sanitized_game_hdr = second_headers["x-game-title"]
     sanitized_game_hdr.encode("ascii")  # strictly ASCII
     assert "Assassin's Creed \"Deluxe\" -" in sanitized_game_hdr
+
+
+@pytest.mark.asyncio
+async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
+    """
+    Verify:
+      1. Automatic pause persists LISTING_PAUSE_REASON:{pid} JSON.
+      2. check_and_reactivate_paused_listings reactivates only when ALL 3 safety gates
+         pass (Runway > 6h, Account Coverage, Profit >= $1.50 & >= breakeven), clears
+         the pause reason, sets listing active, and sends Telegram alert.
+      3. Listings failing runway (<=6h), balance coverage, margin (<$1.50), or having
+         reason='negative_margin' / manual pause stay inactive.
+      4. LAST_REACTIVATION_CHECK enforces a 30-minute cooldown unless bypassed by expiry.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.schemas import XboxGameData
+    from src.db.models import MSAccountStatus
+    from src.modules.market_scanner.scanner_service import (
+        LAST_REACTIVATION_CHECK_KEY,
+        check_and_reactivate_paused_listings,
+        check_expiry_and_profit_guard,
+        listing_pause_reason_key,
+        parse_listing_pause_reason,
+        save_listing_pause_reason,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.70)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
+
+    now = datetime(2026, 12, 11, 1, 0, 0, tzinfo=timezone.utc)
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="reactivate@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+                balance_usd=45.00,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NFC27ULTIM1",
+                    title="FC 27 Ultimate",
+                    edition="Ultimate",
+                    us_list_price_usd=99.99,
+                    us_sale_price_usd=39.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(hours=2),  # initially < 3h shutoff
+                ),
+                XboxGame(
+                    product_id="9NSHORT6H002",
+                    title="Short Runway Game",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(hours=4),  # <= 6h
+                ),
+                XboxGame(
+                    product_id="9NLOWBAL0003",
+                    title="Too Expensive Game",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=55.00,  # > $45 MS balance
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(hours=48),
+                ),
+                XboxGame(
+                    product_id="9NTHINMRG004",
+                    title="Thin Margin Game",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=30.00,  # cost $21 -> sell $23 * 0.95 = $21.85 -> profit $0.85 < $1.50
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(hours=48),
+                ),
+                XboxGame(
+                    product_id="9NNEGMARG005",
+                    title="Neg Margin Game",
+                    edition="Standard",
+                    us_list_price_usd=40.00,
+                    us_sale_price_usd=15.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(hours=48),
+                ),
+                XboxGame(
+                    product_id="9NMANUAL0006",
+                    title="Manual Paused Game",
+                    edition="Standard",
+                    us_list_price_usd=40.00,
+                    us_sale_price_usd=15.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(hours=48),
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=6496210,
+                    xbox_product_id="9NFC27ULTIM1",
+                    current_price_usd=36.00,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6496211,
+                    xbox_product_id="9NSHORT6H002",
+                    current_price_usd=22.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6496212,
+                    xbox_product_id="9NLOWBAL0003",
+                    current_price_usd=50.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6496213,
+                    xbox_product_id="9NTHINMRG004",
+                    current_price_usd=23.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6496214,
+                    xbox_product_id="9NNEGMARG005",
+                    current_price_usd=20.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6496215,
+                    xbox_product_id="9NMANUAL0006",
+                    current_price_usd=20.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await save_listing_pause_reason(
+            session, 6496211, reason="sale_expired", xbox_product_id="9NSHORT6H002", paused_at=now
+        )
+        await save_listing_pause_reason(
+            session, 6496212, reason="low_balance", xbox_product_id="9NLOWBAL0003", paused_at=now
+        )
+        await save_listing_pause_reason(
+            session, 6496213, reason="sale_expired", xbox_product_id="9NTHINMRG004", paused_at=now
+        )
+        await save_listing_pause_reason(
+            session, 6496214, reason="negative_margin", xbox_product_id="9NNEGMARG005", paused_at=now
+        )
+        await session.commit()
+
+    # Step 1: check_expiry_and_profit_guard pauses 6496210 for sale_expiring_soon & persists pause reason
+    from sqlalchemy import select as sa_select
+
+    async with db() as session:
+        alerts = await check_expiry_and_profit_guard(session, now=now)
+        assert any(a.digiseller_product_id == 6496210 and a.reason == "sale_expiring_soon" for a in alerts)
+        l_fc = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6496210)
+        )
+        assert l_fc is not None
+        l_fc.is_active = False
+        await save_listing_pause_reason(
+            session, 6496210, reason="sale_expiring_soon", xbox_product_id="9NFC27ULTIM1", paused_at=now
+        )
+        row = await session.get(SystemSetting, listing_pause_reason_key(6496210))
+        parsed = parse_listing_pause_reason(row.value if row else None)
+        assert parsed is not None
+        assert parsed["reason"] == "sale_expiring_soon"
+        assert parsed["xbox_product_id"] == "9NFC27ULTIM1"
+        await session.commit()
+
+    # Step 2: Xbox renews FC 27 Ultimate sale for 7 days at $39.99
+    live_xbox_map = {
+        "9NFC27ULTIM1": XboxGameData(
+            product_id="9NFC27ULTIM1",
+            title="FC 27 Ultimate",
+            edition="Ultimate",
+            us_list_price_usd=Decimal("99.99"),
+            us_sale_price_usd=Decimal("39.99"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=7),
+            is_giftable=True,
+        ),
+        "9NSHORT6H002": XboxGameData(
+            product_id="9NSHORT6H002",
+            title="Short Runway Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("20.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(hours=4),  # <= 6h runway fails Gate 1
+            is_giftable=True,
+        ),
+        "9NLOWBAL0003": XboxGameData(
+            product_id="9NLOWBAL0003",
+            title="Too Expensive Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("69.99"),
+            us_sale_price_usd=Decimal("55.00"),  # > $45 MS balance fails Gate 2
+            is_on_sale=True,
+            sale_end_at=now + timedelta(hours=48),
+            is_giftable=True,
+        ),
+        "9NTHINMRG004": XboxGameData(
+            product_id="9NTHINMRG004",
+            title="Thin Margin Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("30.00"),  # Net profit $0.85 < $1.50 fails Gate 3
+            is_on_sale=True,
+            sale_end_at=now + timedelta(hours=48),
+            is_giftable=True,
+        ),
+    }
+
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        side_effect=lambda pid: live_xbox_map.get(pid)
+    )
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+
+    async with db() as session:
+        summary = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=5),
+        )
+        await session.commit()
+
+    assert summary["checked_count"] == 4  # ignores negative_margin (6496214) and manual (6496215)
+    assert summary["reactivated_product_ids"] == [6496210]
+    mock_digi.set_product_active.assert_awaited_once_with(6496210, True)
+    mock_bot.send_message.assert_awaited_once()
+    sent_text = (
+        mock_bot.send_message.call_args.kwargs.get("text")
+        or (mock_bot.send_message.call_args.args[1] if len(mock_bot.send_message.call_args.args) > 1 else "")
+    )
+    assert "Auto-Reactivated Listing #6496210" in sent_text
+
+    async with db() as session:
+        async def _get_listing(pid: int) -> DigisellerListing:
+            row = await session.scalar(
+                sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None
+            return row
+
+        assert (await _get_listing(6496210)).is_active is True
+        assert await session.get(SystemSetting, listing_pause_reason_key(6496210)) is None
+        assert (await _get_listing(6496211)).is_active is False
+        assert (await _get_listing(6496212)).is_active is False
+        assert (await _get_listing(6496213)).is_active is False
+        assert (await _get_listing(6496214)).is_active is False
+        assert (await _get_listing(6496215)).is_active is False
+        assert await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY) is not None
+
+        # Step 3: Calling again within 30 minutes is rate-limited
+        rate_limited = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=15),
+        )
+        assert rate_limited["skipped_rate_limited"] is True
+
+
+@pytest.mark.asyncio
+async def test_xbox_catalog_fetch_expanded_catalog_feeds():
+    """
+    Verify XboxCatalogClient.fetch_expanded_catalog queries Deal, TopPaid, New,
+    ComingSoon, and MostPlayed collections from reco-public, deduplicates, filters
+    to giftable SKUs >= $9.99, and falls back to browse feeds when reco-public fails.
+    """
+    from src.modules.market_scanner.xbox_catalog import (
+        EXPANDED_CATALOG_COLLECTIONS,
+        XboxCatalogClient,
+    )
+
+    reco_calls: list[str] = []
+    products_by_id = {
+        "9NDEAL000001": make_dc_product(
+            product_id="9NDEAL000001", title="Big Sale Game", list_price=24.99, msrp=49.99
+        ),
+        "9NPREORDER02": make_dc_product(
+            product_id="9NPREORDER02", title="AAA Preorder Title", list_price=69.99, msrp=69.99
+        ),
+        "9NNEWGAME003": make_dc_product(
+            product_id="9NNEWGAME003", title="Fresh Release Game", list_price=59.99, msrp=59.99
+        ),
+        "9NCHEAPDLC04": make_dc_product(
+            product_id="9NCHEAPDLC04", title="Cheap Pack", list_price=4.99, msrp=4.99
+        ),
+        "9NNONGIFT005": make_dc_product(
+            product_id="9NNONGIFT005", title="Non Giftable", list_price=29.99, msrp=29.99, is_giftable=False
+        ),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "reco-public.rec.mp.microsoft.com" in url:
+            reco_calls.append(url)
+            if "/Deal" in url:
+                return httpx.Response(200, json={"Items": [{"Id": "9NDEAL000001"}, {"Id": "9NCHEAPDLC04"}]})
+            if "/ComingSoon" in url:
+                return httpx.Response(200, json={"Items": [{"Id": "9NPREORDER02"}]})
+            if "/New" in url:
+                return httpx.Response(200, json={"Items": [{"Id": "9NNEWGAME003"}, {"Id": "9NDEAL000001"}]})
+            if "/MostPlayed" in url:
+                return httpx.Response(200, json={"Items": [{"Id": "9NNONGIFT005"}]})
+            return httpx.Response(200, json={"Items": []})
+        if "displaycatalog.mp.microsoft.com" in url:
+            return httpx.Response(200, json={"Products": list(products_by_id.values())})
+        return httpx.Response(200, json={"Items": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        xc = XboxCatalogClient(client, min_delay_s=0.0)
+        expanded = await xc.fetch_expanded_catalog(min_price_usd=Decimal("9.99"), max_items=50)
+
+    assert len(reco_calls) == len(EXPANDED_CATALOG_COLLECTIONS)
+    pids = [g.product_id for g in expanded]
+    assert set(pids) == {"9NDEAL000001", "9NPREORDER02", "9NNEWGAME003"}
+    assert "9NCHEAPDLC04" not in pids  # < $9.99 filtered out
+    assert "9NNONGIFT005" not in pids  # non-giftable filtered out
+    # Full-price & pre-order non-discounted games are included
+    assert any(g.product_id == "9NPREORDER02" and not g.is_on_sale for g in expanded)
+
+    # Fallback path: reco-public fails -> falls back cleanly to browse feeds
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "reco-public.rec.mp.microsoft.com" in url:
+            raise httpx.ConnectError("DNS retired")
+        if "xbox.com/en-US/games/browse" in url:
+            return httpx.Response(200, json={"Items": [{"Id": "9NPREORDER02"}]})
+        if "displaycatalog.mp.microsoft.com" in url:
+            return httpx.Response(200, json={"Products": [products_by_id["9NPREORDER02"]]})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fallback_handler)) as client2:
+        xc2 = XboxCatalogClient(client2, min_delay_s=0.0)
+        fallback_games = await xc2.fetch_expanded_catalog(max_items=20)
+    assert [g.product_id for g in fallback_games] == ["9NPREORDER02"]

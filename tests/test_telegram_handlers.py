@@ -1502,3 +1502,213 @@ async def test_chat_command_and_serverless_order_chat_inline_reply_flow(
     assert mock_digi.reply_to_chat.await_count == 2
     async with db_setup() as session:
         assert await session.get(SystemSetting, f"{ADMIN_CHAT_REPLY_PREFIX}{ADMIN_ID}") is None
+
+
+@pytest.mark.asyncio
+async def test_listings_shows_paused_block_and_unpause_command_and_callback(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify:
+      1. /listings displays ⏸️ Paused Listings below active ones with inline button
+         `unpause_listing:{pid}`.
+      2. /unpause <pid> checks live Xbox US price, MS account coverage & breakeven
+         safety via locked pricing.py, activates listing, clears LISTING_PAUSE_REASON,
+         and returns confirmation.
+      3. /unpause blocks activation if active MS accounts cannot cover live Xbox cost or
+         current sell price is below breakeven.
+      4. `unpause_listing:{pid}` inline callback works identically.
+    """
+    from src.modules.market_scanner.scanner_service import (
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.70)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="unpause@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+                balance_usd=45.00,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NACTIVE0001",
+                    title="Active Listed Game",
+                    edition="Standard",
+                    us_list_price_usd=49.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NPAUSED0002",
+                    title="Paused Profitable Game",
+                    edition="Deluxe",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=30.00,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NLOWMNY0003",
+                    title="Too Costly Paused Game",
+                    edition="Ultimate",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=60.00,  # > $45 MS balance
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NLOSS000004",
+                    title="Loss Making Paused Game",
+                    edition="Standard",
+                    us_list_price_usd=40.00,
+                    us_sale_price_usd=40.00,  # breakeven > $25 sell price
+                    is_on_sale=False,
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=710001,
+                    xbox_product_id="9NACTIVE0001",
+                    current_price_usd=25.00,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=710002,
+                    xbox_product_id="9NPAUSED0002",
+                    current_price_usd=30.00,  # profit: 30*0.95 - 30*0.70 = +$7.50
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=710003,
+                    xbox_product_id="9NLOWMNY0003",
+                    current_price_usd=55.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=710004,
+                    xbox_product_id="9NLOSS000004",
+                    current_price_usd=25.00,  # breakeven is 29.48 -> loss!
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await save_listing_pause_reason(
+            session, 710002, reason="sale_expiring_soon", xbox_product_id="9NPAUSED0002"
+        )
+        await save_listing_pause_reason(
+            session, 710003, reason="low_balance", xbox_product_id="9NLOWMNY0003"
+        )
+        await session.commit()
+
+    live_map = {
+        "9NPAUSED0002": XboxGameData(
+            product_id="9NPAUSED0002",
+            title="Paused Profitable Game",
+            edition="Deluxe",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("30.00"),
+            is_on_sale=True,
+            sale_end_at=datetime.now(tz=timezone.utc) + timedelta(days=3),
+            is_giftable=True,
+        ),
+        "9NLOWMNY0003": XboxGameData(
+            product_id="9NLOWMNY0003",
+            title="Too Costly Paused Game",
+            edition="Ultimate",
+            us_list_price_usd=Decimal("69.99"),
+            us_sale_price_usd=Decimal("60.00"),
+            is_on_sale=True,
+            is_giftable=True,
+        ),
+        "9NLOSS000004": XboxGameData(
+            product_id="9NLOSS000004",
+            title="Loss Making Paused Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("40.00"),
+            us_sale_price_usd=None,
+            is_on_sale=False,
+            is_giftable=True,
+        ),
+    }
+
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda pid: live_map.get(pid))
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+
+    bot, dp = build_test_app(db_setup, digiseller_client=mock_digi, xbox_catalog=mock_xbox)
+
+    # 1. /listings displays both Active and ⏸️ Paused Listings + inline button
+    await dp.feed_update(bot, make_message_update("/listings", user_id=ADMIN_ID, update_id=101))  # type: ignore[arg-type]
+    listings_text = bot.sent_messages[-1]
+    assert "710001" in listings_text
+    assert "⏸️ Paused Listings" in listings_text
+    assert "710002" in listings_text
+    assert "sale_expiring_soon" in listings_text
+    markup = bot.calls[-1].reply_markup
+    assert markup is not None
+    cb_datas = [
+        btn.callback_data
+        for row in markup.inline_keyboard
+        for btn in row
+        if btn.callback_data
+    ]
+    assert "unpause_listing:710002" in cb_datas
+
+    # 2. /unpause blocks low MS balance & loss-making listings
+    await dp.feed_update(bot, make_message_update("/unpause 710003", user_id=ADMIN_ID, update_id=102))  # type: ignore[arg-type]
+    assert "no active eligible MS account can cover" in bot.sent_messages[-1]
+    await dp.feed_update(bot, make_message_update("/unpause 710004", user_id=ADMIN_ID, update_id=103))  # type: ignore[arg-type]
+    assert "below mathematical breakeven" in bot.sent_messages[-1]
+    mock_digi.set_product_active.assert_not_awaited()
+
+    # 3. /unpause 710002 succeeds -> activates on Digiseller & clears LISTING_PAUSE_REASON
+    await dp.feed_update(bot, make_message_update("/unpause 710002", user_id=ADMIN_ID, update_id=104))  # type: ignore[arg-type]
+    unpause_reply = bot.sent_messages[-1]
+    assert "Listing Re-Activated" in unpause_reply
+    assert "#710002" in unpause_reply
+    assert "$30.00" in unpause_reply
+    mock_digi.set_product_active.assert_awaited_once_with(710002, True)
+
+    async with db_setup() as session:
+        l2 = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 710002)
+        )
+        assert l2 is not None and l2.is_active is True
+        assert await session.get(SystemSetting, listing_pause_reason_key(710002)) is None
+
+        # Re-pause 710002 manually in DB to test inline callback button too
+        l2.is_active = False
+        await save_listing_pause_reason(
+            session, 710002, reason="sale_expired", xbox_product_id="9NPAUSED0002"
+        )
+        await session.commit()
+
+    # 4. Callback `unpause_listing:710002` unpauses cleanly
+    cb_upd = make_callback_update("unpause_listing:710002", user_id=ADMIN_ID, update_id=105)
+    await dp.feed_update(bot, cb_upd)  # type: ignore[arg-type]
+    assert mock_digi.set_product_active.await_count == 2
+    assert "Listing Re-Activated" in bot.sent_messages[-1]
+    assert "#710002" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        l2_after = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 710002)
+        )
+        assert l2_after is not None and l2_after.is_active is True
+        assert await session.get(SystemSetting, listing_pause_reason_key(710002)) is None

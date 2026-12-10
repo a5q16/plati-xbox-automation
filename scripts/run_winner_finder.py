@@ -84,14 +84,14 @@ def format_cli_report_summary(report: WinnerFinderReport) -> str:
     ds = report.discovery_stats
     lines = [
         "=" * 76,
-        "  Plati-First Winner Finder Summary (Read-Only + DB Staging)",
+        f"  Plati-First Winner Finder Summary (Mode: {report.mode.upper()} | Read-Only + DB Staging)",
         "=" * 76,
-        f"  DB Dialect: {report.database_dialect} | DRY_RUN={report.dry_run} | Elapsed: {report.elapsed_seconds:.2f}s",
-        f"  Source A (Popular Cataloguer): {ds.source_a_popular_items} items",
+        f"  DB Dialect: {report.database_dialect} | DRY_RUN={report.dry_run} | Mode: {report.mode} | Elapsed: {report.elapsed_seconds:.2f}s",
+        f"  Source A (Popular+New Cataloguer): {ds.source_a_popular_items} items",
         f"  Source B (Seed + Auto Spy): {ds.source_b_seed_sellers_queried} seed(s) + "
         f"{ds.source_b_auto_sellers_discovered} auto-discovered seller(s) -> {ds.source_b_seller_items} items",
-        f"  Source D (Xbox US Deals Cross-Feed): {ds.source_d_xbox_deals} items | "
-        f"Store-owned excluded: {ds.store_owned_excluded_count}",
+        f"  Source D (Xbox US Expanded & Deals): {ds.source_d_xbox_deals} items (expanded/evergreen: {ds.source_d_xbox_expanded}) | "
+        f"Edition expansions: {ds.edition_expansions} | Store-owned excluded: {ds.store_owned_excluded_count}",
         f"  Pre-cluster noise filtered: {ds.noise_filtered_pre_cluster} | Clusters formed: {ds.clusters_formed}",
         f"  Xbox US matched (giftable): {ds.xbox_matched_giftable}/{ds.clusters_evaluated} "
         f"(unmatched/non-giftable: {ds.xbox_unmatched_or_nongiftable})",
@@ -113,6 +113,27 @@ def format_cli_report_summary(report: WinnerFinderReport) -> str:
                 f"Profit=${w.expected_net_profit_usd:.2f} (ROI {w.roi_pct:.1f}%) | "
                 f"Tier={w.profit_tier} | Rev7d={w.demand.recent_reviews_7d} | Delta24h={delta_str} | "
                 f"Rejected={len(w.rejected_verdicts)}"
+            )
+
+    if report.near_misses:
+        lines.append("")
+        lines.append("--- TOP-10 NEAR-MISS DIAGNOSTIC SUMMARY ---")
+        lines.append(
+            f"  {'#':>2} | {'Title (Edition)':<34} | {'Cost':>7} | {'Sell':>7} | {'Net':>8} | {'Reason'}"
+        )
+        lines.append("  " + "-" * 94)
+        for idx, nm in enumerate(report.near_misses[:10], start=1):
+            title_ed = f"{nm.title} ({nm.edition})"
+            if len(title_ed) > 34:
+                title_ed = title_ed[:31] + "..."
+            sell_col = f"${nm.suggested_sell_price_usd:.2f}" if nm.suggested_sell_price_usd is not None else "   N/A "
+            if nm.expected_net_profit_usd is not None:
+                sign = "+" if nm.expected_net_profit_usd >= 0 else "-"
+                net_col = f"{sign}${abs(nm.expected_net_profit_usd):.2f}"
+            else:
+                net_col = "   N/A  "
+            lines.append(
+                f"  {idx:>2} | {title_ed:<34} | ${nm.xbox_cost_usd:>6.2f} | {sell_col:>7} | {net_col:>8} | {nm.rejection_reason}"
             )
     elif report.rejected_candidates:
         lines.append("")
@@ -160,11 +181,16 @@ async def run_cli(args: argparse.Namespace) -> int:
         follow_redirects=True,
         headers={"User-Agent": "PlatiWinnerFinder/1.0"},
     ) as http_client:
-        wf_engine = WinnerFinderEngine(http_client, use_llm=use_llm)
+        wf_engine = WinnerFinderEngine(
+            http_client,
+            use_llm=use_llm,
+            mode=args.mode,
+        )
         async with get_session() as session:
             report = await wf_engine.run(
                 session,
                 max_candidates=max(1, int(args.max_candidates)),
+                mode=args.mode,
                 progress_cb=_cli_progress,
             )
 
@@ -205,6 +231,12 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_MAX_CANDIDATES,
         help=f"Maximum Xbox-matched candidate clusters to evaluate (default: {DEFAULT_MAX_CANDIDATES}).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["balanced", "rotation"],
+        default="balanced",
+        help="Profit gate mode: balanced ($1.50/$1.75/$3.50) or rotation ($1.25/$1.50/$3.00). Default: balanced.",
     )
     parser.add_argument(
         "--no-telegram",

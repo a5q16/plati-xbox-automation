@@ -821,38 +821,65 @@ async def test_groq_llm_fallback_selective_and_fail_closed(wf_settings, monkeypa
 
 
 async def test_tiered_profit_gate_and_hard_gates(db_setup, wf_settings):
-    # Pure Tiered Profit Gate assertions:
-    # 1) $25 high-velocity game with $2.10 profit -> PASSES
+    # Pure Tiered Profit Gate assertions (balanced vs rotation):
+    # 1) Tier A (<$30 + active demand): $25 with $1.55 passes balanced ($1.50) & $1.30 passes rotation ($1.25)
     ok1, tier1, min1 = evaluate_profit_tier(
         suggested_sell_price_usd=Decimal("25.00"),
-        expected_net_profit_usd=Decimal("2.10"),
+        expected_net_profit_usd=Decimal("1.55"),
         is_high_velocity=True,
+        mode="balanced",
     )
-    assert ok1 is True and tier1 == "high_velocity_under_50" and min1 == Decimal("1.75")
+    assert ok1 is True and tier1 == "tier_a_under_30" and min1 == Decimal("1.50")
 
-    # 2) $25 slow game with $2.10 profit -> FAILS
+    ok1_rot, tier1_rot, min1_rot = evaluate_profit_tier(
+        suggested_sell_price_usd=Decimal("25.00"),
+        expected_net_profit_usd=Decimal("1.30"),
+        is_high_velocity=True,
+        mode="rotation",
+    )
+    assert ok1_rot is True and tier1_rot == "tier_a_under_30" and min1_rot == Decimal("1.25")
+
+    # 2) Tier B ($30-$50 + active demand): $35 requires >= $1.75 (balanced) or >= $1.50 (rotation)
+    ok_b_fail, tier_b, min_b = evaluate_profit_tier(
+        suggested_sell_price_usd=Decimal("35.00"),
+        expected_net_profit_usd=Decimal("1.60"),
+        is_high_velocity=True,
+        mode="balanced",
+    )
+    assert ok_b_fail is False and tier_b == "tier_b_30_to_50" and min_b == Decimal("1.75")
+    ok_b_rot, _, min_b_rot = evaluate_profit_tier(
+        suggested_sell_price_usd=Decimal("35.00"),
+        expected_net_profit_usd=Decimal("1.60"),
+        is_high_velocity=True,
+        mode="rotation",
+    )
+    assert ok_b_rot is True and min_b_rot == Decimal("1.50")
+
+    # 3) $25 unproven slow game with $2.10 profit -> FAILS Tier C ($3.50)
     ok2, tier2, min2 = evaluate_profit_tier(
         suggested_sell_price_usd=Decimal("25.00"),
         expected_net_profit_usd=Decimal("2.10"),
         is_high_velocity=False,
+        mode="balanced",
     )
-    assert ok2 is False and tier2 == "standard_350" and min2 == Decimal("3.50")
+    assert ok2 is False and tier2 == "tier_c_standard" and min2 == Decimal("3.50")
 
-    # 3) $65 high-velocity game with $2.50 profit -> FAILS (requires >= $3.50)
+    # 4) $65 high-velocity game with $3.10 profit -> FAILS balanced ($3.50) but PASSES rotation ($3.00)
     ok3, tier3, min3 = evaluate_profit_tier(
         suggested_sell_price_usd=Decimal("65.00"),
-        expected_net_profit_usd=Decimal("2.50"),
+        expected_net_profit_usd=Decimal("3.10"),
         is_high_velocity=True,
+        mode="balanced",
     )
-    assert ok3 is False and tier3 == "standard_350" and min3 == Decimal("3.50")
+    assert ok3 is False and tier3 == "tier_c_standard" and min3 == Decimal("3.50")
 
-    # 4) $65 high-velocity game with $4.10 profit -> PASSES
-    ok4, tier4, _ = evaluate_profit_tier(
+    ok4, tier4, min4 = evaluate_profit_tier(
         suggested_sell_price_usd=Decimal("65.00"),
-        expected_net_profit_usd=Decimal("4.10"),
+        expected_net_profit_usd=Decimal("3.10"),
         is_high_velocity=True,
+        mode="rotation",
     )
-    assert ok4 is True and tier4 == "standard_350"
+    assert ok4 is True and tier4 == "tier_c_standard" and min4 == Decimal("3.00")
 
     # Full Engine integration test with DB accounts, active listing, ignored opp, and tiered gate
     now_utc = datetime(2026, 12, 6, 18, 0, 0, tzinfo=timezone.utc)
@@ -920,8 +947,8 @@ async def test_tiered_profit_gate_and_hard_gates(db_setup, wf_settings):
                     {"id": i, "dateUtc": "05.12.2026 12:00:00", "type": "good"}
                     for i in range(4)
                 ]
-            elif pid == 300002:  # Slow under-$50 loser
-                revs = [{"id": 1, "dateUtc": "05.12.2026 12:00:00", "type": "good"}]
+            elif pid == 300002:  # Slow under-$50 loser (0 reviews & <25 sales)
+                revs = []
             else:  # High velocity $65 game
                 revs = [
                     {"id": i, "dateUtc": "05.12.2026 12:00:00", "type": "good"}
@@ -994,7 +1021,7 @@ async def test_tiered_profit_gate_and_hard_gates(db_setup, wf_settings):
                     price_usd=Decimal("25.05"),
                     seller_id=322612,
                     seller_name="NeMeNi",
-                    sales_count=50,
+                    sales_count=5,
                     from_xbox_code_facet=True,
                 )
             ],
@@ -1087,7 +1114,7 @@ async def test_tiered_profit_gate_and_hard_gates(db_setup, wf_settings):
     assert len(report.winners) == 1
     winner = report.winners[0]
     assert winner.xbox_game.product_id == "9NFASTLOW003"
-    assert winner.profit_tier == "high_velocity_under_50"
+    assert winner.profit_tier == "tier_a_under_30"
     assert winner.expected_net_profit_usd == calculate_net_profit(
         sell_price_usd=Decimal("25.00"),
         xbox_us_price_usd=Decimal("25.47"),
@@ -1099,10 +1126,10 @@ async def test_tiered_profit_gate_and_hard_gates(db_setup, wf_settings):
     assert winner.opportunity_id is not None
 
     rejected_by_pid = {r.xbox_game.product_id: r for r in report.rejected_candidates}
-    assert "gate4_profit_below_standard_350" in (
+    assert "gate4_profit_below_tier_c_standard" in (
         rejected_by_pid["9NSLOWLOW004"].gate_failure_reason or ""
     )
-    assert "gate4_profit_below_standard_350" in (
+    assert "gate4_profit_below_tier_c_standard" in (
         rejected_by_pid["9NHIGH650005"].gate_failure_reason or ""
     )
     assert (
@@ -1807,7 +1834,7 @@ async def test_winner_finder_progress_cb_emits_live_stages_and_cli_flushes(
         title="Low Profit Quest",
         edition="Standard",
         us_list_price_usd=Decimal("49.99"),
-        us_sale_price_usd=Decimal("25.00"),
+        us_sale_price_usd=Decimal("26.00"),
         is_on_sale=True,
         is_giftable=True,
     )
@@ -1961,3 +1988,399 @@ async def test_winner_finder_progress_cb_emits_live_stages_and_cli_flushes(
 
     _cli_progress("[1/4] CLI flush test")
     assert "[1/4] CLI flush test" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_full_price_evergreen_preorder_passes_at_070_rate(db_setup, monkeypatch):
+    """
+    Verify a non-discounted Full-Price / Pre-Order Xbox US game from fetch_expanded_catalog()
+    is NOT skipped by PlatiFirstDiscovery and passes WinnerFinderEngine at 0.70 funding rate.
+    """
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.70)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "MIN_NET_PROFIT_USD", 3.50)
+
+    preorder_game = XboxGameData(
+        product_id="9NPREAAA0001",
+        title="Evergreen Preorder Quest",
+        edition="Standard",
+        us_list_price_usd=Decimal("59.99"),
+        us_sale_price_usd=None,
+        is_on_sale=False,
+        is_giftable=True,
+    )
+    now_utc = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="rate070@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+                balance_usd=100.00,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        await session.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.digiseller.com/api/cataloguer/front/products" in url:
+            return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+        if "plati.market/xml/seller_goods.asp" in url:
+            return httpx.Response(200, text="<rows/>")
+        if "api.digiseller.ru/api/reviews" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "review": [{"id": 1, "dateUtc": "10.12.2026 09:00:00", "type": "good"}],
+                },
+            )
+        return httpx.Response(200, json={})
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+    mock_xbox.fetch_expanded_catalog = AsyncMock(return_value=[preorder_game])
+    mock_xbox.fetch_deals_and_top_games = AsyncMock(return_value=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        disc = PlatiFirstDiscovery(
+            http,
+            xbox_catalog=mock_xbox,
+            popular_pages=1,
+            max_auto_sellers=0,
+            min_delay_s=0.0,
+        )
+        disc._collect_option_c_competitors = AsyncMock(  # type: ignore[method-assign]
+            return_value=(
+                {"id_cb": 500, "id_cs": [600], "cataloguer_q": "Evergreen Preorder Quest"},
+                [
+                    PlatiRawListing(
+                        product_id=910001,
+                        title="Evergreen Preorder Quest Xbox Key 25 digit",
+                        price_usd=Decimal("50.00"),
+                        seller_id=278387,
+                        seller_name="LMAO_94",
+                        sales_count=40,
+                        from_xbox_code_facet=True,
+                        description="Official 25-digit Xbox key",
+                    )
+                ],
+            )
+        )
+        wf_engine = WinnerFinderEngine(http, discovery=disc, use_llm=False)
+        async with db_setup() as session:
+            report = await wf_engine.run(
+                session,
+                max_candidates=10,
+                fetch_live_store=False,
+                now=now_utc,
+            )
+
+    assert report.discovery_stats.source_d_xbox_expanded == 1
+    assert len(report.winners) == 1
+    w = report.winners[0]
+    assert w.xbox_game.product_id == "9NPREAAA0001"
+    assert w.xbox_game.is_on_sale is False
+    # At 0.70 rate: cost $59.99 * 0.70 = $41.993; sell $49.95 * 0.95 = $47.4525 -> +$5.46 profit
+    assert w.expected_net_profit_usd == Decimal("5.46")
+    assert w.score_breakdown["evergreen_bonus"] == 8.0
+
+
+@pytest.mark.asyncio
+async def test_relaxed_demand_rotation_mode_edition_expansion_and_near_miss_table(
+    db_setup, monkeypatch
+):
+    """
+    Verify:
+      1. `reviews_7d == 1` OR `cumulative_top3_sales >= 25` sets `is_high_velocity=True`.
+      2. `--mode balanced` vs `--mode rotation` unlocks borderline Tier A ($1.25-$1.49)
+         and Tier B ($1.50-$1.74) rotation candidates.
+      3. `cost > max_account_balance` rejects unaffordable winners while keeping financials
+         for Top-10 Near-Miss ranking.
+      4. `PlatiFirstDiscovery` expands Deluxe edition when surfaced in Plati titles.
+      5. `format_cli_report_summary` renders Top-10 Near-Miss Diagnostic Summary cleanly.
+    """
+    from scripts.run_winner_finder import format_cli_report_summary
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+    from src.modules.winner_finder.demand import (
+        CompetitorSnapshotInput,
+        compute_historical_demand_metrics,
+    )
+    from src.modules.winner_finder.schemas import DiscoveryStats
+
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.70)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    # 1. Relaxed demand: 1 review OR >=25 cumulative top3 sales -> high velocity
+    async with db_setup() as s:
+        dm_one_rev = await compute_historical_demand_metrics(
+            s,
+            xbox_product_id="9NREVTEST001",
+            verified_snapshots=[
+                CompetitorSnapshotInput(
+                    xbox_product_id="9NREVTEST001",
+                    plati_product_id=920001,
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    title="One Review Game Xbox Key",
+                    edition="Standard",
+                    delivery_type="key_25digit",
+                    price_usd=Decimal("25.00"),
+                    sales_count=5,
+                    sales_hidden=False,
+                    recent_reviews_7d=1,
+                    in_stock=True,
+                    category_facet_id=None,
+                )
+            ],
+            per_product_reviews_7d={920001: 1},
+            per_product_latest_review_at={},
+        )
+        assert dm_one_rev.is_high_velocity is True
+
+        dm_25_sales = await compute_historical_demand_metrics(
+            s,
+            xbox_product_id="9NSALESTEST2",
+            verified_snapshots=[
+                CompetitorSnapshotInput(
+                    xbox_product_id="9NSALESTEST2",
+                    plati_product_id=920002,
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    title="Steady 25 Sales Game Xbox Key",
+                    edition="Standard",
+                    delivery_type="key_25digit",
+                    price_usd=Decimal("25.00"),
+                    sales_count=25,
+                    sales_hidden=False,
+                    recent_reviews_7d=0,
+                    in_stock=True,
+                    category_facet_id=None,
+                )
+            ],
+            per_product_reviews_7d={920002: 0},
+            per_product_latest_review_at={},
+        )
+        assert dm_25_sales.is_high_velocity is True
+
+    # 2. Edition expansion test in PlatiFirstDiscovery
+    base_game = XboxGameData(
+        product_id="9NBASEGAME01",
+        title="Dragon Quest IX",
+        edition="Standard",
+        us_list_price_usd=Decimal("39.99"),
+        is_on_sale=False,
+        is_giftable=True,
+    )
+    deluxe_game = XboxGameData(
+        product_id="9NDLXGAME002",
+        title="Dragon Quest IX - Deluxe Edition",
+        edition="Deluxe",
+        us_list_price_usd=Decimal("49.99"),
+        is_on_sale=False,
+        is_giftable=True,
+    )
+
+    def disc_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.digiseller.com/api/cataloguer/front/products" in url and "sortBy=popular" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "retval": 0,
+                    "content": {
+                        "items": [
+                            {
+                                "product_id": 930001,
+                                "name": [{"locale": "en-US", "value": "Dragon Quest IX Xbox Key"}],
+                                "price": 32.00,
+                                "currency": "USD",
+                                "month_sales": 10,
+                                "total_sales": 30,
+                                "seller_id": 278387,
+                                "seller_name": "LMAO_94",
+                            },
+                            {
+                                "product_id": 930002,
+                                "name": [{"locale": "en-US", "value": "Dragon Quest IX Deluxe Edition Xbox Key"}],
+                                "price": 45.00,
+                                "currency": "USD",
+                                "month_sales": 5,
+                                "total_sales": 25,
+                                "seller_id": 278387,
+                                "seller_name": "LMAO_94",
+                            },
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+
+    mock_xbox = MagicMock(spec=XboxCatalogClient)
+
+    async def fake_search(title: str, edition=None):
+        if edition == "Deluxe":
+            return deluxe_game
+        return base_game
+
+    mock_xbox.search_xbox_product_by_title = AsyncMock(side_effect=fake_search)
+    mock_xbox.fetch_products_by_ids = AsyncMock(
+        side_effect=lambda ids: [deluxe_game] if ids == ["9NDLXGAME002"] else [base_game]
+    )
+    mock_xbox.fetch_expanded_catalog = AsyncMock(return_value=[])
+    mock_xbox.fetch_deals_and_top_games = AsyncMock(return_value=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(disc_handler)) as http:
+        disc = PlatiFirstDiscovery(
+            http,
+            xbox_catalog=mock_xbox,
+            popular_pages=1,
+            max_auto_sellers=0,
+            min_delay_s=0.0,
+        )
+        disc._collect_option_c_competitors = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda game, cluster_seed_listings: (
+                {"id_cb": 1, "id_cs": [], "cataloguer_q": game.title, "surfaced_editions": ["Deluxe"]},
+                [],
+            )
+        )
+        matched_clusters, disc_stats = await disc.discover_candidates(
+            max_candidates=5,
+            owned_store_title_keys=set(),
+        )
+    assert disc_stats.edition_expansions >= 1
+    assert any(c.xbox_game and c.xbox_game.product_id == "9NDLXGAME002" for c in matched_clusters)
+
+    # 3. Balanced vs Rotation mode + cost > max_account_balance + Top-10 Near-Miss Summary
+    now_utc = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="smallbal@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+                balance_usd=35.00,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        await session.commit()
+
+    rot_clusters = [
+        # Tier A ($20 sell vs $18 cost @ 0.70 = $12.60; sell $14.75 -> net $1.41): fails balanced ($1.50), passes rotation ($1.25)
+        DiscoveredCandidateCluster(
+            cluster_key="tier a rot::standard",
+            canonical_title="Tier A Rotation Title",
+            edition="Standard",
+            xbox_game=XboxGameData(
+                product_id="9NROTA000001",
+                title="Tier A Rotation Title",
+                edition="Standard",
+                us_list_price_usd=Decimal("18.00"),
+                is_on_sale=False,
+                is_giftable=True,
+            ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=940001,
+                    title="Tier A Rotation Title Xbox Key",
+                    price_usd=Decimal("14.80"),
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    sales_count=30,
+                    from_xbox_code_facet=True,
+                )
+            ],
+        ),
+        # Cost $40 > max balance $35 even though profit is +$5 -> rejected as cost > max_account_balance
+        DiscoveredCandidateCluster(
+            cluster_key="over bal::standard",
+            canonical_title="Over Balance Title",
+            edition="Standard",
+            xbox_game=XboxGameData(
+                product_id="9NOVERBAL002",
+                title="Over Balance Title",
+                edition="Standard",
+                us_list_price_usd=Decimal("40.00"),
+                is_on_sale=False,
+                is_giftable=True,
+            ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=940002,
+                    title="Over Balance Title Xbox Key",
+                    price_usd=Decimal("36.00"),
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    sales_count=40,
+                    from_xbox_code_facet=True,
+                )
+            ],
+        ),
+        # No verified 25-digit competitor (account only) -> near miss reason
+        DiscoveredCandidateCluster(
+            cluster_key="no comp::standard",
+            canonical_title="Account Only Title",
+            edition="Standard",
+            xbox_game=XboxGameData(
+                product_id="9NNOCOMP0003",
+                title="Account Only Title",
+                edition="Standard",
+                us_list_price_usd=Decimal("20.00"),
+                is_on_sale=False,
+                is_giftable=True,
+            ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=940003,
+                    title="Account Only Title общий аккаунт Xbox",
+                    price_usd=Decimal("4.00"),
+                    seller_id=999000,
+                    seller_name="AccSeller",
+                    sales_count=5,
+                    from_xbox_code_facet=True,
+                )
+            ],
+        ),
+    ]
+
+    mock_disc_modes = MagicMock(spec=PlatiFirstDiscovery)
+    mock_disc_modes.discover_candidates = AsyncMock(
+        return_value=(rot_clusters, DiscoveryStats(clusters_formed=3))
+    )
+
+    def rev_handler(request: httpx.Request) -> httpx.Response:
+        if "api.digiseller.ru/api/reviews" in str(request.url):
+            return httpx.Response(200, json={"retval": 0, "review": []})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(rev_handler)) as http:
+        eng_balanced = WinnerFinderEngine(http, discovery=mock_disc_modes, use_llm=False, mode="balanced")
+        async with db_setup() as session:
+            rep_bal = await eng_balanced.run(session, max_candidates=10, fetch_live_store=False, now=now_utc)
+
+        eng_rotation = WinnerFinderEngine(http, discovery=mock_disc_modes, use_llm=False, mode="rotation")
+        async with db_setup() as session:
+            rep_rot = await eng_rotation.run(session, max_candidates=10, fetch_live_store=False, now=now_utc)
+
+    assert len(rep_bal.winners) == 0
+    assert len(rep_bal.near_misses) == 3
+    reasons = {nm.xbox_product_id: nm.rejection_reason for nm in rep_bal.near_misses}
+    assert reasons["9NOVERBAL002"] == "cost > max_account_balance"
+    assert reasons["9NROTA000001"] == "profit $1.41 < $1.50"
+    assert reasons["9NNOCOMP0003"] == "no verified 25-digit competitor"
+
+    cli_txt = format_cli_report_summary(rep_bal)
+    assert "TOP-10 NEAR-MISS DIAGNOSTIC SUMMARY" in cli_txt
+    assert "cost > max_account_balance" in cli_txt
+    assert "profit $1.41 < $1.50" in cli_txt
+
+    assert len(rep_rot.winners) == 1
+    assert rep_rot.winners[0].xbox_game.product_id == "9NROTA000001"
+    assert rep_rot.winners[0].profit_tier == "tier_a_under_30"

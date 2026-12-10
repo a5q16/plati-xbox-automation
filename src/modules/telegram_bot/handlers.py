@@ -18,7 +18,7 @@ Part 1 implements operational admin commands:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import inspect
 import json
@@ -44,7 +44,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
 from src.core.crypto import encrypt, get_encryption_key
-from src.core.pricing import calculate_min_sell_price, calculate_net_profit
+from src.core.pricing import (
+    calculate_min_sell_price,
+    calculate_net_profit,
+    select_best_ms_account,
+)
 from src.core.schemas import CompetitorListing, XboxGameData
 from src.db.models import (
     DigisellerListing,
@@ -88,7 +92,10 @@ from src.modules.market_scanner.scanner_service import (
     ScanProgress,
     ScannerService,
     acquire_scan_lease,
+    clear_listing_pause_reason,
     compute_effective_funding_rate,
+    listing_pause_reason_key,
+    parse_listing_pause_reason,
     release_scan_lease,
     resolve_listing_cost_and_rate,
     score_deal,
@@ -287,26 +294,43 @@ def format_status_banner(dry_run: bool, panic_stop: bool) -> str:
     )
 
 
-async def send_long_message(message: Message, text: str, max_len: int = 3800) -> None:
+async def send_long_message(
+    message: Message,
+    text: str,
+    max_len: int = 3800,
+    *,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
     """Send text, splitting on line boundaries if it exceeds Telegram's limit."""
     if len(text) <= max_len:
-        await message.answer(text)
+        if reply_markup is not None:
+            await message.answer(text, reply_markup=reply_markup)
+        else:
+            await message.answer(text)
         return
 
     lines = text.splitlines()
+    chunks: list[str] = []
     chunk: list[str] = []
     chunk_len = 0
     for line in lines:
         added_len = len(line) + (1 if chunk else 0)
         if chunk and chunk_len + added_len > max_len:
-            await message.answer("\n".join(chunk))
+            chunks.append("\n".join(chunk))
             chunk = [line]
             chunk_len = len(line)
         else:
             chunk.append(line)
             chunk_len += added_len
     if chunk:
-        await message.answer("\n".join(chunk))
+        chunks.append("\n".join(chunk))
+
+    for idx, chunk_text in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        if is_last and reply_markup is not None:
+            await message.answer(chunk_text, reply_markup=reply_markup)
+        else:
+            await message.answer(chunk_text)
 
 
 # ------------------------------------------------------------------ #
@@ -592,7 +616,8 @@ async def cmd_start_or_help(
         f"• /retire_acc <account_id> — Retire/disable an MS account manually | إيقاف وتقاعد الحساب\n"
         f"• /scan [refresh] — Run immediate market scan (add 'refresh' to re-fetch Xbox Store) | فحص السوق الآن\n"
         f"• /check <game title> — Instant check 1 game on Xbox US vs Plati.market | فحص لعبة محددة الآن\n"
-        f"• /listings — Show active listings, stop-loss floors & net profits | العروض النشطة\n"
+        f"• /listings — Show active & paused listings, stop-loss floors & net profits | العروض النشطة والمتوقفة\n"
+        f"• /unpause <pid> — Verify live Xbox US price, balance & breakeven and re-enable a listing | إعادة تفعيل عرض\n"
         f"• /set_floor <id> <price|auto> — Set custom stop-loss floor USD (or 'auto') | تعيين حد السعر الأدنى\n"
         f"• /set_stock <id> <qty> <unit_cost_usd> [on_demand] — Set stocked key lot & unit cost | تعيين مخزون المفاتيح\n"
         f"• /pin_comp <pid> <comp_id...|clear> — Pin trusted competitors | تثبيت المنافسين الموثوقين\n"
@@ -2419,7 +2444,7 @@ async def cmd_listings(
     message: Message,
     session_factory: Optional[SessionFactory] = None,
 ) -> None:
-    """/listings: show active Digiseller listings with current price, hard floor, net profit & status."""
+    """/listings: show active & paused Digiseller listings with current price, hard floor, net profit & status."""
     sf = _resolve_session_factory(session_factory)
     async with sf() as session:
         default_rate = Decimal(str(await get_default_funding_rate(session)))
@@ -2439,30 +2464,36 @@ async def cmd_listings(
                 .order_by(DigisellerListing.id.asc())
             )
         ).all()
-        inactive_count = (
-            await session.scalar(
-                select(func.count(DigisellerListing.id)).where(
-                    DigisellerListing.is_active.is_(False)
-                )
+        inactive_rows = (
+            await session.execute(
+                select(DigisellerListing, XboxGame)
+                .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .where(DigisellerListing.is_active.is_(False))
+                .order_by(DigisellerListing.id.asc())
             )
-            or 0
-        )
+        ).all()
+        inactive_count = len(inactive_rows)
         custom_floors: dict[int, Decimal] = {}
         paused_repricer_pids: set[int] = set()
-        if active_rows:
-            floor_keys = [
-                listing_floor_key(listing.digiseller_product_id)
-                for listing, _, _ in active_rows
-            ]
-            pause_keys = [
-                reprice_paused_key(listing.digiseller_product_id)
-                for listing, _, _ in active_rows
-            ]
+        pause_reasons_by_pid: dict[int, str] = {}
+
+        floor_keys = [
+            listing_floor_key(listing.digiseller_product_id)
+            for listing, _, _ in active_rows
+        ]
+        pause_keys = [
+            reprice_paused_key(listing.digiseller_product_id)
+            for listing, _, _ in active_rows
+        ]
+        reason_keys = [
+            listing_pause_reason_key(listing.digiseller_product_id)
+            for listing, _ in inactive_rows
+        ]
+        all_setting_keys = [*floor_keys, *pause_keys, *reason_keys]
+        if all_setting_keys:
             setting_rows = (
                 await session.scalars(
-                    select(SystemSetting).where(
-                        SystemSetting.key.in_([*floor_keys, *pause_keys])
-                    )
+                    select(SystemSetting).where(SystemSetting.key.in_(all_setting_keys))
                 )
             ).all()
             for row in setting_rows:
@@ -2476,19 +2507,31 @@ async def cmd_listings(
                     raw_pid = row.key[len(REPRICE_PAUSED_PREFIX) :]
                     if raw_pid.isdigit() and is_reprice_paused_value(row.value):
                         paused_repricer_pids.add(int(raw_pid))
+                elif row.key.startswith("LISTING_PAUSE_REASON:"):
+                    raw_pid = row.key[len("LISTING_PAUSE_REASON:") :]
+                    if raw_pid.isdigit():
+                        parsed_meta = parse_listing_pause_reason(row.value)
+                        if parsed_meta and parsed_meta.get("reason"):
+                            pause_reasons_by_pid[int(raw_pid)] = str(parsed_meta["reason"])
 
-    if not active_rows:
+    if not active_rows and not inactive_rows:
         await message.answer(
-            f"📭 No active Digiseller listings found (paused/inactive: {inactive_count}).\n"
+            "📭 No active Digiseller listings found (paused/inactive: 0).\n"
             "لا توجد عروض نشطة حالياً."
         )
         return
 
     min_profit = settings.min_net_profit_decimal
     total_fee = settings.total_fee_decimal
-    lines = [
-        f"🛒 Active Plati Listings ({len(active_rows)}, paused: {inactive_count}) | العروض النشطة:\n"
-    ]
+    lines: list[str] = []
+    if active_rows:
+        lines.append(
+            f"🛒 Active Plati Listings ({len(active_rows)}, paused: {inactive_count}) | العروض النشطة:\n"
+        )
+    else:
+        lines.append(
+            f"📭 No active Digiseller listings found (paused/inactive: {inactive_count}).\n"
+        )
 
     for listing, game, lot in active_rows:
         xbox_cost, eff_rate, is_stocked = resolve_listing_cost_and_rate(
@@ -2559,7 +2602,31 @@ async def cmd_listings(
             f"  🔗 https://plati.market/itm/{listing.digiseller_product_id}"
         )
 
-    await send_long_message(message, "\n".join(lines))
+    paused_markup: Optional[InlineKeyboardMarkup] = None
+    if inactive_rows:
+        lines.append(f"\n⏸️ Paused Listings ({len(inactive_rows)}) | العروض المتوقفة:")
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        single_paused = len(inactive_rows) == 1
+        for listing, game in inactive_rows:
+            digi_pid = int(listing.digiseller_product_id)
+            reason_str = pause_reasons_by_pid.get(digi_pid, "manual / unknown")
+            lines.append(
+                f"• #{digi_pid} | {game.title} ({game.product_id}) — Reason: {reason_str}"
+            )
+            btn_text = (
+                "▶️ إعادة تفعيل" if single_paused else f"▶️ إعادة تفعيل (#{digi_pid})"
+            )
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=btn_text,
+                        callback_data=f"unpause_listing:{digi_pid}",
+                    )
+                ]
+            )
+        paused_markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+    await send_long_message(message, "\n".join(lines), reply_markup=paused_markup)
 
 
 def _parse_set_floor_args(raw_args: str) -> tuple[int, Optional[Decimal]]:
@@ -4340,6 +4407,7 @@ async def cmd_ignore_partner(
             if row.is_active:
                 row.is_active = False
                 deactivated.append(int(row.digiseller_product_id))
+            await clear_listing_pause_reason(session, int(row.digiseller_product_id))
         await session.flush()
 
     lines = [
@@ -5320,11 +5388,355 @@ async def cb_pause_listing(
         )
         if listing is not None:
             listing.is_active = False
+            await clear_listing_pause_reason(session, digi_pid)
 
     await _answer_cb(f"Paused #{digi_pid}")
     await _reply_pause(
         f"⏸️ Listing #{digi_pid} ({xbox_pid}) paused successfully.\n"
         f"تم إيقاف الإعلان #{digi_pid} مؤقتاً."
+    )
+
+
+def _is_synthetic_xbox_product_id(xbox_product_id: str) -> bool:
+    pid = (xbox_product_id or "").strip().upper()
+    return pid.startswith("MANUAL") or (len(pid) == 12 and pid.startswith("M") and pid[1:].isdigit())
+
+
+async def _unpause_listing_core(
+    digi_pid: int,
+    *,
+    session_factory: SessionFactory,
+    digiseller_client: Optional[DigisellerClient] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """
+    Re-fetch live Xbox US price, verify active MSAccount coverage and mathematical
+    breakeven safety via ``src/core/pricing.py``, call ``set_product_active(pid, True)``
+    (respecting ``DRY_RUN``), mark ``listing.is_active = True``, and clear
+    ``LISTING_PAUSE_REASON:{pid}``.
+    """
+    now_utc = datetime.now(tz=timezone.utc)
+    async with session_factory() as session:
+        if await is_panic_stopped(session):
+            return (
+                False,
+                "⛔ PANIC_STOP is active — cannot unpause listing. Run /resume first.\n"
+                "الإيقاف الطارئ مفعل — شغّل /resume أولاً.",
+            )
+        row = (
+            await session.execute(
+                select(DigisellerListing, XboxGame, InventoryLot)
+                .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .outerjoin(
+                    InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+                )
+                .where(DigisellerListing.digiseller_product_id == digi_pid)
+            )
+        ).first()
+        if row is None:
+            return (
+                False,
+                f"❌ Listing #{digi_pid} is not tracked in DigisellerListing.\n"
+                "Run /auto_sync or /link first.",
+            )
+        listing, game, _ = row
+        if listing.is_active:
+            await clear_listing_pause_reason(session, digi_pid)
+            return (
+                True,
+                f"ℹ️ Listing #{digi_pid} ({game.title}) is already active.\n"
+                f"الإعلان #{digi_pid} نشط بالفعل.",
+            )
+        xbox_pid = game.product_id
+        is_stocked = (
+            (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
+            .strip()
+            .lower()
+            == "stocked"
+        )
+
+    live_game: Optional[XboxGameData] = None
+    if not is_stocked and not _is_synthetic_xbox_product_id(xbox_pid):
+        owns_http = xbox_catalog is None and http_client is None
+        active_http = (
+            httpx.AsyncClient(timeout=12.0, follow_redirects=True)
+            if owns_http
+            else http_client
+        )
+        try:
+            xclient = (
+                xbox_catalog
+                if xbox_catalog is not None
+                else XboxCatalogClient(active_http, max_retries=1, timeout_s=8.0)  # type: ignore[arg-type]
+            )
+            live_game = await xclient.fetch_product_metadata_relaxed(xbox_pid)
+        except Exception as exc:
+            logger.warning(
+                "/unpause Xbox lookup failed for #{} ({}): {}",
+                digi_pid,
+                xbox_pid,
+                exc,
+            )
+            return (
+                False,
+                f"❌ Failed fetching live Xbox US price for #{digi_pid} ({xbox_pid}): {exc}",
+            )
+        finally:
+            if owns_http and active_http is not None:
+                await active_http.aclose()
+
+        if live_game is None:
+            return (
+                False,
+                f"❌ Could not find live Xbox US Store product {xbox_pid} for listing #{digi_pid}; keeping paused for safety.",
+            )
+
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                select(DigisellerListing, XboxGame, InventoryLot)
+                .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .outerjoin(
+                    InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+                )
+                .where(DigisellerListing.digiseller_product_id == digi_pid)
+            )
+        ).first()
+        if row is None:
+            return False, f"❌ Listing #{digi_pid} not found."
+        listing, game, lot = row
+
+        if live_game is not None:
+            game.title = live_game.title
+            game.edition = live_game.edition
+            game.us_list_price_usd = float(live_game.us_list_price_usd)
+            game.us_sale_price_usd = (
+                float(live_game.us_sale_price_usd)
+                if live_game.us_sale_price_usd is not None
+                else None
+            )
+            game.is_on_sale = bool(live_game.is_on_sale)
+            game.sale_end_at = (
+                live_game.sale_end_at.replace(tzinfo=timezone.utc)
+                if live_game.sale_end_at is not None and live_game.sale_end_at.tzinfo is None
+                else live_game.sale_end_at
+            )
+            if live_game.cover_image_url:
+                game.cover_image_url = live_game.cover_image_url
+            game.last_checked_at = now_utc
+            await session.flush()
+
+        default_rate = Decimal(str(await get_default_funding_rate(session)))
+        accounts = (
+            await session.scalars(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).all()
+
+        xbox_cost, eff_rate, is_stocked = resolve_listing_cost_and_rate(
+            listing,
+            game,
+            accounts,
+            inventory_lot=lot,
+            now=now_utc,
+            default_rate=default_rate,
+        )
+        if xbox_cost <= Decimal("0.00"):
+            return (
+                False,
+                f"❌ Cannot unpause #{digi_pid} ({game.title}): invalid Xbox US cost (${xbox_cost:.2f}).",
+            )
+
+        if not is_stocked:
+            eligible_acc = select_best_ms_account(
+                accounts,
+                required_amount_usd=xbox_cost,
+                max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+                max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+                max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+            )
+            if eligible_acc is None:
+                return (
+                    False,
+                    f"❌ Cannot unpause #{digi_pid} ({game.title}): no active eligible MS account can cover "
+                    f"live Xbox US cost ${xbox_cost:.2f} (check balance / 24h & 14d gift quotas).",
+                )
+
+        sell_price = Decimal(str(listing.current_price_usd)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        total_fee = settings.total_fee_decimal
+        min_profit = settings.min_net_profit_decimal
+        breakeven_floor = calculate_breakeven_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            total_fee_pct=total_fee,
+        )
+        target_floor = calculate_min_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            min_profit_usd=min_profit,
+            total_fee_pct=total_fee,
+        )
+        net_profit = calculate_net_profit(
+            sell_price_usd=sell_price,
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            total_fee_pct=total_fee,
+        )
+        if sell_price < breakeven_floor:
+            return (
+                False,
+                f"❌ Cannot unpause #{digi_pid} ({game.title}): listing price ${sell_price:.2f} is below "
+                f"mathematical breakeven ${breakeven_floor:.2f}!\n"
+                f"• Live Xbox US Cost: ${xbox_cost:.2f} (rate={format_rate(float(eff_rate))})\n"
+                f"• Target Floor (${min_profit:.2f} profit): ${target_floor:.2f}\n"
+                f"• Current Net Profit: ${net_profit:.2f}",
+            )
+
+        game_title = game.title
+        game_sale_end = game.sale_end_at
+        game_is_on_sale = bool(game.is_on_sale)
+
+    try:
+        async with _resolve_digiseller_client(digiseller_client, session_factory) as client:
+            await client.set_product_active(digi_pid, True)
+    except Exception as exc:
+        logger.error("Failed enabling Digiseller listing #{}: {}", digi_pid, exc)
+        return False, f"❌ Failed enabling listing #{digi_pid} on Digiseller: {exc}"
+
+    async with session_factory() as session:
+        listing_upd = await session.scalar(
+            select(DigisellerListing)
+            .where(DigisellerListing.digiseller_product_id == digi_pid)
+            .with_for_update()
+        )
+        if listing_upd is not None:
+            listing_upd.is_active = True
+        await clear_listing_pause_reason(session, digi_pid)
+
+    dry_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
+    profit_sign = "+" if net_profit >= Decimal("0.00") else ""
+    lines = [
+        f"▶️ Listing Re-Activated{dry_tag} | تم إعادة تفعيل الإعلان\n",
+        f"• Digiseller Product ID: #{digi_pid}",
+        f"• Game: {game_title} ({xbox_pid})",
+        f"• Live Xbox US Cost: ${xbox_cost:.2f} (rate={format_rate(float(eff_rate))})",
+        f"• Listing Price: ${sell_price:.2f}",
+        f"• Breakeven Floor: ${breakeven_floor:.2f} | Target Floor (${min_profit:.2f}): ${target_floor:.2f}",
+        f"• Expected Net Profit: {profit_sign}${net_profit:.2f}",
+    ]
+    if game_is_on_sale and game_sale_end is not None:
+        end_utc = (
+            game_sale_end.replace(tzinfo=timezone.utc)
+            if game_sale_end.tzinfo is None
+            else game_sale_end.astimezone(timezone.utc)
+        )
+        lines.append(f"• Xbox Sale Ends: {end_utc.strftime('%Y-%m-%d %H:%M UTC')}")
+        if end_utc <= now_utc + timedelta(hours=settings.SALE_EXPIRY_SHUTOFF_HOURS):
+            lines.append(
+                f"⚠️ Note: Xbox sale ends within {settings.SALE_EXPIRY_SHUTOFF_HOURS}h shutoff window."
+            )
+    if net_profit < min_profit:
+        lines.append(
+            f"⚠️ Note: Net profit ${net_profit:.2f} is above breakeven but below MIN_NET_PROFIT_USD (${min_profit:.2f})."
+        )
+    return True, "\n".join(lines)
+
+
+async def cmd_unpause(
+    message: Message,
+    command: Optional[CommandObject] = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """/unpause <digiseller_pid>: verify live Xbox US price, MS balance & breakeven and reactivate."""
+    raw_args = _extract_command_args(message, command)
+    cleaned = raw_args.strip().lstrip("#")
+    if not cleaned.isdigit() or int(cleaned) <= 0:
+        await message.answer(
+            "Usage: /unpause <digiseller_pid>\n"
+            "Example: /unpause 6496210\n"
+            "الاستخدام: /unpause <رقم_الإعلان>"
+        )
+        return
+
+    sf = _resolve_session_factory(session_factory)
+    _, reply_text = await _unpause_listing_core(
+        int(cleaned),
+        session_factory=sf,
+        digiseller_client=digiseller_client,
+        xbox_catalog=xbox_catalog,
+        http_client=http_client,
+    )
+    await message.answer(reply_text)
+
+
+async def cb_unpause_listing(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    xbox_catalog: Optional[XboxCatalogClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """Handle [▶️ إعادة تفعيل] (unpause_listing:{pid}) inline callback from /listings."""
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot)
+    raw = (
+        (callback.data or "").split(":", 1)[1].strip()
+        if callback.data and ":" in callback.data
+        else ""
+    )
+    if not raw.isdigit() or int(raw) <= 0:
+        await _answer_callback_safe(callback, bot_obj, "Invalid product ID.", show_alert=True)
+        return
+
+    digi_pid = int(raw)
+    sf = _resolve_session_factory(session_factory)
+    ok, reply_text = await _unpause_listing_core(
+        digi_pid,
+        session_factory=sf,
+        digiseller_client=digiseller_client,
+        xbox_catalog=xbox_catalog,
+        http_client=http_client,
+    )
+
+    if (
+        ok
+        and target_msg is not None
+        and getattr(target_msg, "reply_markup", None) is not None
+        and hasattr(target_msg, "edit_reply_markup")
+        and getattr(target_msg, "bot", None) is not None
+    ):
+        target_cb = f"unpause_listing:{digi_pid}"
+        kept_rows = [
+            [btn for btn in row if btn.callback_data != target_cb]
+            for row in target_msg.reply_markup.inline_keyboard
+        ]
+        kept_rows = [row for row in kept_rows if row]
+        try:
+            await target_msg.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kept_rows)
+                if kept_rows
+                else None
+            )
+        except Exception:
+            pass
+
+    await _answer_callback_safe(
+        callback,
+        bot_obj,
+        f"Re-activated #{digi_pid}" if ok else f"Cannot unpause #{digi_pid}",
+        show_alert=not ok,
+    )
+    await _send_wizard_message(
+        target_msg,
+        reply_text,
+        bot=bot_obj,
+        chat_id=target_chat,
     )
 
 
@@ -5872,6 +6284,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_scan, Command("scan"))
     router.message.register(cmd_check, Command("check"))
     router.message.register(cmd_listings, Command("listings"))
+    router.message.register(cmd_unpause, Command("unpause"))
     router.message.register(cmd_set_floor, Command("set_floor"))
     router.message.register(cmd_set_stock, Command("set_stock"))
     router.message.register(cmd_pin_comp, Command("pin_comp"))
@@ -5918,6 +6331,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     )
     router.callback_query.register(cb_add_acc_skip, F.data.startswith("add_acc_skip:"))
     router.callback_query.register(cb_pause_listing, F.data.startswith("pause_listing:"))
+    router.callback_query.register(cb_unpause_listing, F.data.startswith("unpause_listing:"))
     router.callback_query.register(cb_reprice_exclude, F.data.startswith("reprice_exclude:"))
     router.callback_query.register(cb_reprice_pin, F.data.startswith("reprice_pin:"))
     router.callback_query.register(cb_autosync_track, F.data.startswith("autosync_track:"))

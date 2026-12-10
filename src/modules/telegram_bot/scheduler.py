@@ -41,7 +41,11 @@ from src.modules.digiseller_client.client import (
 )
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepriceRunResult, RepricerService
-from src.modules.market_scanner.scanner_service import ScanResult, ScannerService
+from src.modules.market_scanner.scanner_service import (
+    ScanResult,
+    ScannerService,
+    save_listing_pause_reason,
+)
 from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
 from src.modules.telegram_bot._helpers import (
     SessionFactory,
@@ -606,6 +610,13 @@ class BotScheduler:
                         )
                         if listing is not None:
                             listing.is_active = False
+                            await save_listing_pause_reason(
+                                session,
+                                digi_pid,
+                                reason="low_balance",
+                                xbox_product_id=xbox_pid,
+                                paused_at=now_utc,
+                            )
 
                     paused_pids.append(digi_pid)
                     mode_note = (

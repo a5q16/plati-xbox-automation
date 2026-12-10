@@ -31,6 +31,16 @@ from src.modules.market_scanner._http import RateLimitedHttpClient
 
 XBOX_BROWSE_URL = "https://www.xbox.com/en-US/games/browse"
 EMERALD_BROWSE_URL = "https://emerald.xboxservices.com/xboxcomfd/browse"
+RECO_COLLECTION_URL = (
+    "https://reco-public.rec.mp.microsoft.com/channels/Reco/V8.0/Lists/Computed/{collection}"
+)
+EXPANDED_CATALOG_COLLECTIONS: tuple[str, ...] = (
+    "Deal",
+    "TopPaid",
+    "New",
+    "ComingSoon",
+    "MostPlayed",
+)
 DISPLAYCATALOG_URL = "https://displaycatalog.mp.microsoft.com/v7.0/products"
 DISPLAYCATALOG_AUTOSUGGEST_URL = (
     "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest"
@@ -131,6 +141,26 @@ _BROWSE_LIST_PARAMS: dict[str, dict[str, str]] = {
     "TopPaid": {
         "PlayWith": "XboxSeriesX|S,XboxOne",
         "orderby": "MostPopular desc",
+    },
+    "New": {
+        "Price": "10To20,20To40,40To60,60To",
+        "PlayWith": "XboxSeriesX|S,XboxOne",
+        "orderby": "ReleaseDate desc",
+    },
+    "ComingSoon": {
+        "Price": "10To20,20To40,40To60,60To",
+        "PlayWith": "XboxSeriesX|S,XboxOne",
+        "orderby": "WishlistCountTotal desc",
+    },
+    "MostPlayed": {
+        "Price": "10To20,20To40,40To60,60To",
+        "PlayWith": "XboxSeriesX|S,XboxOne",
+        "orderby": "MostPopular desc",
+    },
+    "BestRated": {
+        "Price": "10To20,20To40,40To60,60To",
+        "PlayWith": "XboxSeriesX|S,XboxOne",
+        "orderby": "WishlistCountTotal desc",
     },
 }
 
@@ -488,6 +518,41 @@ def _clean_autosuggest_query(title: str) -> str:
     return cleaned or re.sub(r"\s+", " ", title).strip()
 
 
+def _extract_reco_public_ids(payload: Any) -> list[str]:
+    """Extract unique 12-char ProductIds from a Microsoft Reco V8.0 JSON response."""
+    if not isinstance(payload, dict):
+        return []
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    for key in ("Items", "Products"):
+        items = payload.get(key)
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if isinstance(entry, dict):
+                pid = str(
+                    entry.get("Id")
+                    or entry.get("ProductId")
+                    or entry.get("productId")
+                    or ""
+                ).strip().upper()
+            else:
+                pid = str(entry).strip().upper()
+            if _MS_PRODUCT_ID_RE.fullmatch(pid) and pid not in seen:
+                seen.add(pid)
+                collected.append(pid)
+
+    big_ids = payload.get("BigIds")
+    if isinstance(big_ids, list):
+        for raw_pid in big_ids:
+            pid = str(raw_pid).strip().upper()
+            if _MS_PRODUCT_ID_RE.fullmatch(pid) and pid not in seen:
+                seen.add(pid)
+                collected.append(pid)
+    return collected
+
+
 def _extract_autosuggest_product_ids(payload: Any) -> list[str]:
     """Extract unique 12-char ProductIds from a DisplayCatalog autosuggest JSON payload."""
     if not isinstance(payload, dict):
@@ -833,6 +898,122 @@ class XboxCatalogClient:
             deals_only=deals_only,
         )
         return games
+
+    async def _fetch_reco_public_ids(
+        self,
+        collection: str,
+        *,
+        max_items: int = 100,
+    ) -> list[str]:
+        """Query ``reco-public.rec.mp.microsoft.com`` collection, returning [] on DNS/HTTP failure."""
+        url = RECO_COLLECTION_URL.format(collection=collection)
+        try:
+            resp = await self._http.get(
+                url,
+                params={
+                    "Market": "us",
+                    "Language": "en",
+                    "ItemTypes": "Game",
+                    "deviceFamily": "Windows.Xbox",
+                    "count": max(1, int(max_items)),
+                    "skipitems": 0,
+                },
+                headers={"Accept": "application/json"},
+                timeout_s=4.0,
+                max_retries=0,
+            )
+            return _extract_reco_public_ids(resp.json())[: max(1, int(max_items))]
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug(
+                "reco-public collection {col} unavailable ({err}); will fall back to Xbox Browse.",
+                col=collection,
+                err=exc,
+            )
+            return []
+
+    async def fetch_expanded_catalog(
+        self,
+        *,
+        collections: Sequence[str] = EXPANDED_CATALOG_COLLECTIONS,
+        max_items_per_collection: int = 100,
+        max_items: Optional[int] = None,
+        min_price_usd: Decimal | float | str = Decimal("9.99"),
+    ) -> list[XboxGameData]:
+        """
+        Query Xbox US ``Deal``, ``TopPaid``, ``New``, ``ComingSoon``, and ``MostPlayed``
+        collections (trying ``reco-public.rec.mp.microsoft.com`` first and falling back
+        to ``Xbox Browse + Emerald``), deduplicate, hydrate via DisplayCatalog v7.0,
+        and filter to giftable SKUs >= ``min_price_usd`` (default ``$9.99``).
+        """
+        per_col = max(1, int(max_items_per_collection))
+        min_price = Decimal(str(min_price_usd))
+        effective_timeout = (
+            min(self._http._timeout_s, 8.0) if self._http._timeout_s > 0 else 8.0
+        )
+        effective_retries = min(self._http._max_retries, 1)
+
+        async def _collect_one(col: str) -> list[str]:
+            ids = await self._fetch_reco_public_ids(col, max_items=per_col)
+            if ids:
+                return ids
+            try:
+                return await self.fetch_reco_product_ids(
+                    col,
+                    max_items=per_col,
+                    max_pages=2,
+                    timeout_s=effective_timeout,
+                    max_retries=effective_retries,
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.debug("Expanded catalog fallback failed for {}: {}", col, exc)
+                return []
+
+        per_col_ids = await asyncio.gather(*(_collect_one(col) for col in collections))
+        combined_ids: list[str] = []
+        seen_ids: set[str] = set()
+        max_batch_len = max((len(b) for b in per_col_ids), default=0)
+        for idx in range(max_batch_len):
+            for batch in per_col_ids:
+                if idx >= len(batch):
+                    continue
+                clean_pid = batch[idx].strip().upper()
+                if clean_pid and clean_pid not in seen_ids:
+                    seen_ids.add(clean_pid)
+                    combined_ids.append(clean_pid)
+        if max_items is not None:
+            combined_ids = combined_ids[: max(1, int(max_items))]
+
+        if not combined_ids:
+            return []
+
+        hydrated = await self.fetch_products_by_ids(
+            combined_ids,
+            timeout_s=effective_timeout,
+            max_retries=effective_retries,
+        )
+        filtered: list[XboxGameData] = []
+        seen_games: set[str] = set()
+        for game in hydrated:
+            if game.product_id in seen_games or not game.is_giftable:
+                continue
+            effective_price = (
+                game.us_sale_price_usd
+                if game.is_on_sale and game.us_sale_price_usd is not None
+                else game.us_list_price_usd
+            )
+            if effective_price < min_price:
+                continue
+            seen_games.add(game.product_id)
+            filtered.append(game)
+
+        logger.info(
+            "Expanded Xbox catalog: {count} giftable >=${min_p} games from {total} unique IDs across {cols}",
+            count=len(filtered),
+            min_p=f"{min_price:.2f}",
+            total=len(combined_ids),
+            cols=list(collections),
+        )
+        return filtered
 
     async def _fetch_autosuggest_ids(self, query_text: str) -> list[str]:
         if not query_text.strip():

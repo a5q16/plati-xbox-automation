@@ -22,6 +22,7 @@ import asyncio
 from contextlib import AbstractAsyncContextManager
 import contextvars
 import inspect
+import json
 import math
 import time
 from dataclasses import dataclass, field
@@ -36,7 +37,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
-from src.core.pricing import calculate_net_profit
+from src.core.pricing import (
+    calculate_min_sell_price,
+    calculate_net_profit,
+    select_best_ms_account,
+)
 from src.core.schemas import (
     CompetitorListing,
     DealScore,
@@ -68,6 +73,12 @@ _UNDERCUT_STEP_USD = Decimal("0.10")
 SCAN_LOCK_KEY = "SCAN_LOCK_UNTIL"
 SCAN_LOCK_BUSY_MESSAGE = "⏳ فحص السوق قيد التشغيل حالياً، حاول بعد دقيقة..."
 CATALOG_REFRESHED_AT_KEY = "XBOX_CATALOG_REFRESHED_AT"
+LISTING_PAUSE_REASON_PREFIX = "LISTING_PAUSE_REASON:"
+LAST_REACTIVATION_CHECK_KEY = "LAST_REACTIVATION_CHECK"
+AUTO_REACTIVATE_REASONS = frozenset({"sale_expiring_soon", "sale_expired", "low_balance"})
+REACTIVATION_CHECK_INTERVAL_MINUTES = 30
+REACTIVATION_MIN_RUNWAY_HOURS = 6
+REACTIVATION_MIN_NET_PROFIT_USD = Decimal("1.50")
 DEFAULT_SCAN_LEASE_SECONDS = 90
 DEFAULT_SCAN_TIMEOUT_SECONDS = 40.0
 DEFAULT_CATALOG_CACHE_HOURS = 6
@@ -657,6 +668,332 @@ async def check_expiry_and_profit_guard(
         )
 
     return alerts
+
+
+def listing_pause_reason_key(digiseller_product_id: int) -> str:
+    """Return the SystemSetting key persisting an automatic pause reason."""
+    return f"{LISTING_PAUSE_REASON_PREFIX}{int(digiseller_product_id)}"
+
+
+def normalize_auto_pause_reason(raw_reason: str) -> str:
+    """Map alert reasons onto canonical LISTING_PAUSE_REASON values."""
+    cleaned = (raw_reason or "").strip().lower()
+    if cleaned in ("sale_expiring_soon", "sale_expired", "low_balance", "negative_margin"):
+        return cleaned
+    if cleaned == "profit_below_minimum":
+        return "negative_margin"
+    return cleaned or "negative_margin"
+
+
+def parse_listing_pause_reason(raw_value: Optional[str]) -> Optional[dict[str, Any]]:
+    """Deserialize JSON stored under ``LISTING_PAUSE_REASON:{pid}``, or return None."""
+    if not raw_value or not isinstance(raw_value, str):
+        return None
+    try:
+        loaded = json.loads(raw_value)
+    except ValueError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+async def save_listing_pause_reason(
+    session: AsyncSession,
+    digiseller_product_id: int,
+    *,
+    reason: str,
+    xbox_product_id: str,
+    paused_at: Optional[datetime] = None,
+) -> SystemSetting:
+    """Persist automatic pause reason metadata so expired/low-balance listings can auto-reactivate."""
+    now_utc = _ensure_utc(paused_at) or datetime.now(tz=timezone.utc)
+    key = listing_pause_reason_key(digiseller_product_id)
+    payload = json.dumps(
+        {
+            "reason": normalize_auto_pause_reason(reason),
+            "paused_at": now_utc.isoformat(),
+            "xbox_product_id": str(xbox_product_id or "").strip().upper(),
+        },
+        separators=(",", ":"),
+    )
+    row = await session.get(SystemSetting, key)
+    if row is None:
+        row = SystemSetting(key=key, value=payload)
+        session.add(row)
+    else:
+        row.value = payload
+    await session.flush()
+    return row
+
+
+async def clear_listing_pause_reason(
+    session: AsyncSession,
+    digiseller_product_id: int,
+) -> bool:
+    """Delete any stored ``LISTING_PAUSE_REASON:{pid}`` entry. Returns True if removed."""
+    row = await session.get(SystemSetting, listing_pause_reason_key(digiseller_product_id))
+    if row is None:
+        return False
+    await session.delete(row)
+    await session.flush()
+    return True
+
+
+async def check_and_reactivate_paused_listings(
+    session: AsyncSession,
+    digiseller_client: Any,
+    xbox_client: XboxCatalogClient,
+    bot: Any = None,
+    *,
+    now: Optional[datetime] = None,
+    admin_id: Optional[int] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    Re-evaluate inactive ``on_demand`` listings paused automatically for
+    ``sale_expiring_soon``, ``sale_expired``, or ``low_balance`` (rate-limited
+    to once every 30 minutes via ``SystemSetting('LAST_REACTIVATION_CHECK')``).
+
+    Reactivates a listing ONLY when ALL 3 safety gates pass:
+      1. Sale Runway Gate: either not on a temporary sale (``is_on_sale=False``)
+         OR ``sale_end_at`` is strictly > 6 hours in the future.
+      2. Account Coverage Gate: at least one active eligible ``MSAccount`` covers
+         the live Xbox US price via ``select_best_ms_account``.
+      3. Profitability Gate: current listing price >= breakeven AND yields
+         ``net_profit >= $1.50`` via locked ``src/core/pricing.py``.
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    result: dict[str, Any] = {
+        "skipped_panic": False,
+        "skipped_rate_limited": False,
+        "checked_count": 0,
+        "reactivated_product_ids": [],
+        "skipped_reasons": {},
+        "errors": [],
+    }
+
+    if await is_panic_stopped(session):
+        result["skipped_panic"] = True
+        return result
+
+    if not force:
+        last_row = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
+        if last_row is not None and last_row.value.strip():
+            last_dt = _parse_scan_lock_until(last_row.value)
+            if (
+                last_dt is not None
+                and last_dt <= now_utc
+                and (now_utc - last_dt) < timedelta(minutes=REACTIVATION_CHECK_INTERVAL_MINUTES)
+            ):
+                result["skipped_rate_limited"] = True
+                return result
+
+    stamp_row = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
+    if stamp_row is None:
+        session.add(SystemSetting(key=LAST_REACTIVATION_CHECK_KEY, value=now_utc.isoformat()))
+    else:
+        stamp_row.value = now_utc.isoformat()
+    await session.flush()
+
+    inactive_rows = (
+        await session.execute(
+            select(DigisellerListing, XboxGame)
+            .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .where(DigisellerListing.is_active.is_(False))
+            .order_by(DigisellerListing.id.asc())
+        )
+    ).all()
+
+    on_demand_rows = [
+        (listing, game)
+        for listing, game in inactive_rows
+        if (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand").strip().lower()
+        == "on_demand"
+    ]
+    if not on_demand_rows:
+        return result
+
+    reason_keys = [listing_pause_reason_key(l.digiseller_product_id) for l, _ in on_demand_rows]
+    ignore_keys = [f"AUTO_SYNC_IGNORED:{l.digiseller_product_id}" for l, _ in on_demand_rows]
+    setting_rows = (
+        await session.scalars(
+            select(SystemSetting).where(
+                SystemSetting.key.in_([*reason_keys, *ignore_keys, "DEFAULT_FUNDING_RATE"])
+            )
+        )
+    ).all()
+    settings_by_key = {row.key: row for row in setting_rows}
+
+    default_rate = settings.default_funding_rate_decimal
+    rate_row = settings_by_key.get("DEFAULT_FUNDING_RATE")
+    if rate_row is not None and rate_row.value.strip():
+        try:
+            parsed_rate = float(rate_row.value.strip())
+            if math.isfinite(parsed_rate) and 0.0 < parsed_rate <= 1.0:
+                default_rate = Decimal(str(parsed_rate))
+        except ValueError:
+            pass
+
+    accounts = (
+        await session.scalars(
+            select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+        )
+    ).all()
+
+    target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
+    runway_cutoff = now_utc + timedelta(hours=REACTIVATION_MIN_RUNWAY_HOURS)
+
+    for listing, game in on_demand_rows:
+        digi_pid = int(listing.digiseller_product_id)
+        if f"AUTO_SYNC_IGNORED:{digi_pid}" in settings_by_key:
+            result["skipped_reasons"][digi_pid] = "auto_sync_ignored"
+            continue
+
+        reason_row = settings_by_key.get(listing_pause_reason_key(digi_pid))
+        pause_meta = parse_listing_pause_reason(reason_row.value) if reason_row is not None else None
+        if not pause_meta:
+            continue
+        pause_reason = str(pause_meta.get("reason") or "").strip().lower()
+        if pause_reason not in AUTO_REACTIVATE_REASONS:
+            result["skipped_reasons"][digi_pid] = f"ineligible_reason:{pause_reason}"
+            continue
+
+        result["checked_count"] += 1
+        target_xbox_id = str(
+            pause_meta.get("xbox_product_id") or listing.xbox_product_id or ""
+        ).strip().upper()
+        if not target_xbox_id:
+            result["skipped_reasons"][digi_pid] = "missing_xbox_product_id"
+            continue
+
+        try:
+            live_game = await xbox_client.fetch_product_metadata_relaxed(target_xbox_id)
+        except Exception as exc:
+            logger.warning(
+                "Auto-reactivation Xbox metadata fetch failed for #{} ({}): {}",
+                digi_pid,
+                target_xbox_id,
+                exc,
+            )
+            result["errors"].append(f"#{digi_pid}: {exc}")
+            result["skipped_reasons"][digi_pid] = "xbox_fetch_error"
+            continue
+
+        if live_game is None:
+            result["skipped_reasons"][digi_pid] = "xbox_not_found"
+            continue
+
+        # Update DB XboxGame with latest live US price & sale_end_at
+        game.title = live_game.title
+        game.edition = live_game.edition
+        game.us_list_price_usd = float(live_game.us_list_price_usd)
+        game.us_sale_price_usd = (
+            float(live_game.us_sale_price_usd)
+            if live_game.us_sale_price_usd is not None
+            else None
+        )
+        game.is_on_sale = bool(live_game.is_on_sale)
+        game.sale_end_at = _ensure_utc(live_game.sale_end_at)
+        if live_game.cover_image_url:
+            game.cover_image_url = live_game.cover_image_url
+        game.last_checked_at = now_utc
+        await session.flush()
+
+        live_cost = _round2(
+            live_game.us_sale_price_usd
+            if live_game.is_on_sale and live_game.us_sale_price_usd is not None
+            else live_game.us_list_price_usd
+        )
+        if live_cost <= Decimal("0.00"):
+            result["skipped_reasons"][digi_pid] = "invalid_live_cost"
+            continue
+
+        # Gate 1: Sale Runway Gate (> 6 hours if on temporary sale, or not on temporary sale)
+        sale_end_utc = _ensure_utc(live_game.sale_end_at)
+        if live_game.is_on_sale:
+            if sale_end_utc is None or sale_end_utc <= runway_cutoff:
+                result["skipped_reasons"][digi_pid] = "sale_runway_under_6h"
+                continue
+
+        # Gate 2: Account Coverage Gate
+        eligible_acc = select_best_ms_account(
+            accounts,
+            required_amount_usd=live_cost,
+            max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+            max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+            max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+        )
+        if eligible_acc is None:
+            result["skipped_reasons"][digi_pid] = "no_account_coverage"
+            continue
+
+        # Gate 3: Profitability Gate via locked src/core/pricing.py
+        eff_rate = compute_effective_funding_rate(
+            accounts,
+            live_cost,
+            now=now_utc,
+            default_rate=default_rate,
+        )
+        sell_price = _round2(Decimal(str(listing.current_price_usd)))
+        breakeven_price = calculate_min_sell_price(
+            xbox_us_price_usd=live_cost,
+            funding_rate=eff_rate,
+            min_profit_usd=Decimal("0.00"),
+            total_fee_pct=settings.total_fee_decimal,
+        )
+        net_profit = calculate_net_profit(
+            sell_price_usd=sell_price,
+            xbox_us_price_usd=live_cost,
+            funding_rate=eff_rate,
+            total_fee_pct=settings.total_fee_decimal,
+        )
+        if sell_price < breakeven_price or net_profit < REACTIVATION_MIN_NET_PROFIT_USD:
+            result["skipped_reasons"][digi_pid] = (
+                f"profit_below_min (${net_profit:.2f} < ${REACTIVATION_MIN_NET_PROFIT_USD:.2f})"
+            )
+            continue
+
+        # All 3 safety gates passed -> re-enable listing on Digiseller & DB
+        try:
+            await digiseller_client.set_product_active(digi_pid, True)
+        except Exception as exc:
+            logger.error(
+                "Auto-reactivation failed calling set_product_active({}, True): {}",
+                digi_pid,
+                exc,
+            )
+            result["errors"].append(f"#{digi_pid}: {exc}")
+            result["skipped_reasons"][digi_pid] = "digiseller_enable_failed"
+            continue
+
+        listing.is_active = True
+        if reason_row is not None:
+            await session.delete(reason_row)
+        await session.flush()
+        result["reactivated_product_ids"].append(digi_pid)
+
+        if live_game.is_on_sale and sale_end_utc is not None:
+            window_str = f"Xbox sale renewed until {sale_end_utc.strftime('%Y-%m-%d %H:%M UTC')}"
+        else:
+            window_str = "Xbox regular US price active (Evergreen)"
+        dry_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
+        notice = (
+            f"▶️ Auto-Reactivated Listing #{digi_pid}{dry_tag} — "
+            f"{window_str} | Live Cost: ${live_cost:.2f} | Net Profit: +${net_profit:.2f}"
+        )
+        logger.info(notice)
+        if bot is not None and target_admin > 0:
+            try:
+                from src.modules.telegram_bot._helpers import send_telegram_text
+
+                await send_telegram_text(bot, target_admin, notice)
+            except Exception as exc:
+                logger.warning(
+                    "Auto-reactivation Telegram notify failed for #{}: {}",
+                    digi_pid,
+                    exc,
+                )
+
+    return result
 
 
 class ScannerService:
