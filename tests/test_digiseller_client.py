@@ -882,3 +882,190 @@ class TestDigisellerClient:
             "auto_verify": True,
             "verify_url": "https://custom-portal.example.com/redeem",
         }
+
+
+async def test_update_product_category_endpoint_and_dry_run(monkeypatch):
+    """DigisellerClient.update_product_category sends UniqueFixed categories payload & honors DRY_RUN."""
+    from src.modules.digiseller_client.auth import DigisellerAuth
+    from src.modules.digiseller_client.client import DigisellerClient
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    seen_reqs: list[tuple[str, str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/apilogin" in url:
+            return httpx.Response(200, json={"retval": 0, "token": "tok-cat-1"})
+        if "/api/product/edit/uniquefixed/6512409" in url:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_reqs.append((request.method, request.url.path, body))
+            return httpx.Response(200, json={"retval": 0})
+        raise AssertionError(f"Unexpected call: {request.method} {url}")
+
+    auth = DigisellerAuth(seller_id=1460977, api_key="secret")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DigisellerClient(auth, http)
+        res = await client.update_product_category(6512409, 20887, subcategory_id=99)
+        assert res["retval"] == 0
+        assert len(seen_reqs) == 1
+        assert seen_reqs[0][0] == "POST"
+        assert seen_reqs[0][2] == {
+            "categories": [{"owner": 1, "category_id": 20887, "cataloguer_category_id": 99}]
+        }
+
+        monkeypatch.setattr(settings, "DRY_RUN", True)
+        dry_res = await client.update_product_category(6512409, 20887)
+        assert dry_res["dry_run"] is True
+        assert len(seen_reqs) == 1  # No live POST issued when DRY_RUN=True
+
+
+async def test_fix_categories_audit_dry_run_apply_and_sync_repricer(monkeypatch, tmp_path):
+    """
+    Verify scripts/fix_categories.py:
+      - Skips AUTO_SYNC_IGNORED:*, manual MANUAL*, and non-Xbox PSN listings.
+      - --dry-run detects OK vs MISMATCH using Majority-Vote Consensus Category without mutating Plati.
+      - --apply + --also-sync-repricer calls update_product_category ONLY on mismatches,
+        auto-pins top 3–5 verified competitors, excludes flagged non-keys, and sets tiered LISTING_FLOOR
+        without overwriting pre-existing manual floors.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from scripts.fix_categories import format_audit_table, run_fix_categories_audit
+    from src.db.models import Base, DigisellerListing, MSAccount, MSAccountStatus, SystemSetting, XboxGame
+    from src.modules.digiseller_client.client import DigisellerClient
+    from src.modules.market_scanner.repricer import listing_floor_key, parse_competitor_id_list
+    from src.modules.winner_finder.schemas import PlatiRawListing
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    db_file = tmp_path / "fix_cats.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(eng, expire_on_commit=False)
+
+    async with sf() as session:
+        session.add(
+            MSAccount(
+                email="fc@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="totp",
+                proxy_url="http://127.0.0.1:8888",
+                balance_usd=500.0,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(product_id="9NRAYMAN0001", title="Rayman Legends", us_list_price_usd=19.99, us_sale_price_usd=5.99, is_on_sale=True),
+                XboxGame(product_id="9NDL2GOOD002", title="Dying Light 2 Stay Human", us_list_price_usd=59.99, us_sale_price_usd=12.00, is_on_sale=True),
+                XboxGame(product_id="9NIGNORED003", title="Ignored Title", us_list_price_usd=29.99, is_on_sale=False),
+                XboxGame(product_id="MANUAL649621", title="PlayStation Plus Essential", us_list_price_usd=19.99, is_on_sale=False),
+            ]
+        )
+        session.add_all(
+            [
+                DigisellerListing(digiseller_product_id=6512409, xbox_product_id="9NRAYMAN0001", current_price_usd=7.50, is_active=True, category_id=22594),
+                DigisellerListing(digiseller_product_id=6512422, xbox_product_id="9NDL2GOOD002", current_price_usd=14.99, is_active=True, category_id=22693),
+                DigisellerListing(digiseller_product_id=6400788, xbox_product_id="9NIGNORED003", current_price_usd=25.00, is_active=True, category_id=20887),
+                DigisellerListing(digiseller_product_id=6496210, xbox_product_id="MANUAL649621", current_price_usd=15.00, is_active=True, category_id=21794),
+            ]
+        )
+        session.add(SystemSetting(key="AUTO_SYNC_IGNORED:6400788", value="true"))
+        session.add(SystemSetting(key=listing_floor_key(6512422), value="13.50"))  # Manual floor preserved!
+        await session.commit()
+
+    fake_tree = [
+        {"id": 20887, "name": [{"locale": "en-US", "value": "Activation keys > Games > Miscellaneous"}], "can_add": True},
+        {"id": 22594, "name": [{"locale": "en-US", "value": "Activation keys > Games > Divinity"}], "can_add": True},
+        {"id": 22693, "name": [{"locale": "en-US", "value": "Activation keys > Games > Dying Light"}], "can_add": True},
+    ]
+    prod_data = {
+        6512409: {"product": {"id": 6512409, "name": "Rayman Legends Xbox Key", "section_id": 22594}},
+        6512422: {"product": {"id": 6512422, "name": "Dying Light 2 Xbox Key", "section_id": 22693}},
+        # Rayman consensus -> 20887 (2 votes vs 0)
+        6004596: {"product": {"id": 6004596, "name": "Rayman Legends Xbox 25-Digit Key", "section_id": 20887, "statistics": {"sales": 40}}},
+        6484110: {"product": {"id": 6484110, "name": "Rayman Legends Xbox Key US", "section_id": 20887, "statistics": {"sales": 25}}},
+        # Dying Light 2 consensus -> 22693
+        6002718: {"product": {"id": 6002718, "name": "Dying Light 2 Stay Human Xbox Key", "section_id": 22693, "statistics": {"sales": 80}}},
+        5483038: {"product": {"id": 5483038, "name": "Dying Light 2 Stay Human Key", "section_id": 22693, "statistics": {"sales": 60}}},
+    }
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.get_platform_categories = AsyncMock(return_value=fake_tree)
+    mock_digi.get_product_data = AsyncMock(side_effect=lambda pid: prod_data.get(int(pid)))
+    mock_digi.update_product_category = AsyncMock(return_value={"retval": 0})
+
+    class FakeDiscovery:
+        async def _collect_option_c_competitors(self, xbox_game, *, cluster_seed_listings):
+            if xbox_game.product_id == "9NRAYMAN0001":
+                return (
+                    {"id_cb": 11, "id_cs": [], "cataloguer_q": "Rayman Legends"},
+                    [
+                        PlatiRawListing(product_id=6004596, title="Rayman Legends Xbox Key", price_usd=Decimal("6.80"), sales_count=40, from_xbox_code_facet=True, description="Official 25-digit Xbox key"),
+                        PlatiRawListing(product_id=6484110, title="Rayman Legends Xbox Key US", price_usd=Decimal("7.10"), sales_count=25, from_xbox_code_facet=True, description="Official 25-digit Xbox key"),
+                        PlatiRawListing(product_id=990001, title="Rayman Legends Account Rental", price_usd=Decimal("1.99"), sales_count=5, from_xbox_code_facet=True, description="Account login sharing"),
+                    ],
+                )
+            return (
+                {"id_cb": 22, "id_cs": [], "cataloguer_q": "Dying Light 2"},
+                [
+                    PlatiRawListing(product_id=6002718, title="Dying Light 2 Stay Human Xbox Key", price_usd=Decimal("13.80"), sales_count=80, from_xbox_code_facet=True, description="Official 25-digit Xbox key"),
+                    PlatiRawListing(product_id=5483038, title="Dying Light 2 Stay Human Xbox Key US", price_usd=Decimal("14.10"), sales_count=60, from_xbox_code_facet=True, description="Official 25-digit Xbox key"),
+                ],
+            )
+
+    async with httpx.AsyncClient() as http:
+        async with sf() as session:
+            dry_report = await run_fix_categories_audit(
+                session,
+                digiseller_client=mock_digi,
+                http_client=http,
+                discovery=FakeDiscovery(),  # type: ignore[arg-type]
+                apply=False,
+                also_sync_repricer=False,
+            )
+            assert dry_report.total_scanned == 2
+            assert dry_report.skipped_count == 2
+            assert dry_report.mismatch_count == 1
+            assert dry_report.ok_count == 1
+            assert mock_digi.update_product_category.await_count == 0
+            table = format_audit_table(dry_report)
+            assert "6512409" in table and "MISMATCH" in table
+            assert "6512422" in table and "OK" in table
+
+            apply_report = await run_fix_categories_audit(
+                session,
+                digiseller_client=mock_digi,
+                http_client=http,
+                discovery=FakeDiscovery(),  # type: ignore[arg-type]
+                apply=True,
+                also_sync_repricer=True,
+            )
+            assert apply_report.applied_count == 1
+            assert apply_report.repricer_synced_count == 2
+            mock_digi.update_product_category.assert_awaited_once_with(6512409, 20887, subcategory_id=None)
+
+            l_rayman = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6512409)
+            )
+            assert l_rayman is not None
+            assert l_rayman.category_id == 20887
+            assert parse_competitor_id_list(l_rayman.pinned_competitor_ids) == [6004596, 6484110]
+            assert 990001 in parse_competitor_id_list(l_rayman.excluded_competitor_ids)
+
+            rayman_floor = await session.get(SystemSetting, listing_floor_key(6512409))
+            assert rayman_floor is not None
+            assert Decimal(rayman_floor.value) >= Decimal("6.36")  # breakeven $5.36 + $1.00 (<$20 tier)
+            # Manual floor on 6512422 was NOT overwritten
+            dl2_floor = await session.get(SystemSetting, listing_floor_key(6512422))
+            assert dl2_floor is not None and dl2_floor.value == "13.50"
+
+    await eng.dispose()
+

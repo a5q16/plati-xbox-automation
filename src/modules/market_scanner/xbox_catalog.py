@@ -143,12 +143,12 @@ _BROWSE_LIST_PARAMS: dict[str, dict[str, str]] = {
         "orderby": "MostPopular desc",
     },
     "New": {
-        "Price": "10To20,20To40,40To60,60To",
+        "Price": "5To10,10To20,20To40,40To60,60To",
         "PlayWith": "XboxSeriesX|S,XboxOne",
         "orderby": "ReleaseDate desc",
     },
     "ComingSoon": {
-        "Price": "10To20,20To40,40To60,60To",
+        "Price": "5To10,10To20,20To40,40To60,60To",
         "PlayWith": "XboxSeriesX|S,XboxOne",
         "orderby": "WishlistCountTotal desc",
     },
@@ -937,13 +937,13 @@ class XboxCatalogClient:
         collections: Sequence[str] = EXPANDED_CATALOG_COLLECTIONS,
         max_items_per_collection: int = 100,
         max_items: Optional[int] = None,
-        min_price_usd: Decimal | float | str = Decimal("9.99"),
+        min_price_usd: Decimal | float | str = Decimal("4.99"),
     ) -> list[XboxGameData]:
         """
         Query Xbox US ``Deal``, ``TopPaid``, ``New``, ``ComingSoon``, and ``MostPlayed``
         collections (trying ``reco-public.rec.mp.microsoft.com`` first and falling back
         to ``Xbox Browse + Emerald``), deduplicate, hydrate via DisplayCatalog v7.0,
-        and filter to giftable SKUs >= ``min_price_usd`` (default ``$9.99``).
+        and filter to giftable SKUs >= ``min_price_usd`` (default ``$4.99``).
         """
         per_col = max(1, int(max_items_per_collection))
         min_price = Decimal(str(min_price_usd))

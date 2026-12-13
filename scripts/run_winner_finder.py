@@ -57,6 +57,7 @@ from src.modules.winner_finder.evidence_card import format_evidence_card, send_e
 from src.modules.winner_finder.schemas import WinnerFinderReport
 
 DEFAULT_MAX_CANDIDATES = int(settings.WINNER_DEFAULT_MAX_CANDIDATES)
+DEFAULT_MAX_ALERTS = int(settings.WINNER_DEFAULT_MAX_ALERTS)
 DEFAULT_OUTPUT_JSON = "reports/winner_finder_latest.json"
 
 
@@ -105,7 +106,7 @@ def format_cli_report_summary(report: WinnerFinderReport) -> str:
     if report.winners:
         lines.append("")
         lines.append("--- TOP WINNING OPPORTUNITIES ---")
-        for rank, w in enumerate(report.winners[:10], start=1):
+        for rank, w in enumerate(report.winners[:DEFAULT_MAX_ALERTS], start=1):
             delta_str = f"+{w.demand.sales_delta_24h}" if w.demand.sales_delta_24h is not None else "First"
             lines.append(
                 f"  #{rank} [{w.rank_score:.1f}] {w.xbox_game.title} ({w.xbox_game.product_id}, {w.xbox_game.edition}) | "
@@ -195,8 +196,9 @@ async def run_cli(args: argparse.Namespace) -> int:
             )
 
         if bot is not None and report.winners:
+            max_alerts = max(1, int(getattr(args, "max_alerts", DEFAULT_MAX_ALERTS)))
             try:
-                for winner in report.winners[:10]:
+                for winner in report.winners[:max_alerts]:
                     await send_evidence_card(bot, winner)
             finally:
                 if getattr(bot, "session", None) is not None:
@@ -233,10 +235,16 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help=f"Maximum Xbox-matched candidate clusters to evaluate (default: {DEFAULT_MAX_CANDIDATES}).",
     )
     parser.add_argument(
+        "--max-alerts",
+        type=int,
+        default=DEFAULT_MAX_ALERTS,
+        help=f"Maximum Telegram Evidence Cards to send per run (default: {DEFAULT_MAX_ALERTS}).",
+    )
+    parser.add_argument(
         "--mode",
         choices=["balanced", "rotation"],
         default="balanced",
-        help="Profit gate mode: balanced ($1.50/$1.75/$3.50) or rotation ($1.25/$1.50/$3.00). Default: balanced.",
+        help="Profit gate mode: balanced ($1.25/$1.50/$1.75/$3.50) or rotation ($1.00/$1.25/$1.50/$3.00). Default: balanced.",
     )
     parser.add_argument(
         "--no-telegram",

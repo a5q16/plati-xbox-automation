@@ -1126,7 +1126,7 @@ async def test_tiered_profit_gate_and_hard_gates(db_setup, wf_settings):
     assert winner.opportunity_id is not None
 
     rejected_by_pid = {r.xbox_game.product_id: r for r in report.rejected_candidates}
-    assert "gate4_profit_below_tier_c_standard" in (
+    assert "gate3_unproven_demand" in (
         rejected_by_pid["9NSLOWLOW004"].gate_failure_reason or ""
     )
     assert "gate4_profit_below_tier_c_standard" in (
@@ -1370,7 +1370,7 @@ async def test_history_sales_delta_24h_evidence_card_and_cli_banner(db_setup, wf
     assert sent_chat_id == ADMIN_ID
     assert markup is not None
     cb_data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
-    assert cb_data == ["preview:42", "edit_price:42", "ignore7d:42", "reject:42"]
+    assert cb_data == ["quick_pub:42", "preview:42", "edit_price:42", "ignore7d:42", "reject:42"]
 
     # Verify SQLite warning banner helper does not crash and prints clear warning
     assert print_sqlite_warning_if_needed("sqlite+aiosqlite:///./plati_arbitrage.db") is True
@@ -1529,12 +1529,15 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
     from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
     from src.modules.winner_finder.discovery import PlatiFirstDiscovery
 
-    assert settings.WINNER_DEFAULT_MAX_CANDIDATES == 100
-    assert settings.WINNER_CATALOGUER_PAGES == 6
-    assert settings.WINNER_SELLER_SPY_LIMIT == 15
-    assert settings.WINNER_SELLER_ROWS_LIMIT == 200
+    assert settings.WINNER_DEFAULT_MAX_CANDIDATES == 150
+    assert settings.WINNER_DEFAULT_MAX_ALERTS == 15
+    assert settings.WINNER_CATALOGUER_PAGES == 10
+    assert settings.WINNER_SELLER_SPY_LIMIT == 25
+    assert settings.WINNER_SELLER_ROWS_LIMIT == 250
 
-    seen_cataloguer_pages: list[int] = []
+    seen_popular_pages: list[int] = []
+    seen_sales_pages: list[int] = []
+    seen_new_pages: list[int] = []
     seen_seller_pages: dict[str, list[int]] = {}
 
     def wide_handler(request: httpx.Request) -> httpx.Response:
@@ -1542,9 +1545,9 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
         if "api.digiseller.com/api/cataloguer/front/products" in url_str:
             qs = dict(request.url.params)
             pg = int(qs.get("page", "1"))
-            if qs.get("sortBy") == "popular":
-                seen_cataloguer_pages.append(pg)
-                # Full 100 items on pages 1..5 so discovery continues through page 6!
+            sort_by = qs.get("sortBy")
+            if sort_by == "popular":
+                seen_popular_pages.append(pg)
                 items = [
                     {
                         "product_id": pg * 1000 + i,
@@ -1562,9 +1565,28 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
                         "seller_id": 1000 + (pg * 3 + (i % 3)),
                         "seller_name": f"TopSeller_{pg}_{i % 3}",
                     }
-                    for i in range(100 if pg < 6 else 5)
+                    for i in range(100 if pg < 5 else 5)
                 ]
                 return httpx.Response(200, json={"retval": 0, "content": {"items": items}})
+            if sort_by == "sales":
+                seen_sales_pages.append(pg)
+                items = [
+                    {
+                        "product_id": 50000 + pg * 100 + i,
+                        "name": [{"locale": "en-US", "value": f"Top Sales Game {pg}-{i} Xbox Key"}],
+                        "price": 12.99,
+                        "currency": "USD",
+                        "month_sales": 20,
+                        "total_sales": 90,
+                        "hide_total_sales": False,
+                        "seller_id": 2000 + i,
+                        "seller_name": f"SalesSeller_{i}",
+                    }
+                    for i in range(100)
+                ]
+                return httpx.Response(200, json={"retval": 0, "content": {"items": items}})
+            if sort_by == "new":
+                seen_new_pages.append(pg)
             return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
         if "plati.market/xml/seller_goods.asp" in url_str:
             body = request.content.decode("utf-8", errors="ignore")
@@ -1617,7 +1639,9 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
         )
         clusters, stats = await disc.discover_candidates(max_candidates=100, seed_sellers=["1460977"])
 
-    assert seen_cataloguer_pages == [1, 2, 3, 4, 5, 6]
+    assert seen_popular_pages == [1, 2, 3, 4, 5]
+    assert seen_sales_pages == [1, 2, 3]
+    assert seen_new_pages == [1]
     assert stats.source_d_xbox_deals == 1
     assert any(c.xbox_game and c.xbox_game.product_id == "9NSRCDDEAL01" for c in clusters)
 
@@ -2282,7 +2306,7 @@ async def test_relaxed_demand_rotation_mode_edition_expansion_and_near_miss_tabl
                 product_id="9NROTA000001",
                 title="Tier A Rotation Title",
                 edition="Standard",
-                us_list_price_usd=Decimal("18.00"),
+                us_list_price_usd=Decimal("32.00"),
                 is_on_sale=False,
                 is_giftable=True,
             ),
@@ -2290,7 +2314,7 @@ async def test_relaxed_demand_rotation_mode_edition_expansion_and_near_miss_tabl
                 PlatiRawListing(
                     product_id=940001,
                     title="Tier A Rotation Title Xbox Key",
-                    price_usd=Decimal("14.80"),
+                    price_usd=Decimal("25.11"),
                     seller_id=278387,
                     seller_name="LMAO_94",
                     sales_count=30,
@@ -2384,3 +2408,219 @@ async def test_relaxed_demand_rotation_mode_edition_expansion_and_near_miss_tabl
     assert len(rep_rot.winners) == 1
     assert rep_rot.winners[0].xbox_game.product_id == "9NROTA000001"
     assert rep_rot.winners[0].profit_tier == "tier_a_under_30"
+
+
+async def test_impulse_tier_demand_proof_gate_turnover_ranking_and_min_price_499(
+    db_setup, wf_settings, monkeypatch
+):
+    """
+    Verify High-Turnover Winner Finder upgrades:
+      1. XboxCatalogClient.fetch_expanded_catalog lowers minimum price filter to $4.99.
+      2. Mandatory DemandProof gate rejects dead/unproven $55 pre-orders (0 rev7d & <15 top3 sales)
+         while passing games with >=15 top3 sales or >=1 7d review.
+      3. Impulse Tier (<$20) passes >= $1.00 in rotation mode & >= $1.25 in balanced mode.
+      4. rank_winners prioritizes Daily Turnover Score (demand_velocity * competitiveness).
+    """
+    from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+    from src.modules.winner_finder.engine import rank_winners
+    from src.modules.winner_finder.schemas import DiscoveryStats
+
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    # 1. XboxCatalogClient $4.99 minimum SKU filter check
+    sample_catalog = {
+        "Products": [
+            {
+                "ProductId": "9NCHEAP399",
+                "LocalizedProperties": [{"ProductTitle": "Too Cheap Game"}],
+                "DisplaySkuAvailabilities": [
+                    {
+                        "Availabilities": [
+                            {
+                                "Actions": ["Purchase", "Gift"],
+                                "OrderManagementData": {"Price": {"CurrencyCode": "USD", "ListPrice": 3.99, "MSRP": 3.99}},
+                            }
+                        ]
+                    }
+                ],
+            },
+            {
+                "ProductId": "9NIMPULSE599",
+                "LocalizedProperties": [{"ProductTitle": "Dying Light 2 Stay Human"}],
+                "DisplaySkuAvailabilities": [
+                    {
+                        "Availabilities": [
+                            {
+                                "Actions": ["Purchase", "Gift"],
+                                "OrderManagementData": {"Price": {"CurrencyCode": "USD", "ListPrice": 5.99, "MSRP": 59.99}},
+                            }
+                        ]
+                    }
+                ],
+            },
+        ]
+    }
+
+    def xbox_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "reco-public.rec.mp.microsoft.com" in url:
+            return httpx.Response(200, json={"Items": [{"Id": "9NCHEAP399"}, {"Id": "9NIMPULSE599"}]})
+        if "displaycatalog.mp.microsoft.com" in url:
+            return httpx.Response(200, json=sample_catalog)
+        return httpx.Response(404, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(xbox_handler)) as xhttp:
+        xc = XboxCatalogClient(xhttp, min_delay_s=0.0)
+        expanded = await xc.fetch_expanded_catalog(collections=("Deal",))
+        assert [g.product_id for g in expanded] == ["9NIMPULSE599"]
+
+    # 2. Evaluate Impulse Tier (<$20), DemandProof rejection on dead AAA, and turnover ranking
+    ok_imp_bal, tier_ib, req_ib = evaluate_profit_tier(
+        suggested_sell_price_usd=Decimal("12.00"),
+        expected_net_profit_usd=Decimal("1.10"),
+        is_high_velocity=True,
+        mode="balanced",
+    )
+    assert ok_imp_bal is False and tier_ib == "tier_impulse_under_20" and req_ib == Decimal("1.25")
+    ok_imp_rot, tier_ir, req_ir = evaluate_profit_tier(
+        suggested_sell_price_usd=Decimal("12.00"),
+        expected_net_profit_usd=Decimal("1.10"),
+        is_high_velocity=True,
+        mode="rotation",
+    )
+    assert ok_imp_rot is True and tier_ir == "tier_impulse_under_20" and req_ir == Decimal("1.00")
+
+    now_utc = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+    fernet_key = Fernet.generate_key()
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="imp@outlook.com",
+                encrypted_password=encrypt("Pw!1", fernet_key),
+                encrypted_totp_secret=encrypt('{"type":"manual"}', fernet_key),
+                proxy_url="http://127.0.0.1:9999",
+                balance_usd=500.0,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        await session.commit()
+
+    # - 9NIMPULSE10: Xbox cost $10.00 -> net $8.50; comp $10.16 -> sell $10.11 -> profit $1.10 (passes rotation >= $1.00!)
+    # - 9NFASTDL20: Xbox cost $12.00 -> net $10.20; comp $13.05 -> sell $13.00 -> profit $2.15 (passes both!)
+    # - 9NDEADPRAG: Xbox cost $45.00 -> net $38.25; comp $55.00 -> sell $54.95 -> big profit $13.95 BUT 0 rev7d & 2 sales -> REJECTED!
+    clusters = [
+        DiscoveredCandidateCluster(
+            cluster_key="impulse rot::standard",
+            canonical_title="Impulse Fast Game",
+            edition="Standard",
+            xbox_game=XboxGameData(
+                product_id="9NIMPULSE10",
+                title="Impulse Fast Game",
+                edition="Standard",
+                us_list_price_usd=Decimal("29.99"),
+                us_sale_price_usd=Decimal("10.00"),
+                is_on_sale=True,
+                is_giftable=True,
+            ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=710001,
+                    title="Impulse Fast Game Xbox Key",
+                    price_usd=Decimal("10.16"),
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    sales_count=22,
+                    from_xbox_code_facet=True,
+                    description="Official 25-digit Xbox key",
+                )
+            ],
+        ),
+            DiscoveredCandidateCluster(
+                cluster_key="dl2::standard",
+                canonical_title="Dying Light 2: Stay Human - Reloaded Edition",
+                edition="Standard",
+                xbox_game=XboxGameData(
+                    product_id="9NFASTDL20",
+                    title="Dying Light 2: Stay Human - Reloaded Edition",
+                    edition="Standard",
+                    us_list_price_usd=Decimal("59.99"),
+                    us_sale_price_usd=Decimal("12.00"),
+                    is_on_sale=True,
+                    is_giftable=True,
+                ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=720001,
+                    title="Dying Light 2: Stay Human - Reloaded Edition Xbox Key",
+                    price_usd=Decimal("13.05"),
+                    seller_id=322612,
+                    seller_name="FreshKeys",
+                    sales_count=85,
+                    from_xbox_code_facet=True,
+                    description="Official 25-digit Xbox key",
+                ),
+                PlatiRawListing(
+                    product_id=720002,
+                    title="Dying Light 2: Stay Human - Reloaded Edition Xbox Key US",
+                    price_usd=Decimal("13.40"),
+                    seller_id=278387,
+                    seller_name="LMAO_94",
+                    sales_count=102,
+                    from_xbox_code_facet=True,
+                    description="Official 25-digit Xbox key",
+                ),
+            ],
+        ),
+        DiscoveredCandidateCluster(
+            cluster_key="dead preorder::standard",
+            canonical_title="Pragmata Dead Niche",
+            edition="Standard",
+            xbox_game=XboxGameData(
+                product_id="9NDEADPRAG",
+                title="Pragmata Dead Niche",
+                edition="Standard",
+                us_list_price_usd=Decimal("45.00"),
+                is_on_sale=False,
+                is_giftable=True,
+            ),
+            competitor_listings=[
+                PlatiRawListing(
+                    product_id=730001,
+                    title="Pragmata Dead Niche Xbox Key",
+                    price_usd=Decimal("55.00"),
+                    seller_id=999123,
+                    seller_name="NoSalesSeller",
+                    sales_count=2,
+                    from_xbox_code_facet=True,
+                    description="Official 25-digit Xbox key",
+                )
+            ],
+        ),
+    ]
+
+    def wf_handler(request: httpx.Request) -> httpx.Response:
+        if "api.digiseller.ru/api/reviews" in str(request.url):
+            pid = int(request.url.params.get("product_id", "0"))
+            if pid in (720001, 720002):
+                revs = [{"id": i, "dateUtc": "10.12.2026 12:00:00", "type": "good"} for i in range(6)]
+                return httpx.Response(200, json={"retval": 0, "review": revs})
+            return httpx.Response(200, json={"retval": 0, "review": []})
+        return httpx.Response(404, json={})
+
+    mock_disc = MagicMock(spec=PlatiFirstDiscovery)
+    mock_disc.discover_candidates = AsyncMock(return_value=(clusters, DiscoveryStats()))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wf_handler)) as http:
+        eng = WinnerFinderEngine(http, discovery=mock_disc, use_llm=False)
+        async with db_setup() as session:
+            rep = await eng.run(session, max_candidates=20, mode="rotation", now=now_utc)
+
+    winner_pids = [w.xbox_game.product_id for w in rep.winners]
+    assert winner_pids == ["9NFASTDL20", "9NIMPULSE10"]  # Ranked highest Daily Turnover first!
+    assert rep.winners[0].score_breakdown["daily_turnover"] >= rep.winners[1].score_breakdown["daily_turnover"]
+    rejected_map = {r.xbox_game.product_id: r for r in rep.rejected_candidates}
+    assert "9NDEADPRAG" in rejected_map
+    assert "gate3_unproven_demand" in (rejected_map["9NDEADPRAG"].gate_failure_reason or "")
+

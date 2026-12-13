@@ -21,7 +21,7 @@ from src.modules.telegram_bot._helpers import ensure_utc, send_telegram_text
 from src.modules.telegram_bot.deal_cards import (
     _format_rate_str,
     _format_sale_countdown,
-    build_deal_card_keyboard,
+    build_evidence_card_keyboard,
     build_plati_item_url,
     build_plati_search_url,
     build_xbox_store_url,
@@ -48,6 +48,13 @@ def _format_age(dt: Optional[datetime], now_utc: datetime) -> str:
 
 
 def _format_profit_tier_label(winner: WinnerCandidateEvaluation) -> str:
+    if winner.profit_tier == "tier_impulse_under_20":
+        req = winner.required_profit_usd or (
+            settings.winner_impulse_rotation_min_profit_decimal
+            if winner.mode == "rotation"
+            else settings.winner_impulse_balanced_min_profit_decimal
+        )
+        return f"Impulse Tier (<$20 Active) >=${req:.2f} [{winner.mode}]"
     if winner.profit_tier == "tier_a_under_30":
         req = winner.required_profit_usd or (
             settings.winner_tier_a_rotation_min_profit_decimal
@@ -240,7 +247,7 @@ async def send_evidence_card(
 
     text = format_evidence_card(winner, now=now)
     keyboard = (
-        build_deal_card_keyboard(int(winner.opportunity_id))
+        build_evidence_card_keyboard(int(winner.opportunity_id))
         if winner.opportunity_id is not None
         else None
     )

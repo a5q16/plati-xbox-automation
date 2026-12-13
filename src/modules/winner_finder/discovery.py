@@ -555,18 +555,29 @@ class PlatiFirstDiscovery:
 
     async def fetch_popular_xbox_catalog(self) -> list[PlatiRawListing]:
         """
-        Source A: Query Plati Xbox catalog (``sortBy=popular`` up to ``self._popular_pages``
-        plus ``sortBy=new`` up to 3 pages) via
+        Source A: Query Plati Xbox catalog across up to 10 pages total
+        (``sortBy=popular`` 1–5, ``sortBy=sales`` 1–3, ``sortBy=new`` 1–2) via
         ``GET https://api.digiseller.com/api/cataloguer/front/products``.
         """
         collected: dict[int, PlatiRawListing] = {}
+        pop_pages = max(1, min(5, self._popular_pages))
         await self._fetch_cataloguer_sort(
             sort_by="popular",
-            max_pages=self._popular_pages,
+            max_pages=pop_pages,
             source_tag="cataloguer_popular",
             collected=collected,
         )
-        new_pages = min(3, self._popular_pages)
+        if self._popular_pages >= 3:
+            sales_pages = min(3, max(1, (self._popular_pages - pop_pages + 1) // 2 + 1))
+            await self._fetch_cataloguer_sort(
+                sort_by="sales",
+                max_pages=sales_pages,
+                source_tag="cataloguer_sales",
+                collected=collected,
+            )
+            new_pages = min(2, max(1, self._popular_pages - pop_pages - sales_pages))
+        else:
+            new_pages = min(2, self._popular_pages)
         await self._fetch_cataloguer_sort(
             sort_by="new",
             max_pages=new_pages,

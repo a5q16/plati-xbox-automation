@@ -628,6 +628,7 @@ async def cmd_start_or_help(
         f"• /unignore <id...> — Remove listing ID(s) from /auto_sync ignore list | إزالة من التجاهل\n"
         f"• /ignore_partner <id...> — Bulk-ignore partner listings & pause tracking | تجاهل إعلانات الشريك\n"
         f"• /reprice — Run competitive auto-repricer now | تحديث الأسعار الآن\n"
+        f"• /fix_categories — Audit & fix Plati catalog categories | فحص وإصلاح أقسام Plati\n"
         f"• /reprice_off <pid> — Pause auto-repricer for a listing (keep fulfillment active) | إيقاف التسعير الآلي\n"
         f"• /reprice_on <pid> — Resume auto-repricer for a listing | استئناف التسعير الآلي\n"
         f"• /chat <invoice_id> <message> — Send message to buyer in Digiseller order chat | مراسلة العميل في الشات\n"
@@ -6262,6 +6263,95 @@ async def fsm_admin_chat_reply_fallback(
 # ------------------------------------------------------------------ #
 
 
+async def cmd_fix_categories(
+    message: Message,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """
+    /fix_categories: Run a non-mutating Plati category audit against Competitor Consensus
+    and attach an inline [🔧 إصلاح الكل الآن] apply button.
+    """
+    from scripts.fix_categories import (
+        format_telegram_audit_summary,
+        run_fix_categories_audit,
+    )
+
+    sf = _resolve_session_factory(session_factory)
+    try:
+        async with sf() as session:
+            async with _resolve_digiseller_client(digiseller_client, sf) as client:
+                report = await run_fix_categories_audit(
+                    session,
+                    digiseller_client=client,
+                    http_client=http_client,
+                    apply=False,
+                    also_sync_repricer=False,
+                )
+    except Exception as exc:
+        logger.exception("/fix_categories failed: {}", exc)
+        await message.answer(f"❌ Category audit failed: {exc}")
+        return
+
+    summary_text = format_telegram_audit_summary(report)
+    markup = (
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔧 إصلاح الكل الآن",
+                        callback_data="fix_categories_apply",
+                    )
+                ]
+            ]
+        )
+        if report.mismatch_count > 0 or report.total_scanned > 0
+        else None
+    )
+    await message.answer(summary_text, reply_markup=markup)
+
+
+async def cb_fix_categories_apply(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> None:
+    """Handle [🔧 إصلاح الكل الآن] (fix_categories_apply) inline callback."""
+    from scripts.fix_categories import (
+        format_telegram_audit_summary,
+        run_fix_categories_audit,
+    )
+
+    try:
+        await callback.answer("Fixing categories & syncing repricer...")
+    except Exception:
+        pass
+
+    sf = _resolve_session_factory(session_factory)
+    try:
+        async with sf() as session:
+            async with _resolve_digiseller_client(digiseller_client, sf) as client:
+                report = await run_fix_categories_audit(
+                    session,
+                    digiseller_client=client,
+                    http_client=http_client,
+                    apply=True,
+                    also_sync_repricer=True,
+                )
+        reply_text = format_telegram_audit_summary(report)
+    except Exception as exc:
+        logger.exception("fix_categories_apply callback failed: {}", exc)
+        reply_text = f"❌ Category fix failed: {exc}"
+
+    if callback.message is not None:
+        await callback.message.answer(reply_text)
+    elif bot is not None and callback.from_user is not None:
+        await bot.send_message(callback.from_user.id, reply_text)
+
+
 def build_admin_router(admin_id: Optional[int] = None) -> Router:
     """Create a fresh Router with all admin command and FSM handlers bound."""
     router = Router(name="admin_commands")
@@ -6295,6 +6385,7 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.message.register(cmd_sync_listings, Command("sync_listings"))
     router.message.register(cmd_link, Command("link"))
     router.message.register(cmd_reprice, Command("reprice"))
+    router.message.register(cmd_fix_categories, Command("fix_categories"))
     router.message.register(cmd_reprice_off, Command("reprice_off"))
     router.message.register(cmd_reprice_on, Command("reprice_on"))
     router.message.register(cmd_chat, Command("chat"))
@@ -6340,5 +6431,6 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.callback_query.register(cb_autosync_manual, F.data.startswith("autosync_manual:"))
     router.callback_query.register(cb_autosync_review, F.data.startswith("autosync_review:"))
     router.callback_query.register(cb_order_chat, F.data.startswith("order_chat:"))
+    router.callback_query.register(cb_fix_categories_apply, F.data == "fix_categories_apply")
 
     return router

@@ -87,6 +87,8 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     REPRICER_INTERVAL_MINUTES: int = 5
     REPRICER_UNDERCUT_USD: float = 0.02
+    REPRICER_LAUNCH_UNDERCUT_MIN_USD: float = 0.15
+    REPRICER_LAUNCH_UNDERCUT_MAX_USD: float = 0.40
     REPRICER_MIN_CHANGE_USD: float = 0.02
     REPRICER_MAX_CACHE_AGE_HOURS: int = 24
     REPRICER_ANOMALY_COST_RATIO: float = 0.45
@@ -131,6 +133,11 @@ class Settings(BaseSettings):
     WINNER_LOW_TICKET_TOP3_SALES: int = 25
     WINNER_HIGH_VELOCITY_REVIEWS_7D: int = 1
     WINNER_HIGH_VELOCITY_SALES_DELTA_24H: int = 1
+    WINNER_DEMAND_PROOF_TOP3_SALES: int = 15
+    WINNER_DEMAND_PROOF_MAX_COMP_SALES: int = 20
+    WINNER_IMPULSE_MAX_PRICE_USD: Decimal = Decimal("20.00")
+    WINNER_IMPULSE_BALANCED_MIN_PROFIT_USD: Decimal = Decimal("1.25")
+    WINNER_IMPULSE_ROTATION_MIN_PROFIT_USD: Decimal = Decimal("1.00")
     WINNER_TIER_A_MAX_PRICE_USD: Decimal = Decimal("30.00")
     WINNER_TIER_A_BALANCED_MIN_PROFIT_USD: Decimal = Decimal("1.50")
     WINNER_TIER_A_ROTATION_MIN_PROFIT_USD: Decimal = Decimal("1.25")
@@ -141,10 +148,11 @@ class Settings(BaseSettings):
     WINNER_SEED_SELLERS: str = (
         "NeMeNi,LMAO_94,FreshKeys,Gamesfor_Xbox,ossis,xboxigri,GamesSales,GamingParadise"
     )
-    WINNER_DEFAULT_MAX_CANDIDATES: int = 100
-    WINNER_CATALOGUER_PAGES: int = 6
-    WINNER_SELLER_SPY_LIMIT: int = 15
-    WINNER_SELLER_ROWS_LIMIT: int = 200
+    WINNER_DEFAULT_MAX_CANDIDATES: int = 150
+    WINNER_DEFAULT_MAX_ALERTS: int = 15
+    WINNER_CATALOGUER_PAGES: int = 10
+    WINNER_SELLER_SPY_LIMIT: int = 25
+    WINNER_SELLER_ROWS_LIMIT: int = 250
 
     # ------------------------------------------------------------------ #
     #  Logging                                                             #
@@ -208,6 +216,14 @@ class Settings(BaseSettings):
         return Decimal(str(self.REPRICER_UNDERCUT_USD))
 
     @property
+    def repricer_launch_undercut_min_decimal(self) -> Decimal:
+        return Decimal(str(self.REPRICER_LAUNCH_UNDERCUT_MIN_USD))
+
+    @property
+    def repricer_launch_undercut_max_decimal(self) -> Decimal:
+        return Decimal(str(self.REPRICER_LAUNCH_UNDERCUT_MAX_USD))
+
+    @property
     def repricer_min_change_decimal(self) -> Decimal:
         return Decimal(str(self.REPRICER_MIN_CHANGE_USD))
 
@@ -226,6 +242,18 @@ class Settings(BaseSettings):
     @property
     def winner_low_ticket_min_profit_decimal(self) -> Decimal:
         return Decimal(str(self.WINNER_LOW_TICKET_MIN_PROFIT_USD))
+
+    @property
+    def winner_impulse_max_price_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_IMPULSE_MAX_PRICE_USD))
+
+    @property
+    def winner_impulse_balanced_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_IMPULSE_BALANCED_MIN_PROFIT_USD))
+
+    @property
+    def winner_impulse_rotation_min_profit_decimal(self) -> Decimal:
+        return Decimal(str(self.WINNER_IMPULSE_ROTATION_MIN_PROFIT_USD))
 
     @property
     def winner_tier_a_max_price_decimal(self) -> Decimal:

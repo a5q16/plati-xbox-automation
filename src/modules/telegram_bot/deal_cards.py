@@ -56,7 +56,14 @@ from src.modules.market_scanner._editions import (
     normalize_title_punctuation,
     strip_edition_markers,
 )
-from src.modules.market_scanner.repricer import PLATI_COMP_CACHE_PREFIX
+from src.modules.market_scanner.repricer import (
+    PLATI_COMP_CACHE_PREFIX,
+    calculate_breakeven_sell_price,
+    compute_tiered_floor_price,
+    dump_competitor_id_list,
+    listing_floor_key,
+    parse_competitor_id_list,
+)
 from src.modules.market_scanner.scanner_service import save_listing_pause_reason
 from src.modules.telegram_bot._helpers import (
     SessionFactory,
@@ -424,6 +431,38 @@ def build_deal_card_keyboard(opp_id: int) -> InlineKeyboardMarkup:
                 ),
             ],
             [
+                InlineKeyboardButton(
+                    text="⏳ تجاهل 7 أيام",
+                    callback_data=f"ignore7d:{opp_id}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ رفض",
+                    callback_data=f"reject:{opp_id}",
+                ),
+            ],
+        ]
+    )
+
+
+def build_evidence_card_keyboard(opp_id: int) -> InlineKeyboardMarkup:
+    """Build the Winner Finder Evidence Card inline keyboard with 1-tap Quick Publish."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚡ نشر فوري",
+                    callback_data=f"quick_pub:{opp_id}",
+                ),
+                InlineKeyboardButton(
+                    text="👁️ معاينة قبل النشر",
+                    callback_data=f"preview:{opp_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ تعديل السعر",
+                    callback_data=f"edit_price:{opp_id}",
+                ),
                 InlineKeyboardButton(
                     text="⏳ تجاهل 7 أيام",
                     callback_data=f"ignore7d:{opp_id}",
@@ -918,6 +957,11 @@ def _flatten_plati_categories(nodes: Sequence[dict[str, Any]]) -> list[dict[str,
                     any("activation keys" in p.lower() or "ключи" in p.lower() for p in path_parts)
                     and ("games" in low_label or "игр" in low_label)
                 )
+                or (
+                    not kids
+                    and ("activation keys" in low_label or "ключи" in low_label)
+                    and ("games" in low_label or "игр" in low_label)
+                )
             )
             is_disq = bool(_DISQUALIFIED_CATEGORY_RE.search(f"{full_path} {ru_name}"))
             if cat_id == 10 or (has_activation_root and not cur_in_games_keys):
@@ -1029,8 +1073,46 @@ def _category_matches_game(
     if _GENERIC_CATEGORY_RE.fullmatch(subject.strip()):
         return False, 0
 
+    clean_en = " ".join(
+        seg.strip()
+        for seg in category_name_en.split(">")
+        if seg.strip()
+        and seg.strip().lower()
+        not in {
+            "home",
+            "activation keys",
+            "ключи и пин-коды",
+            "games",
+            "игры",
+            "game keys",
+            "keys",
+            "cd keys",
+            "cd-keys",
+            "ключи",
+            "ключи активации",
+        }
+    )
+    clean_ru = " ".join(
+        seg.strip()
+        for seg in category_name_ru.split(">")
+        if seg.strip()
+        and seg.strip().lower()
+        not in {
+            "home",
+            "activation keys",
+            "ключи и пин-коды",
+            "games",
+            "игры",
+            "game keys",
+            "keys",
+            "cd keys",
+            "cd-keys",
+            "ключи",
+            "ключи активации",
+        }
+    )
     combined_cat = normalize_title_punctuation(
-        f"{subject} {category_name_en} {category_name_ru}".strip()
+        f"{subject} {clean_en} {clean_ru}".strip()
     )
     cat_tokens = {
         tok.lower()
@@ -1109,6 +1191,39 @@ async def _collect_competitor_ids(
                     if pid_val not in excluded:
                         _add(pid_val)
     return ordered
+
+
+async def _collect_competitor_pin_and_exclude_ids(
+    session: Any,
+    opp: MarketOpportunity,
+    *,
+    max_pins: int = 5,
+) -> tuple[list[int], list[int]]:
+    """Return ``(top_pin_ids, excluded_anomaly_ids)`` from opportunity + ``PLATI_COMP_CACHE``."""
+    ordered = await _collect_competitor_ids(session, opp)
+    pin_ids = [int(pid) for pid in ordered[: max(1, int(max_pins))] if int(pid) > 0]
+    pin_set = set(pin_ids)
+
+    excluded: list[int] = []
+    excl_seen: set[int] = set()
+    xbox_pid = str(getattr(opp, "xbox_product_id", "") or "").strip().upper()
+    if xbox_pid:
+        cache_row = await session.get(SystemSetting, f"{PLATI_COMP_CACHE_PREFIX}{xbox_pid}")
+        if cache_row is not None and cache_row.value:
+            try:
+                cache_data = json.loads(cache_row.value)
+            except Exception:
+                cache_data = None
+            if isinstance(cache_data, dict):
+                for raw_pid in cache_data.get("excluded_pids") or []:
+                    try:
+                        pid_val = int(str(raw_pid).strip())
+                    except (TypeError, ValueError):
+                        continue
+                    if pid_val > 0 and pid_val not in pin_set and pid_val not in excl_seen:
+                        excl_seen.add(pid_val)
+                        excluded.append(pid_val)
+    return pin_ids, excluded
 
 
 async def _fetch_platform_categories_tree(
@@ -1281,56 +1396,32 @@ def _verify_candidate_category_for_game(
     return None
 
 
-async def resolve_category_for_opportunity(
+_ROOT_PLATI_CATEGORY_IDS: frozenset[int] = frozenset({5, 10, 7682, 20882})
+
+
+def _extract_product_sales_count(payload: dict[str, Any]) -> int:
+    """Extract sales count from a Digiseller /api/products/{id}/data payload."""
+    prod = payload.get("product") if isinstance(payload.get("product"), dict) else payload
+    if not isinstance(prod, dict):
+        return 0
+    stats = prod.get("statistics") if isinstance(prod.get("statistics"), dict) else {}
+    for raw in (stats.get("sales"), prod.get("sales"), prod.get("cnt_sell")):
+        try:
+            if raw is not None:
+                return max(0, int(raw))
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+async def _match_game_dictionary_category(
     *,
     game_title: str,
-    competitor_ids: Sequence[int] = (),
+    flat_entries: list[dict[str, Any]],
     digiseller_client: Optional[DigisellerClient] = None,
     explicit_subcategory_id: Optional[int] = None,
-) -> tuple[int, Optional[int], str, str]:
-    """
-    Strict 3-tier game-aware Plati category resolver:
-      1. Inspect #1 verified competitor via ``GET /api/products/{comp_id}/data`` and
-         verify via Plati's category dictionary that the category belongs to the target
-         game or generic Xbox/Games keys (never a mismatched franchise like GTA for FC 27).
-      2. Match normalized game title tokens against ``get_platform_categories()`` /
-         ``get_platform_subcategories()`` (e.g. ``EA Sports FC (FIFA) > Game Keys``).
-      3. Fall back ONLY to generic ``Activation keys > Games > Miscellaneous`` (20887).
-    """
-    raw_tree = await _fetch_platform_categories_tree(digiseller_client)
-    flat_entries = _flatten_plati_categories(raw_tree)
-    by_id = {entry["id"]: entry for entry in flat_entries}
-
-    # Tier 1: Verified competitor listing
-    for comp_id in competitor_ids[:2]:
-        comp_payload = await _fetch_competitor_product_data(comp_id, digiseller_client)
-        if not comp_payload:
-            continue
-        prod = (
-            comp_payload.get("product")
-            if isinstance(comp_payload.get("product"), dict)
-            else comp_payload
-        )
-        comp_title = str(prod.get("name") or prod.get("title") or "") if isinstance(prod, dict) else ""
-        cand_cat_id = _extract_competitor_category_id(comp_payload)
-        if cand_cat_id <= 0:
-            continue
-        verified_name = _verify_candidate_category_for_game(
-            cand_cat_id,
-            game_title=game_title,
-            by_id=by_id,
-            competitor_title=comp_title,
-        )
-        if verified_name is not None:
-            return cand_cat_id, explicit_subcategory_id, verified_name, "competitor"
-        logger.warning(
-            "Rejected mismatched competitor #{} category_id={} for game {!r}",
-            comp_id,
-            cand_cat_id,
-            game_title,
-        )
-
-    # Tier 2: Digiseller Platform Category Dictionary match
+) -> Optional[tuple[int, Optional[int], str, str]]:
+    """Tier 2: Match normalized game title against Digiseller's Plati category dictionary."""
     best_match: Optional[tuple[int, int, dict[str, Any]]] = None
     for entry in flat_entries:
         if entry["is_disqualified"] or entry["is_generic"]:
@@ -1357,7 +1448,6 @@ async def resolve_category_for_opportunity(
                 str(matched_entry["path"]),
                 "dictionary",
             )
-        # Branch matched (e.g. can_add=False with no inline children): check subcategories
         subcats = await _fetch_platform_subcategories(int(matched_entry["id"]), digiseller_client)
         for sub in subcats:
             if sub.get("can_add") is False:
@@ -1375,6 +1465,134 @@ async def resolve_category_for_opportunity(
                         f"{matched_entry['path']} > {sub_en or sub_ru}",
                         "dictionary",
                     )
+    return None
+
+
+async def resolve_consensus_plati_category(
+    *,
+    game_title: str,
+    competitor_ids: Sequence[int] = (),
+    digiseller_client: Optional[DigisellerClient] = None,
+    explicit_subcategory_id: Optional[int] = None,
+    max_competitors: int = 5,
+    competitor_sales_hints: Optional[dict[int, int]] = None,
+    competitor_payloads: Optional[dict[int, dict[str, Any]]] = None,
+) -> tuple[int, Optional[int], str, str]:
+    """
+    Competitor-Consensus Plati category resolver:
+      1. Inspect Top 3–5 verified selling Xbox 25-digit key competitors, reject
+         generic root / unrelated franchise / account categories, and pick the
+         **Majority-Vote (Consensus) `category_id`** (tie-broken by highest total sales).
+      2. If all verified competitors only landed in generic ``Miscellaneous (20887)``,
+         check Plati's platform dictionary first for an exact game category.
+      3. Fall back to ``Activation keys > Games > Miscellaneous`` (20887).
+    """
+    raw_tree = await _fetch_platform_categories_tree(digiseller_client)
+    flat_entries = _flatten_plati_categories(raw_tree)
+    by_id = {entry["id"]: entry for entry in flat_entries}
+
+    top_ids = [int(cid) for cid in competitor_ids if int(cid) > 0][: max(3, min(5, int(max_competitors)))]
+
+    async def _get_payload(cid: int) -> tuple[int, Optional[dict[str, Any]]]:
+        if competitor_payloads and cid in competitor_payloads:
+            return cid, competitor_payloads[cid]
+        return cid, await _fetch_competitor_product_data(cid, digiseller_client)
+
+    fetched: list[tuple[int, Optional[dict[str, Any]]]] = []
+    if top_ids:
+        fetched = list(await asyncio.gather(*(_get_payload(cid) for cid in top_ids)))
+
+    votes: dict[int, dict[str, Any]] = {}
+    for idx, (comp_id, comp_payload) in enumerate(fetched):
+        if not isinstance(comp_payload, dict):
+            continue
+        prod = (
+            comp_payload.get("product")
+            if isinstance(comp_payload.get("product"), dict)
+            else comp_payload
+        )
+        comp_title = (
+            str(prod.get("name") or prod.get("title") or "")
+            if isinstance(prod, dict)
+            else ""
+        )
+        cand_cat_id = _extract_competitor_category_id(comp_payload)
+        if cand_cat_id <= 0 or cand_cat_id in _ROOT_PLATI_CATEGORY_IDS:
+            continue
+        verified_name = _verify_candidate_category_for_game(
+            cand_cat_id,
+            game_title=game_title,
+            by_id=by_id,
+            competitor_title=comp_title,
+        )
+        if verified_name is None:
+            logger.warning(
+                "Rejected mismatched competitor #{} category_id={} for game {!r}",
+                comp_id,
+                cand_cat_id,
+                game_title,
+            )
+            continue
+
+        entry = by_id.get(cand_cat_id)
+        builtin = _BUILTIN_PLATI_CATEGORIES.get(cand_cat_id)
+        is_generic = (
+            bool(entry["is_generic"])
+            if entry is not None
+            else (
+                bool(builtin[1])
+                if builtin is not None
+                else cand_cat_id == DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID
+            )
+        )
+        sales_val = _extract_product_sales_count(comp_payload)
+        if sales_val <= 0 and competitor_sales_hints and comp_id in competitor_sales_hints:
+            sales_val = max(0, int(competitor_sales_hints[comp_id] or 0))
+
+        bucket = votes.get(cand_cat_id)
+        if bucket is None:
+            votes[cand_cat_id] = {
+                "cat_id": cand_cat_id,
+                "name": verified_name,
+                "votes": 1,
+                "total_sales": sales_val,
+                "is_generic": is_generic,
+                "first_idx": idx,
+            }
+        else:
+            bucket["votes"] += 1
+            bucket["total_sales"] += sales_val
+
+    dict_match = await _match_game_dictionary_category(
+        game_title=game_title,
+        flat_entries=flat_entries,
+        digiseller_client=digiseller_client,
+        explicit_subcategory_id=explicit_subcategory_id,
+    )
+
+    if votes:
+        ranked_votes = sorted(
+            votes.values(),
+            key=lambda item: (
+                int(item["votes"]),
+                1 if not item["is_generic"] else 0,
+                int(item["total_sales"]),
+                -int(item["first_idx"]),
+            ),
+            reverse=True,
+        )
+        winner = ranked_votes[0]
+        if winner["is_generic"] and dict_match is not None:
+            return dict_match
+        return (
+            int(winner["cat_id"]),
+            explicit_subcategory_id,
+            str(winner["name"]),
+            "competitor_consensus",
+        )
+
+    if dict_match is not None:
+        return dict_match
 
     # Tier 3: Safe generic Xbox / Activation Keys Games fallback (NEVER arbitrary franchise)
     generic_entry = by_id.get(DEFAULT_GENERIC_DIGISELLER_CATEGORY_ID)
@@ -1396,6 +1614,22 @@ async def resolve_category_for_opportunity(
         explicit_subcategory_id,
         DEFAULT_DIGISELLER_CATEGORY_NAME,
         "generic_fallback",
+    )
+
+
+async def resolve_category_for_opportunity(
+    *,
+    game_title: str,
+    competitor_ids: Sequence[int] = (),
+    digiseller_client: Optional[DigisellerClient] = None,
+    explicit_subcategory_id: Optional[int] = None,
+) -> tuple[int, Optional[int], str, str]:
+    """Resolve Plati placement using majority-vote Competitor Consensus -> Dictionary -> Miscellaneous."""
+    return await resolve_consensus_plati_category(
+        game_title=game_title,
+        competitor_ids=competitor_ids,
+        digiseller_client=digiseller_client,
+        explicit_subcategory_id=explicit_subcategory_id,
     )
 
 
@@ -1481,6 +1715,7 @@ def _format_dry_run_preview_summary(
         f"• Xbox Store ID: {xbox_product_id}\n"
         f"• Digiseller Product ID: {stored_product_id} (simulated — no live Plati product created)\n"
         f"• Plati Listing URL (DRY_RUN): {plati_url}\n"
+        f"📂 Placement: {category_name} (#{category_id})\n"
         f"• Plati Category: {category_name} (ID: {category_id}) | Auto-Code Count: -1 (unlimited)\n"
         f"• Delivery Redirect URL: {portal_url}\n"
         f"• Sell Price: ${sell_price:.2f} | Expected Net Profit: ${net_profit:.2f}\n"
@@ -1816,6 +2051,35 @@ async def publish_opportunity_listing(
                         f"⚠️ Optional +$2 Activation Help parameter failed (non-fatal){code_tag}: {err_msg}"
                     )
                     option_status_line = f"FAILED{code_tag} ({err_msg})"
+
+            # Lightweight post-publish placement check & auto-repair if Digiseller placed elsewhere
+            if not settings.DRY_RUN and product_id > 0:
+                live_payload = await _fetch_competitor_product_data(product_id, client)
+                if isinstance(live_payload, dict):
+                    live_cat_id = _extract_competitor_category_id(live_payload)
+                    if live_cat_id > 0 and live_cat_id != category_id:
+                        logger.warning(
+                            "Post-publish category mismatch on product_id={} (live={} vs target={}); repairing.",
+                            product_id,
+                            live_cat_id,
+                            category_id,
+                        )
+                        upd_fn = getattr(client, "update_product_category", None)
+                        if callable(upd_fn):
+                            try:
+                                maybe_upd = upd_fn(
+                                    product_id,
+                                    category_id,
+                                    subcategory_id=subcategory_id,
+                                )
+                                if inspect.isawaitable(maybe_upd):
+                                    await maybe_upd
+                            except Exception as cat_upd_exc:
+                                logger.warning(
+                                    "Non-fatal post-publish category repair failed for product_id={}: {}",
+                                    product_id,
+                                    cat_upd_exc,
+                                )
     except PanicStopError as exc:
         await _revert_opportunity_status(session_factory, opp_id, prev_status)
         return False, f"⛔ PANIC_STOP blocked publishing: {exc}"
@@ -1841,6 +2105,7 @@ async def publish_opportunity_listing(
             opp.status = prev_status
             return False, "❌ Digiseller API returned invalid product_id=0 in live mode."
 
+        pin_ids, excl_ids = await _collect_competitor_pin_and_exclude_ids(session, opp, max_pins=5)
         listing = DigisellerListing(
             digiseller_product_id=stored_product_id,
             xbox_product_id=opp.xbox_product_id,
@@ -1848,8 +2113,21 @@ async def publish_opportunity_listing(
             is_active=True,
             category_id=category_id,
             subcategory_id=subcategory_id,
+            pinned_competitor_ids=dump_competitor_id_list(pin_ids) if pin_ids else None,
+            excluded_competitor_ids=dump_competitor_id_list(excl_ids) if excl_ids else None,
         )
         session.add(listing)
+
+        floor_key = listing_floor_key(stored_product_id)
+        existing_floor_row = await session.get(SystemSetting, floor_key)
+        tiered_floor = compute_tiered_floor_price(
+            xbox_cost,
+            funding_rate,
+            settings.total_fee_decimal,
+            tier_reference_price_usd=sell_price,
+        )
+        if existing_floor_row is None:
+            session.add(SystemSetting(key=floor_key, value=f"{tiered_floor:.2f}"))
 
         opp.suggested_sell_price_usd = float(sell_price)
         opp.expected_net_profit_usd = (
@@ -1897,6 +2175,7 @@ async def publish_opportunity_listing(
         f"{warn_block}"
         f"• Digiseller Product ID: {stored_product_id}\n"
         f"• Plati Listing URL: {plati_url}\n"
+        f"📂 Placement: {category_name} (#{category_id})\n"
         f"• Plati Category: {category_name} (ID: {category_id})\n"
         f"{opt_live_line}"
         f"• Unique Code Verification: Automatic ({delivery_form_url})\n"
@@ -2446,6 +2725,110 @@ async def cb_confirm_publish(
                 await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
     else:
         logger.warning("Confirm publish failed for opp #{}: {}", opp_id, reply_text)
+    await _reply_callback(callback, reply_text, bot=bot)
+
+
+async def cb_quick_publish(
+    callback: CallbackQuery,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    state: Optional[FSMContext] = None,
+) -> None:
+    """Handle [⚡ نشر فوري] (quick_pub:{opp_id}) with live profit/breakeven guard & zero-touch setup."""
+    opp_id = _parse_opp_id_from_callback(callback.data, "quick_pub:")
+    if opp_id is None:
+        await _safe_answer_callback(
+            callback, "Invalid opportunity ID.", show_alert=True, bot=bot
+        )
+        return
+
+    sf = resolve_session_factory(session_factory)
+    actor_uid = _extract_actor_uid(callback)
+    async with sf() as session:
+        if await is_panic_stopped(session):
+            await _safe_answer_callback(callback, "PANIC_STOP active.", bot=bot)
+            await _reply_callback(
+                callback,
+                "⛔ PANIC_STOP is active — publishing blocked. Run /resume first.\n"
+                "الإيقاف الطارئ مفعل — تم منع النشر.",
+                bot=bot,
+            )
+            return
+
+        opp = await session.get(MarketOpportunity, opp_id)
+        if opp is None:
+            await _safe_answer_callback(
+                callback, f"Opportunity #{opp_id} not found.", show_alert=True, bot=bot
+            )
+            return
+        game = await session.get(XboxGame, opp.xbox_product_id)
+        if game is None:
+            await _safe_answer_callback(
+                callback, f"XboxGame {opp.xbox_product_id} not found.", show_alert=True, bot=bot
+            )
+            return
+
+        sell_price = _d2(opp.suggested_sell_price_usd)
+        xbox_cost = _resolve_xbox_cost(game)
+        funding_rate = Decimal(str(opp.effective_funding_rate))
+        breakeven = calculate_breakeven_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=funding_rate,
+            total_fee_pct=settings.total_fee_decimal,
+        )
+        net_profit = calculate_net_profit(
+            sell_price_usd=sell_price,
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=funding_rate,
+            total_fee_pct=settings.total_fee_decimal,
+        )
+        if sell_price < breakeven or net_profit <= Decimal("0.00"):
+            msg = (
+                f"⛔ Safety guard blocked Quick Publish for #{opp_id}: "
+                f"sell ${sell_price:.2f} <= breakeven ${breakeven:.2f} "
+                f"(net profit ${net_profit:.2f})."
+            )
+            await _safe_answer_callback(callback, "Unsafe price vs breakeven.", show_alert=True, bot=bot)
+            await _reply_callback(callback, msg, bot=bot)
+            return
+
+        portal_url = _resolve_portal_url()
+        comp_ids = await _collect_competitor_ids(session, opp)
+        explicit_subcat_id = await _resolve_optional_subcategory_id(session)
+        game_data = _build_game_data(game)
+
+    await _safe_answer_callback(callback, "Quick publishing to Plati...", bot=bot)
+
+    category_id, subcategory_id, category_name, _ = await resolve_consensus_plati_category(
+        game_title=game_data.title,
+        competitor_ids=comp_ids,
+        digiseller_client=digiseller_client,
+        explicit_subcategory_id=explicit_subcat_id,
+    )
+    copy = await generate_listing_copy(game_data, portal_url)
+
+    ok, reply_text = await publish_opportunity_listing(
+        opp_id,
+        session_factory=sf,
+        digiseller_client=digiseller_client,
+        custom_sell_price_usd=sell_price,
+        custom_title_en=copy.title_en,
+        custom_title_ru=copy.title_ru,
+        custom_description_en=copy.description_en,
+        custom_description_ru=copy.description_ru,
+        custom_category_id=category_id,
+        custom_subcategory_id=subcategory_id,
+        custom_category_name=category_name,
+    )
+    if ok:
+        if state is not None:
+            await state.clear()
+        if actor_uid is not None:
+            async with sf() as session:
+                await _delete_setting(session, f"{ADMIN_DRAFT_EDIT_PREFIX}{actor_uid}")
+    else:
+        logger.warning("Quick publish failed for opp #{}: {}", opp_id, reply_text)
     await _reply_callback(callback, reply_text, bot=bot)
 
 
@@ -3235,6 +3618,7 @@ def build_deal_cards_router(admin_id: Optional[int] = None) -> Router:
 
     # Inline button callbacks
     router.callback_query.register(cb_preview_deal, F.data.startswith("preview:"))
+    router.callback_query.register(cb_quick_publish, F.data.startswith("quick_pub:"))
     router.callback_query.register(cb_approve_deal, F.data.startswith("approve:"))
     router.callback_query.register(cb_confirm_publish, F.data.startswith("confirm_pub:"))
     router.callback_query.register(

@@ -449,6 +449,7 @@ class TestTitlePlatformDeduplicationAndLimits:
         assert "ключ" in copy.title_ru.lower()
         assert "(US)" in copy.title_en
         assert "(US)" in copy.title_ru
+
         assert copy.title_en.lower().count("ultimate") == 1
 
     def test_very_long_title_with_xbox_noise_stays_under_100_chars_and_keeps_key(self):
@@ -474,6 +475,7 @@ class TestTitlePlatformDeduplicationAndLimits:
         assert "ключ" in copy.title_ru.lower()
         assert "(US)" in copy.title_en
         assert "(US)" in copy.title_ru
+
 
     @pytest.mark.asyncio
     async def test_llm_title_with_duplicated_platform_and_overlength_is_cleaned(
@@ -520,3 +522,43 @@ class TestTitlePlatformDeduplicationAndLimits:
         assert "ключ" in copy.title_ru.lower()
         assert "(US)" in copy.title_en
         assert "(US)" in copy.title_ru
+
+    @pytest.mark.parametrize(
+        "raw_title,edition_in,forbidden",
+        [
+            ("Dying Light 2: Stay Human - Reloaded Edition", "Standard", "Standard Edition"),
+            ("Dying Light 2: Stay Human - Reloaded Edition", "Reloaded Edition", "Standard Edition"),
+            ("Borderlands 3: Game of the Year Edition", "Standard", "Standard Edition"),
+            ("Witcher 3: Complete Edition", "Standard", "Standard Edition"),
+            ("Metro Saga Bundle", "Standard", "Standard Edition"),
+            ("Spyro Reignited Trilogy", "Standard", "Standard Edition"),
+            ("Dark Souls Remastered", "Standard", "Standard Edition"),
+            ("Death Stranding Director's Cut", "Standard", "Standard Edition"),
+            ("Ori Definitive Edition", "Standard", "Standard Edition"),
+            ("Metro Exodus Enhanced Edition", "Standard", "Standard Edition"),
+            ("Halo: The Master Chief Collection", "Standard", "Standard Edition"),
+            ("Fallout 4 GOTY", "Standard", "Standard Edition"),
+        ],
+    )
+    async def test_no_redundant_standard_edition_on_edition_or_bundle_titles(
+        self, monkeypatch, tmp_path: Path, raw_title: str, edition_in: str, forbidden: str
+    ):
+        from src.modules.digiseller_client.listing_generator import COMPACT_TITLE_LENGTH
+
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        monkeypatch.chdir(tmp_path)
+        game = _sample_game(title=raw_title, edition=edition_in)
+        copy = await generate_listing_copy(game, "https://portal.example.com/redeem")
+
+        assert forbidden.lower() not in copy.title_en.lower()
+        assert forbidden.lower() not in copy.title_ru.lower()
+        assert len(copy.title_en) <= COMPACT_TITLE_LENGTH
+        assert len(copy.title_ru) <= COMPACT_TITLE_LENGTH
+        assert "key" in copy.title_en.lower()
+        assert "ключ" in copy.title_ru.lower()
+        assert "(US)" in copy.title_en
+        assert "(US)" in copy.title_ru
+        # Reloaded Edition must appear at most once
+        if "reloaded edition" in raw_title.lower():
+            assert copy.title_en.lower().count("reloaded edition") == 1
+

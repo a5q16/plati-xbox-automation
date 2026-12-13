@@ -1699,3 +1699,160 @@ async def test_publish_opportunity_wires_auto_verify_without_leaking_portal_in_d
     assert kw["verify_url"] == "https://my-shop.vercel.app/redeem"
     assert ".vercel.app" not in kw["description"]
     assert ".vercel.app" not in kw["description_ru"]
+
+
+async def test_consensus_category_majority_vote_and_zero_touch_publish_and_quick_pub(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify:
+      1. resolve_consensus_plati_category picks Majority-Vote category across top 3–5 verified
+         Xbox key competitors (tie-broken by highest total sales) & rejects wrong/root categories.
+      2. publish_opportunity_listing + quick_pub:{opp_id}:
+         - auto-pins top verified competitors + auto-excludes flagged anomalies on DigisellerListing
+         - persists tiered LISTING_FLOOR:{new_pid}
+         - runs post-publish get_product_data placement check & calls update_product_category on mismatch
+         - prints Placement line & blocks unsafe below-breakeven quick publish.
+      3. /fix_categories command + fix_categories_apply callback registered in ADMIN_COMMANDS & router.
+    """
+    from src.db.models import DigisellerListing, SystemSetting
+    from src.modules.market_scanner.repricer import (
+        listing_floor_key,
+        parse_competitor_id_list,
+        save_plati_comp_cache,
+    )
+    from src.modules.telegram_bot import deal_cards as dc_mod
+    from src.modules.telegram_bot.bot import ADMIN_COMMANDS
+    from src.modules.telegram_bot.deal_cards import (
+        build_deal_cards_router,
+        resolve_consensus_plati_category,
+    )
+    from src.modules.telegram_bot.handlers import build_admin_router
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(dc_mod, "DIGISELLER_CREATE_INDEX_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(dc_mod, "DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS", 0.0)
+
+    # 1. Consensus voting test (2 competitors in 22693 vs 1 in 20887; 1 rejected root/wrong franchise)
+    tree = [
+        {"id": 10, "name": [{"locale": "en-US", "value": "Activation keys"}], "can_add": False},
+        {"id": 20887, "name": [{"locale": "en-US", "value": "Activation keys > Games > Miscellaneous"}], "can_add": True},
+        {"id": 20884, "name": [{"locale": "en-US", "value": "Activation keys > Games > GTA"}], "can_add": True},
+        {"id": 22693, "name": [{"locale": "en-US", "value": "Activation keys > Games > Dying Light"}], "can_add": True},
+    ]
+    pdata = {
+        101: {"product": {"id": 101, "name": "Dying Light 2 Xbox Key", "section_id": 20887, "statistics": {"sales": 5}}},
+        102: {"product": {"id": 102, "name": "Dying Light 2 Xbox Key", "section_id": 22693, "statistics": {"sales": 20}}},
+        103: {"product": {"id": 103, "name": "Dying Light 2 Xbox Key", "section_id": 22693, "statistics": {"sales": 80}}},
+        104: {"product": {"id": 104, "name": "Dying Light 2 Wrong Cat", "section_id": 20884, "statistics": {"sales": 500}}},
+        105: {"product": {"id": 105, "name": "Dying Light 2 Root Cat", "section_id": 10, "statistics": {"sales": 999}}},
+    }
+    mock_cat_client = MagicMock(spec=DigisellerClient)
+    mock_cat_client.get_platform_categories = AsyncMock(return_value=tree)
+    mock_cat_client.get_product_data = AsyncMock(side_effect=lambda pid: pdata.get(int(pid)))
+
+    cid, _, cname, csrc = await resolve_consensus_plati_category(
+        game_title="Dying Light 2 Stay Human",
+        competitor_ids=[101, 102, 103, 104, 105],
+        digiseller_client=mock_cat_client,
+    )
+    assert cid == 22693
+    assert "Dying Light" in cname
+    assert csrc == "competitor_consensus"
+
+    # 2. 1-tap quick_pub with auto-pin, auto-exclude, tiered <$20 floor, post-publish repair
+    opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NDL2QUICK01",
+        title="Dying Light 2 Stay Human",
+        edition="Standard",
+        list_price=39.99,
+        sale_price=10.00,
+        is_on_sale=True,
+        competitor_price=14.00,
+        competitor_product_id="102",
+        suggested_sell=13.50,
+        expected_profit=4.33,
+    )
+    async with db_setup() as session:
+        await save_plati_comp_cache(
+            session,
+            "9NDL2QUICK01",
+            {"id_cb": 55, "competitor_pids": [102, 103, 101], "excluded_pids": [999111]},
+        )
+        await session.commit()
+
+    new_pid = 6520100
+    pdata[new_pid] = {"product": {"id": new_pid, "name": "New", "section_id": 20884}}  # wrong placement!
+
+    mock_pub = build_mock_digiseller(product_id=new_pid)
+    mock_pub.get_platform_categories = AsyncMock(return_value=tree)
+    mock_pub.get_product_data = AsyncMock(side_effect=lambda pid: pdata.get(int(pid)))
+    mock_pub.update_product_category = AsyncMock(return_value={"retval": 0})
+
+    bot = RecordingBot()
+    dp = Dispatcher()
+    dp.include_router(build_deal_cards_router())
+    dp.workflow_data.update(session_factory=db_setup, digiseller_client=mock_pub)
+
+    await dp.feed_update(bot, make_callback_update(f"quick_pub:{opp_id}", update_id=901))  # type: ignore[arg-type]
+    assert len(bot.sent_messages) >= 1
+    pub_msg = bot.sent_messages[-1]
+    assert "📂 Placement:" in pub_msg and "(#22693)" in pub_msg
+    # Post-publish mismatch 20884 vs 22693 triggered update_product_category repair
+    mock_pub.update_product_category.assert_awaited_once_with(new_pid, 22693, subcategory_id=None)
+
+    async with db_setup() as session:
+        row = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == new_pid)
+        )
+        assert row is not None
+        assert row.category_id == 22693
+        assert parse_competitor_id_list(row.pinned_competitor_ids) == [102, 103, 101]
+        assert parse_competitor_id_list(row.excluded_competitor_ids) == [999111]
+        fl = await session.get(SystemSetting, listing_floor_key(new_pid))
+        assert fl is not None and Decimal(fl.value) >= Decimal("9.95")
+
+    # Unsafe quick_pub (< breakeven) is blocked cleanly without creating product
+    bad_opp_id = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NBADQUICK02",
+        title="Loss Game",
+        edition="Standard",
+        list_price=30.00,
+        sale_price=20.00,
+        is_on_sale=True,
+        competitor_price=10.00,
+        competitor_product_id="101",
+        suggested_sell=10.00,
+        expected_profit=1.00,
+    )
+    mock_pub.create_uniquefixed_product.reset_mock()
+    await dp.feed_update(bot, make_callback_update(f"quick_pub:{bad_opp_id}", update_id=902))  # type: ignore[arg-type]
+    assert "Safety guard blocked Quick Publish" in bot.sent_messages[-1]
+    assert mock_pub.create_uniquefixed_product.await_count == 0
+
+    # 3. /fix_categories command in ADMIN_COMMANDS & router + inline button
+    import httpx
+
+    assert any(c.command == "fix_categories" for c in ADMIN_COMMANDS)
+    admin_dp = Dispatcher()
+    admin_dp.include_router(build_admin_router())
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"retval": 0, "content": {"items": []}}))
+    ) as fake_http:
+        admin_dp.workflow_data.update(
+            session_factory=db_setup,
+            digiseller_client=mock_pub,
+            http_client=fake_http,
+        )
+        bot_admin = RecordingBot()
+        await admin_dp.feed_update(bot_admin, make_message_update("/fix_categories", update_id=903))  # type: ignore[arg-type]
+    assert len(bot_admin.sent_payloads) >= 1
+    _, audit_msg, audit_markup = bot_admin.sent_payloads[-1]
+    assert "Plati Category" in audit_msg
+    assert audit_markup is not None
+    assert audit_markup.inline_keyboard[0][0].callback_data == "fix_categories_apply"
+

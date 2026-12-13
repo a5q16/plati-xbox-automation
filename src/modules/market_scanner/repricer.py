@@ -532,6 +532,108 @@ def calculate_breakeven_sell_price(
     )
 
 
+def _extract_sales_count_from_list2(entry: Any) -> Optional[int]:
+    """Extract non-hidden sales count from a raw Digiseller ``list2`` entry."""
+    if not isinstance(entry, dict):
+        return None
+    stats = entry.get("statistics") if isinstance(entry.get("statistics"), dict) else {}
+    if stats.get("sales_hidden") in (1, "1", True) or entry.get("cnt_sell_hidden") in (1, "1", True):
+        return None
+    for raw in (
+        stats.get("sales"),
+        stats.get("sells"),
+        entry.get("sales_count"),
+        entry.get("cnt_sell"),
+        entry.get("sales"),
+    ):
+        if raw is not None:
+            try:
+                val = int(raw)
+                return val if val >= 0 else None
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def compute_tiered_min_profit_usd(
+    reference_price_usd: int | float | str | Decimal,
+) -> Decimal:
+    """
+    Return the automatic price-tiered minimum profit margin:
+    - < $20.00 (impulse): $1.00
+    - $20.00 to < $50.00 (mid-ticket): $1.50
+    - >= $50.00 (standard/AAA): $3.00
+    """
+    price = _d(reference_price_usd)
+    if price < Decimal("20.00"):
+        return Decimal("1.00")
+    if price < Decimal("50.00"):
+        return Decimal("1.50")
+    return Decimal("3.00")
+
+
+def compute_tiered_floor_price(
+    xbox_us_price_usd: int | float | str | Decimal,
+    funding_rate: int | float | str | Decimal,
+    total_fee_pct: int | float | str | Decimal,
+    *,
+    tier_reference_price_usd: Optional[int | float | str | Decimal] = None,
+) -> Decimal:
+    """
+    Compute the zero-touch repricer floor using the listing's price tier,
+    strictly clamped >= mathematical breakeven + tier margin.
+    """
+    xbox_cost = _d(xbox_us_price_usd)
+    rate = _d(funding_rate)
+    fee_pct = _d(total_fee_pct)
+    ref_price = (
+        _d(tier_reference_price_usd)
+        if tier_reference_price_usd is not None and _d(tier_reference_price_usd) > Decimal("0")
+        else xbox_cost
+    )
+    tier_profit = compute_tiered_min_profit_usd(ref_price)
+    breakeven = calculate_breakeven_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=rate,
+        total_fee_pct=fee_pct,
+    )
+    min_sell_for_profit = calculate_min_sell_price(
+        xbox_us_price_usd=xbox_cost,
+        funding_rate=rate,
+        min_profit_usd=tier_profit,
+        total_fee_pct=fee_pct,
+    )
+    return max(min_sell_for_profit, _round2(breakeven + tier_profit))
+
+
+def compute_launch_undercut(
+    competitor_price_usd: int | float | str | Decimal,
+    *,
+    min_undercut_usd: Optional[int | float | str | Decimal] = None,
+    max_undercut_usd: Optional[int | float | str | Decimal] = None,
+) -> Decimal:
+    """
+    Compute the 0-sales launch boost undercut:
+    ``clamp(1.5% of competitor_price, REPRICER_LAUNCH_UNDERCUT_MIN_USD, MAX_USD)``.
+    """
+    lo = _round2(
+        _d(
+            min_undercut_usd
+            if min_undercut_usd is not None
+            else settings.repricer_launch_undercut_min_decimal
+        )
+    )
+    hi = _round2(
+        _d(
+            max_undercut_usd
+            if max_undercut_usd is not None
+            else settings.repricer_launch_undercut_max_decimal
+        )
+    )
+    pct_cut = _round2(_round2(_d(competitor_price_usd)) * Decimal("0.015"))
+    return max(lo, min(hi, pct_cut))
+
+
 def compute_reprice_decision(
     current_price_usd: int | float | str | Decimal,
     xbox_us_price_usd: int | float | str | Decimal,
@@ -543,6 +645,9 @@ def compute_reprice_decision(
     min_change_usd: int | float | str | Decimal = Decimal("0.02"),
     custom_floor_price_usd: Optional[int | float | str | Decimal] = None,
     *,
+    own_sales_count: Optional[int] = None,
+    launch_undercut_min_usd: Optional[int | float | str | Decimal] = None,
+    launch_undercut_max_usd: Optional[int | float | str | Decimal] = None,
     fail_closed_mode: Optional[Literal["stale", "uncertain", "no_competitor"]] = None,
 ) -> RepriceDecision:
     """
@@ -622,7 +727,27 @@ def compute_reprice_decision(
             reason = "No active key competitors; holding current price."
     else:
         comp_price = _round2(_d(lowest_active_competitor_usd))
-        candidate = _round2(comp_price - undercut)
+        is_launch_boost = own_sales_count is not None and int(own_sales_count) < 2
+        eff_undercut = (
+            compute_launch_undercut(
+                comp_price,
+                min_undercut_usd=launch_undercut_min_usd,
+                max_undercut_usd=launch_undercut_max_usd,
+            )
+            if is_launch_boost
+            else undercut
+        )
+        raw_candidate = _round2(comp_price - eff_undercut)
+        candidate = (
+            max(floor_price, raw_candidate)
+            if (is_launch_boost and comp_price >= floor_price)
+            else raw_candidate
+        )
+        launch_note = (
+            f" [0-sales launch boost, sales={int(own_sales_count)}]"
+            if is_launch_boost and own_sales_count is not None
+            else ""
+        )
 
         if candidate >= floor_price:
             if curr < floor_price:
@@ -639,12 +764,12 @@ def compute_reprice_decision(
                 target_price = candidate
                 action = "undercut"
                 should_update = True
-                reason = f"Undercutting competitor (${comp_price:.2f}) by ${undercut:.2f}."
+                reason = f"Undercutting competitor (${comp_price:.2f}) by ${eff_undercut:.2f}{launch_note}."
             else:
                 target_price = candidate
                 action = "recover_up"
                 should_update = True
-                reason = f"Recovering price upward toward competitor (${comp_price:.2f} - ${undercut:.2f})."
+                reason = f"Recovering price upward toward competitor (${comp_price:.2f} - ${eff_undercut:.2f}){launch_note}."
         else:
             # Competitor breached our hard stop-loss floor — never sell at a loss
             stop_loss_hit = True
@@ -1308,6 +1433,7 @@ class RepricerService:
         updated_caches: dict[str, dict[str, Any]] = {}
         errors_by_digi_pid: dict[int, Exception] = {}
         uncertain_by_digi_pid: dict[int, str] = {}
+        own_sales_by_pid: dict[int, int] = {}
 
         if use_fast_hybrid:
             all_batch_pids: list[int] = list(
@@ -1321,9 +1447,19 @@ class RepricerService:
             prefetched_list2: dict[int, dict[str, Any]] = {}
             list2_batch_failed = False
             list2_error_detail: Optional[str] = None
-            if all_batch_pids:
+            own_pids = [
+                int(l.digiseller_product_id)
+                for l, _, _ in active_rows
+                if int(l.digiseller_product_id or 0) > 0
+            ]
+            request_list2_pids = (
+                list(dict.fromkeys([*all_batch_pids, *own_pids]))
+                if all_batch_pids
+                else []
+            )
+            if request_list2_pids:
                 try:
-                    prefetched_list2 = await plati_analyzer.fetch_products_list2(all_batch_pids)
+                    prefetched_list2 = await plati_analyzer.fetch_products_list2(request_list2_pids)
                     if getattr(plati_analyzer, "last_list2_failed", False):
                         list2_batch_failed = True
                         list2_error_detail = "POST /api/products/list2 failed or timed out"
@@ -1331,6 +1467,11 @@ class RepricerService:
                     logger.warning("Repricer shared list2 batch failed: {}", exc)
                     list2_batch_failed = True
                     list2_error_detail = str(exc)
+
+            for opid in own_pids:
+                sc = _extract_sales_count_from_list2(prefetched_list2.get(opid))
+                if sc is not None:
+                    own_sales_by_pid[opid] = sc
 
             refresh_params = set(
                 inspect.signature(plati_analyzer.refresh_cached_competitors).parameters.keys()
@@ -1520,6 +1661,7 @@ class RepricerService:
                     undercut_usd=undercut,
                     min_change_usd=min_change,
                     custom_floor_price_usd=custom_floor,
+                    own_sales_count=own_sales_by_pid.get(listing.digiseller_product_id),
                     fail_closed_mode=fail_mode,
                 )
                 outcome = RepriceListingOutcome(
@@ -1614,6 +1756,7 @@ class RepricerService:
                 undercut_usd=undercut,
                 min_change_usd=min_change,
                 custom_floor_price_usd=custom_floor,
+                own_sales_count=own_sales_by_pid.get(listing.digiseller_product_id),
                 fail_closed_mode=fail_closed_mode,
             )
 

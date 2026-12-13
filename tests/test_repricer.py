@@ -3063,9 +3063,10 @@ async def test_phase4_pin_exclude_commands_inline_callbacks_listings_and_audit_r
     )
     from src.modules.telegram_bot.bot import ADMIN_COMMANDS
 
-    assert len(ADMIN_COMMANDS) == 31
+    assert len(ADMIN_COMMANDS) == 32
     cmd_names = {c.command for c in ADMIN_COMMANDS}
     assert "link" in cmd_names
+    assert "fix_categories" in cmd_names
     assert "chat" in cmd_names
     assert "unpause" in cmd_names
     assert "pin_comp" in cmd_names
@@ -3657,3 +3658,159 @@ async def test_reprice_off_and_on_preserve_sales_fulfillment_and_listings_badge(
     async with db_setup() as session:
         flag2 = await session.get(SystemSetting, reprice_paused_key(6420751))
         assert flag2 is None or flag2.value == "false"
+
+
+async def test_zero_sales_launch_boost_undercut_and_tightening_at_two_sales(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify 0-sales launch boost in compute_reprice_decision & RepricerService.run_reprice_cycle:
+      - own_sales < 2 -> undercut by clamp(1.5% of comp_price, $0.15, $0.40), clamped >= hard_floor.
+      - own_sales >= 2 -> reverts to standard tight -$0.02 undercut.
+    """
+    from sqlalchemy import select
+    from src.modules.market_scanner.repricer import compute_tiered_floor_price, save_plati_comp_cache
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "REPRICER_LAUNCH_UNDERCUT_MIN_USD", 0.15)
+    monkeypatch.setattr(settings, "REPRICER_LAUNCH_UNDERCUT_MAX_USD", 0.40)
+
+    # 1. Pure decision tests across low / mid / high prices + floor clamping
+    d_low = compute_reprice_decision(
+        current_price_usd=Decimal("9.50"),
+        xbox_us_price_usd=Decimal("5.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("8.00"),
+        min_profit_usd=Decimal("1.00"),
+        total_fee_pct=Decimal("0.05"),
+        own_sales_count=0,  # 1.5% of $8.00 = $0.12 -> clamped to min $0.15 => $7.85
+    )
+    assert d_low.target_price_usd == Decimal("7.85")
+    assert d_low.action == "undercut"
+
+    d_mid = compute_reprice_decision(
+        current_price_usd=Decimal("28.00"),
+        xbox_us_price_usd=Decimal("16.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("25.00"),
+        min_profit_usd=Decimal("1.50"),
+        total_fee_pct=Decimal("0.05"),
+        own_sales_count=1,  # 1.5% of $25.00 = $0.375 -> $0.38 => $24.62
+    )
+    assert d_mid.target_price_usd == Decimal("24.62")
+
+    d_high = compute_reprice_decision(
+        current_price_usd=Decimal("64.00"),
+        xbox_us_price_usd=Decimal("45.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("60.00"),
+        min_profit_usd=Decimal("3.00"),
+        total_fee_pct=Decimal("0.05"),
+        own_sales_count=0,  # 1.5% of $60.00 = $0.90 -> clamped to max $0.40 => $59.60
+    )
+    assert d_high.target_price_usd == Decimal("59.60")
+
+    # Clamped >= hard_floor when launch undercut would cross floor while comp is above floor
+    d_floor = compute_reprice_decision(
+        current_price_usd=Decimal("12.00"),
+        xbox_us_price_usd=Decimal("8.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("10.05"),
+        min_profit_usd=Decimal("1.00"),
+        total_fee_pct=Decimal("0.05"),
+        custom_floor_price_usd=Decimal("10.00"),
+        own_sales_count=0,  # raw candidate = $9.90 < $10.00 floor -> clamped smoothly to $10.00
+    )
+    assert d_floor.target_price_usd == Decimal("10.00")
+    assert d_floor.stop_loss_hit is False
+
+    # Reverts to -$0.02 once sales_count >= 2
+    d_mature = compute_reprice_decision(
+        current_price_usd=Decimal("28.00"),
+        xbox_us_price_usd=Decimal("16.00"),
+        funding_rate=Decimal("0.85"),
+        lowest_active_competitor_usd=Decimal("25.00"),
+        min_profit_usd=Decimal("1.50"),
+        total_fee_pct=Decimal("0.05"),
+        own_sales_count=2,
+    )
+    assert d_mature.target_price_usd == Decimal("24.98")
+
+    # Tiered floor sanity check: <$20 -> breakeven + $1.00; $20-$50 -> +$1.50; >=$50 -> +$3.00
+    f_imp = compute_tiered_floor_price(Decimal("10.00"), Decimal("0.85"), Decimal("0.05"), tier_reference_price_usd=Decimal("12.00"))
+    f_mid = compute_tiered_floor_price(Decimal("25.00"), Decimal("0.85"), Decimal("0.05"), tier_reference_price_usd=Decimal("28.00"))
+    f_aaa = compute_tiered_floor_price(Decimal("55.00"), Decimal("0.85"), Decimal("0.05"), tier_reference_price_usd=Decimal("60.00"))
+    assert f_imp == Decimal("10.00")  # breakeven $8.95 -> min profit $1.00 => $10.00 (>= $9.95)
+    assert f_mid >= Decimal("23.95")
+    assert f_aaa >= Decimal("52.37")
+
+    # 2. Full RepricerService integration cycle inspecting own listing sales from list2
+    await _seed_listing(
+        db_setup,
+        configured_settings,
+        xbox_pid="9NLAUNCH0001",
+        title="Launch Boost Game",
+        xbox_sale_price=15.00,
+        digi_pid=6519001,
+        current_price=26.00,
+    )
+    async with db_setup() as session:
+        listing_row = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6519001)
+        )
+        assert listing_row is not None
+        listing_row.pinned_competitor_ids = "[881001]"
+        await save_plati_comp_cache(
+            session,
+            "9NLAUNCH0001",
+            {"id_cb": 55, "id_cs": [], "competitor_pids": [881001]},
+        )
+        await session.commit()
+
+    own_sales_state = {"val": 0}
+
+    def l2_handler(request: httpx.Request) -> httpx.Response:
+        if "/api/products/list2" in str(request.url):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 881001,
+                        "id_seller": 777,
+                        "name": "Launch Boost Game Xbox Key",
+                        "info": "25-digit Xbox key",
+                        "price_usd": 24.00,
+                        "in_stock": 1,
+                        "cnt_sell": 50,
+                    },
+                    {
+                        "id": 6519001,
+                        "id_seller": 1460977,
+                        "name": "Own Listing",
+                        "price_usd": 26.00,
+                        "in_stock": 1,
+                        "cnt_sell": own_sales_state["val"],
+                    },
+                ],
+            )
+        if "/asp/block_goods_category_2.asp" in str(request.url):
+            return httpx.Response(200, text="")
+        return httpx.Response(200, json=[])
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    bot = RecordingBot()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(l2_handler)) as http:
+        analyzer = PlatiAnalyzer(http, min_delay_s=0.0)
+        async with db_setup() as session:
+            res_0 = await RepricerService().run_reprice_cycle(session, analyzer, mock_digi, bot)
+            await session.commit()
+        assert res_0.outcomes[0].decision.target_price_usd == Decimal("23.64")  # 24.00 - 0.36 (1.5%)
+
+        own_sales_state["val"] = 2
+        async with db_setup() as session:
+            res_2 = await RepricerService().run_reprice_cycle(session, analyzer, mock_digi, bot)
+            await session.commit()
+        assert res_2.outcomes[0].decision.target_price_usd == Decimal("23.98")  # 24.00 - 0.02
+

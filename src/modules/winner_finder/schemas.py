@@ -26,6 +26,7 @@ DeliveryType = Literal[
 WinnerMode = Literal["balanced", "rotation"]
 
 ProfitTier = Literal[
+    "tier_impulse_under_20",
     "tier_a_under_30",
     "tier_b_30_to_50",
     "tier_c_standard",
@@ -118,6 +119,8 @@ class DemandMetrics(BaseModel):
     price_7d_max: Optional[Decimal] = None
     price_stability_score: float = 0.75
     cumulative_top3_sales: int = 0
+    max_competitor_sales: int = 0
+    demand_proof_passed: bool = False
     is_high_velocity: bool = False
     per_product_reviews_7d: dict[int, int] = Field(default_factory=dict)
     per_product_latest_review_at: dict[int, datetime] = Field(default_factory=dict)

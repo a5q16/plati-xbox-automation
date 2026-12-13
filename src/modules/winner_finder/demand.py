@@ -250,6 +250,10 @@ async def compute_historical_demand_metrics(
     cumulative_top3_sales = sum(
         0 if snap.sales_hidden else max(0, int(snap.sales_count)) for snap in top3
     )
+    max_competitor_sales = max(
+        (0 if snap.sales_hidden else max(0, int(snap.sales_count)) for snap in sorted_verified),
+        default=0,
+    )
 
     verified_pids = [int(snap.plati_product_id) for snap in sorted_verified]
     recent_reviews_7d = sum(per_product_reviews_7d.get(pid, 0) for pid in verified_pids)
@@ -335,14 +339,16 @@ async def compute_historical_demand_metrics(
         spread_ratio = float(price_7d_max - price_7d_min) / float(price_7d_max)
         price_stability_score = round(max(0.0, min(1.0, 1.0 - spread_ratio)), 4)
 
-    is_high_velocity = (
+    demand_proof_passed = (
         recent_reviews_7d >= int(settings.WINNER_LOW_TICKET_REVIEWS_7D)
         or (
             sales_delta_24h is not None
             and sales_delta_24h >= int(settings.WINNER_LOW_TICKET_SALES_DELTA_24H)
         )
-        or cumulative_top3_sales >= int(settings.WINNER_LOW_TICKET_TOP3_SALES)
+        or cumulative_top3_sales >= int(settings.WINNER_DEMAND_PROOF_TOP3_SALES)
+        or max_competitor_sales >= int(settings.WINNER_DEMAND_PROOF_MAX_COMP_SALES)
     )
+    is_high_velocity = demand_proof_passed
 
     return DemandMetrics(
         recent_reviews_7d=recent_reviews_7d,
@@ -352,6 +358,8 @@ async def compute_historical_demand_metrics(
         price_7d_max=price_7d_max,
         price_stability_score=price_stability_score,
         cumulative_top3_sales=cumulative_top3_sales,
+        max_competitor_sales=max_competitor_sales,
+        demand_proof_passed=demand_proof_passed,
         is_high_velocity=is_high_velocity,
         per_product_reviews_7d={pid: per_product_reviews_7d.get(pid, 0) for pid in verified_pids},
         per_product_latest_review_at={

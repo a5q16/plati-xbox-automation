@@ -157,19 +157,27 @@ def evaluate_profit_tier(
 ) -> tuple[bool, ProfitTier, Decimal]:
     """
     Enforce Tiered Profit Gate (balanced vs rotation):
-      - Tier A (``< $30.00`` AND active demand ``is_high_velocity``):
+      - Impulse Tier (``< $20.00`` AND active DemandProof):
+          balanced ``>= $1.25``, rotation ``>= $1.00`` (``tier_impulse_under_20``)
+      - Tier A (``$20.00 - $29.99`` AND active demand ``is_high_velocity``):
           balanced ``>= $1.50``, rotation ``>= $1.25`` (``tier_a_under_30``)
-      - Tier B (``$30.00 - $50.00`` AND active demand ``is_high_velocity``):
+      - Tier B (``$30.00 - $49.99`` AND active demand ``is_high_velocity``):
           balanced ``>= $1.75``, rotation ``>= $1.50`` (``tier_b_30_to_50``)
       - Tier C (``>= $50.00`` OR slow unproven demand):
           balanced ``>= MIN_NET_PROFIT_USD ($3.50)``, rotation ``>= $3.00`` (``tier_c_standard``)
     """
     is_rotation = str(mode).lower() == "rotation"
+    impulse_max = settings.winner_impulse_max_price_decimal
     tier_a_max = settings.winner_tier_a_max_price_decimal
     max_low = (
         low_ticket_max_price_usd
         if low_ticket_max_price_usd is not None
         else settings.winner_low_ticket_max_price_decimal
+    )
+    min_impulse = (
+        settings.winner_impulse_rotation_min_profit_decimal
+        if is_rotation
+        else settings.winner_impulse_balanced_min_profit_decimal
     )
     min_tier_a = (
         settings.winner_tier_a_rotation_min_profit_decimal
@@ -195,6 +203,8 @@ def evaluate_profit_tier(
         )
     )
 
+    if is_high_velocity and suggested_sell_price_usd < impulse_max and suggested_sell_price_usd < max_low:
+        return expected_net_profit_usd >= min_impulse, "tier_impulse_under_20", min_impulse
     if is_high_velocity and suggested_sell_price_usd < tier_a_max and suggested_sell_price_usd < max_low:
         return expected_net_profit_usd >= min_tier_a, "tier_a_under_30", min_tier_a
     if is_high_velocity and suggested_sell_price_usd < max_low:
@@ -271,20 +281,54 @@ def score_winner_candidate(
     roi_val = max(0.0, float(winner.roi_pct))
     capital_velocity_bonus = round(min(10.0, (roi_val * min(velocity_scalar, 5.0)) / 15.0), 2)
 
+    max_comp_sales = max(int(getattr(d, "max_competitor_sales", 0) or 0), int(d.cumulative_top3_sales or 0))
+    demand_velocity_score = round(
+        min(
+            10.0,
+            min(max(d.recent_reviews_7d, 0), 15) / 15.0 * 5.5
+            + min(max(d.sales_delta_24h or 0, 0), 10) / 10.0 * 2.5
+            + min(math.log10(max_comp_sales + 1) / 3.0, 1.0) * 2.0,
+        ),
+        3,
+    )
+    sell_f = float(winner.suggested_sell_price_usd)
+    if 0 < sell_f < 20.0:
+        affordability_pts = 2.0
+    elif sell_f < 35.0:
+        affordability_pts = 1.2
+    elif sell_f < 50.0:
+        affordability_pts = 0.4
+    else:
+        affordability_pts = 0.0
+
+    if 2 <= n_comp <= 6:
+        comp_base = 8.0
+    elif n_comp == 1:
+        comp_base = 6.5
+    elif 7 <= n_comp <= 10:
+        comp_base = max(5.5, 7.5 - (n_comp - 6) * 0.4)
+    elif n_comp > 10:
+        comp_base = max(3.5, 5.5 - (n_comp - 10) * 0.4)
+    else:
+        comp_base = 0.0
+    competitiveness_score = round(min(10.0, comp_base + affordability_pts), 3)
+    daily_turnover_score = round(demand_velocity_score * competitiveness_score, 2)
+
     total = round(
         min(
             100.0,
-            demand_score
-            + profit_roi_score
-            + competition_score
-            + stability_score
-            + runway_score
-            + evergreen_bonus
-            + capital_velocity_bonus,
+            daily_turnover_score * 0.72
+            + profit_roi_score * 0.55
+            + stability_score * 0.50
+            + runway_score * 0.40
+            + evergreen_bonus * 0.25,
         ),
         2,
     )
     breakdown = {
+        "daily_turnover": daily_turnover_score,
+        "demand_velocity": demand_velocity_score,
+        "competitiveness": competitiveness_score,
         "demand": demand_score,
         "profit_roi": profit_roi_score,
         "competition": competition_score,
@@ -312,6 +356,7 @@ def rank_winners(
         )
     scored.sort(
         key=lambda w: (
+            float((w.score_breakdown or {}).get("daily_turnover", w.rank_score)),
             w.rank_score,
             w.expected_net_profit_usd,
             w.demand.recent_reviews_7d,
@@ -372,6 +417,8 @@ async def _upsert_winner_comp_cache(
 
 def _format_near_miss_reason(ev: WinnerCandidateEvaluation) -> str:
     raw = str(ev.gate_failure_reason or "").strip()
+    if raw.startswith("gate3_unproven_demand"):
+        return "unproven demand (0 rev7d & low sales)"
     if "gate4_profit_below_" in raw:
         req = ev.required_profit_usd
         if req is not None:
@@ -744,7 +791,15 @@ class WinnerFinderEngine:
         )
         gate_failure: Optional[str] = None
         is_eligible = passes_profit
-        if max_account_balance is not None and xbox_cost_usd > max_account_balance:
+        if not demand_metrics.demand_proof_passed:
+            is_eligible = False
+            gate_failure = (
+                f"gate3_unproven_demand "
+                f"(rev7d={demand_metrics.recent_reviews_7d}, "
+                f"top3_sales={demand_metrics.cumulative_top3_sales}, "
+                f"max_sales={demand_metrics.max_competitor_sales})"
+            )
+        elif max_account_balance is not None and xbox_cost_usd > max_account_balance:
             is_eligible = False
             gate_failure = (
                 f"gate6_cost_exceeds_max_account_balance "

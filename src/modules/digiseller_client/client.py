@@ -719,6 +719,42 @@ class DigisellerClient:
         """CONTRACTS.md §4.3 alias for attach_platform_category."""
         await self.attach_platform_category(product_id, category_id)
 
+    async def update_product_category(
+        self,
+        product_id: int,
+        category_id: int,
+        *,
+        subcategory_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """
+        Replace a listing's Plati catalog placement using the UniqueFixed edit API.
+        POST /api/product/edit/uniquefixed/{product_id}
+        """
+        await self._ensure_not_panic_stopped()
+        pid = int(product_id)
+        cid = int(category_id)
+        cat_entry: dict[str, Any] = {
+            "owner": 1,
+            "category_id": cid,
+        }
+        if subcategory_id is not None and int(subcategory_id) > 0:
+            cat_entry["cataloguer_category_id"] = int(subcategory_id)
+
+        if self._is_dry_run(
+            "update_product_category",
+            {"product_id": pid, "categories": [cat_entry]},
+        ):
+            return {"dry_run": True, "product_id": pid, "category_id": cid}
+
+        result = await self._request(
+            "POST",
+            f"/api/product/edit/uniquefixed/{pid}",
+            json_body={"categories": [cat_entry]},
+            context="update_product_category",
+            allow_non_json_ok=True,
+        )
+        return result if isinstance(result, dict) else {"retval": 0, "product_id": pid, "category_id": cid}
+
     async def upload_preview_image(
         self,
         product_id: int,

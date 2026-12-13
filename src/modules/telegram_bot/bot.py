@@ -57,6 +57,7 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="unignore", description="Remove listing ID(s) from /auto_sync ignore list"),
     BotCommand(command="ignore_partner", description="Bulk-ignore partner listing IDs and deactivate"),
     BotCommand(command="reprice", description="Run immediate competitive auto-repricing"),
+    BotCommand(command="fix_categories", description="Audit & repair Plati catalog categories across active listings"),
     BotCommand(command="reprice_off", description="Pause auto-repricer for a listing (keep fulfillment active)"),
     BotCommand(command="reprice_on", description="Resume auto-repricer for a listing"),
     BotCommand(command="chat", description="Send a message to a buyer in Digiseller order chat"),

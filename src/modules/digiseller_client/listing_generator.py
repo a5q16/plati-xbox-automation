@@ -43,6 +43,16 @@ DEFAULT_LLM_TIMEOUT_S = 15.0
 DEFAULT_COVER_TIMEOUT_S = 15.0
 DEFAULT_COVER_SIZE: tuple[int, int] = (800, 800)
 MAX_TITLE_LENGTH = 100
+COMPACT_TITLE_LENGTH = 85
+_TITLE_EDITION_OR_COLLECTION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"reloaded\s+edition|definitive\s+edition|complete\s+edition|enhanced\s+edition|"
+    r"standard\s+edition|deluxe\s+edition|ultimate\s+edition|gold\s+edition|"
+    r"premium\s+edition|collector'?s\s+edition|special\s+edition|"
+    r"game\s+of\s+the\s+year|goty|remastered|director'?s\s+cut|"
+    r"saga\s+bundle|trilogy|collection|anthology|bundle|edition"
+    r")\b"
+)
 OFFICIAL_XBOX_REDEEM_URL = "https://www.xbox.com/en-us/redeem"
 _URL_REGEX = re.compile(r"https?://[^\s<>\"')\]}]+", re.IGNORECASE)
 _VERCEL_DOMAIN_REGEX = re.compile(r"\b[a-z0-9.-]+\.vercel\.app(?:/[^\s<>\"')\]}]*)?", re.IGNORECASE)
@@ -222,6 +232,15 @@ def _format_display_title(title: str, edition: str | None) -> str:
     if clean_edition.lower() in clean_title.lower():
         return clean_title
 
+    edition_core = re.sub(r"(?i)\s+edition$", "", clean_edition).strip()
+    if edition_core and re.search(rf"(?i)\b{re.escape(edition_core)}\b", clean_title):
+        return clean_title
+
+    if clean_edition.lower() in {"standard", "standard edition"} and (
+        _TITLE_EDITION_OR_COLLECTION_RE.search(clean_title)
+    ):
+        return clean_title
+
     edition_label = (
         clean_edition if "edition" in clean_edition.lower() else f"{clean_edition} Edition"
     )
@@ -229,13 +248,13 @@ def _format_display_title(title: str, edition: str | None) -> str:
 
 
 _EN_TITLE_SUFFIXES: tuple[str, ...] = (
-    " — Xbox One & Series X|S 25-Digit Key (US) | Instant",
-    " — Xbox One & Series X|S KEY (US)",
+    " — Xbox Series X|S 25-Digit Key (US) | Instant",
+    " — Xbox Series X|S KEY (US)",
     " — Xbox KEY (US)",
 )
 _RU_TITLE_SUFFIXES: tuple[str, ...] = (
-    " — КЛЮЧ 25 символов Xbox One & Series X|S (US)",
-    " — КЛЮЧ Xbox One & Series X|S (US)",
+    " — КЛЮЧ 25 символов Xbox Series X|S (US)",
+    " — КЛЮЧ Xbox Series X|S (US)",
     " — КЛЮЧ Xbox (US)",
 )
 
@@ -244,7 +263,7 @@ def _build_title_with_preserved_suffix(
     display_name: str,
     *,
     is_ru: bool,
-    max_length: int = MAX_TITLE_LENGTH,
+    max_length: int = COMPACT_TITLE_LENGTH,
 ) -> str:
     """
     Pick the richest SEO suffix that fits within ``max_length`` without truncating
@@ -377,12 +396,16 @@ def _strip_markdown_fences(raw_text: str) -> str:
 
 
 def _finalize_llm_title(raw_title: str, *, is_ru: bool) -> str:
-    """Deduplicate Xbox platform tokens and enforce <= 100 chars while keeping KEY/КЛЮЧ + (US)."""
+    """Deduplicate Xbox platform tokens and enforce <= 85 chars while keeping KEY/КЛЮЧ + (US)."""
     deduped = _dedupe_platform_phrases(raw_title)
-    if len(deduped) <= MAX_TITLE_LENGTH:
+    if len(deduped) <= COMPACT_TITLE_LENGTH:
         return deduped
     base = re.split(r"\s+[—|]\s+|\s+-\s+", deduped, maxsplit=1)[0]
-    return _build_title_with_preserved_suffix(_strip_platform_noise(base), is_ru=is_ru)
+    return _build_title_with_preserved_suffix(
+        _strip_platform_noise(base),
+        is_ru=is_ru,
+        max_length=COMPACT_TITLE_LENGTH,
+    )
 
 
 def _parse_llm_response(raw_content: str, *, portal_url: str = "") -> ListingCopy:
