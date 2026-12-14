@@ -690,10 +690,11 @@ class TestInternalHelpers:
 
 
 class TestConfig:
-    def test_dry_run_defaults_true(self):
+    def test_dry_run_defaults_true(self, monkeypatch):
         """DRY_RUN must default to True — safety requirement."""
         from src.core.config import Settings
-        s = Settings()
+        monkeypatch.delenv("DRY_RUN", raising=False)
+        s = Settings(_env_file=None)
         assert s.DRY_RUN is True
 
     def test_payout_currency_must_be_wmt(self):
@@ -701,20 +702,22 @@ class TestConfig:
         from pydantic import ValidationError
         from src.core.config import Settings
         with pytest.raises(ValidationError):
-            Settings(PAYOUT_CURRENCY="WMZ")  # type: ignore[call-arg]
+            Settings(_env_file=None, PAYOUT_CURRENCY="WMZ")  # type: ignore[call-arg]
 
     def test_wml_rejected(self):
         from pydantic import ValidationError
         from src.core.config import Settings
         with pytest.raises(ValidationError):
-            Settings(PAYOUT_CURRENCY="WML")  # type: ignore[call-arg]
+            Settings(_env_file=None, PAYOUT_CURRENCY="WML")  # type: ignore[call-arg]
 
-    def test_total_fee_decimal_property(self):
+    def test_total_fee_decimal_property(self, monkeypatch):
         from src.core.config import Settings
-        s = Settings()
+        monkeypatch.delenv("TOTAL_FEE_PCT", raising=False)
+        s = Settings(_env_file=None)
         assert s.total_fee_decimal == Decimal("0.05")
 
-    def test_default_funding_rate_decimal_property(self):
+    def test_default_funding_rate_decimal_property(self, monkeypatch):
         from src.core.config import Settings
-        s = Settings()
+        monkeypatch.delenv("DEFAULT_FUNDING_RATE", raising=False)
+        s = Settings(_env_file=None)
         assert s.default_funding_rate_decimal == Decimal("0.85")

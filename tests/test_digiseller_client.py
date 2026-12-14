@@ -1069,3 +1069,349 @@ async def test_fix_categories_audit_dry_run_apply_and_sync_repricer(monkeypatch,
 
     await eng.dispose()
 
+
+async def test_xbox_cataloguer_attribute_selection_and_client_placement(monkeypatch):
+    """
+    Verify Task 3:
+      - DigisellerClient.search_cataloguer_category traverses Games (33177) -> child leaf category.
+      - DigisellerClient.get_cataloguer_attributes & select_xbox_key_cataloguer_attributes pick
+        Platform=Xbox, Content type=Keys, and matching Edition.
+      - Fallback to 33177 Games attributes when child leaf lacks Xbox Platform attribute.
+      - create_uniquefixed_product & update_product_category attach cataloguer_attributes to payload.
+    """
+    import json
+    from src.modules.digiseller_client.auth import DigisellerAuth
+    from src.modules.digiseller_client.client import (
+        CATALOGUER_GAMES_ROOT_ID,
+        DigisellerClient,
+        select_xbox_key_cataloguer_attributes,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    seen_bodies: list[dict] = []
+
+    schema_39950 = [
+        {
+            "attribute_id": 11414,
+            "name": [{"locale": "en-US", "value": "Platform"}],
+            "values": [
+                {"attribute_value_id": 27465, "name": [{"locale": "en-US", "value": "Steam"}]},
+                {"attribute_value_id": 107783, "name": [{"locale": "en-US", "value": "Xbox"}]},
+            ],
+        },
+        {
+            "attribute_id": 72627,
+            "name": [{"locale": "en-US", "value": "Content type"}],
+            "values": [
+                {"attribute_value_id": 160258, "name": [{"locale": "en-US", "value": "Accounts"}]},
+                {"attribute_value_id": 141782, "name": [{"locale": "en-US", "value": "Keys"}]},
+            ],
+        },
+        {
+            "attribute_id": 3934,
+            "name": [{"locale": "en-US", "value": "Edition"}],
+            "values": [
+                {"attribute_value_id": 17492, "name": [{"locale": "en-US", "value": "DLC"}]},
+                {"attribute_value_id": 132522, "name": [{"locale": "en-US", "value": "Deluxe"}]},
+            ],
+        },
+    ]
+    schema_33177 = [
+        {
+            "attribute_id": 37799,
+            "name": [{"locale": "en-US", "value": "Platforms"}],
+            "values": [{"attribute_value_id": 80935, "name": [{"locale": "en-US", "value": "Xbox"}]}],
+        },
+        {
+            "attribute_id": 37800,
+            "name": [{"locale": "en-US", "value": "Content type"}],
+            "values": [{"attribute_value_id": 80939, "name": [{"locale": "en-US", "value": "Keys"}]}],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/apilogin" in url:
+            return httpx.Response(200, json={"retval": 0, "token": "tok-test", "valid_thru": "2099-01-01T00:00:00"})
+        if "searchByCategoryName" in url:
+            name = request.url.params.get("name", "")
+            if "Hogwarts" in name:
+                return httpx.Response(
+                    200,
+                    json={
+                        "retval": 0,
+                        "content": [
+                            {
+                                "category_id": 33177,
+                                "name": [{"locale": "en-US", "value": "Games"}],
+                                "children": {
+                                    "category_id": 39950,
+                                    "name": [{"locale": "en-US", "value": "Hogwarts Legacy"}],
+                                    "has_child_categories": False,
+                                },
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(200, json={"retval": 0, "content": []})
+        if "/api/cataloguer/39950/attributes" in url:
+            return httpx.Response(200, json={"retval": 0, "content": schema_39950})
+        if "/api/cataloguer/33177/attributes" in url:
+            return httpx.Response(200, json={"retval": 0, "content": schema_33177})
+        if "/api/product/create/uniquefixed" in url:
+            seen_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"retval": 0, "content": {"product_id": 6599001}})
+        if "/api/product/edit/uniquefixed/" in url:
+            seen_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"retval": 0})
+        return httpx.Response(404, json={"retval": -1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DigisellerClient(DigisellerAuth(1460977, "secret-key"), http)
+        cat_id, attrs = await client.resolve_xbox_cataloguer_placement(
+            "Hogwarts Legacy: Digital Deluxe Edition",
+            edition="Deluxe",
+        )
+        assert cat_id == 39950
+        assert attrs == [
+            {"attribute_id": 11414, "attribute_value_id": 107783},
+            {"attribute_id": 72627, "attribute_value_id": 141782},
+            {"attribute_id": 3934, "attribute_value_id": 132522},
+        ]
+
+        # Unknown title falls back cleanly to 33177 Games with (37799:80935, 37800:80939)
+        fb_cat, fb_attrs = await client.resolve_xbox_cataloguer_placement("Obscure Unknown Indie Title")
+        assert fb_cat == CATALOGUER_GAMES_ROOT_ID
+        assert fb_attrs == [
+            {"attribute_id": 37799, "attribute_value_id": 80935},
+            {"attribute_id": 37800, "attribute_value_id": 80939},
+        ]
+
+        new_pid = await client.create_uniquefixed_product(
+            "Hogwarts Legacy Xbox Key",
+            Decimal("29.99"),
+            20887,
+            "25-digit code",
+            subcategory_id=cat_id,
+            cataloguer_attributes=attrs,
+        )
+        assert new_pid == 6599001
+        await client.update_product_category(
+            6599001,
+            20887,
+            subcategory_id=cat_id,
+            cataloguer_attributes=attrs,
+        )
+
+    assert len(seen_bodies) == 2
+    assert seen_bodies[0]["categories"][0]["cataloguer_category_id"] == 39950
+    assert seen_bodies[0]["categories"][0]["cataloguer_attributes"] == attrs
+    assert seen_bodies[1]["categories"][0]["cataloguer_attributes"] == attrs
+    assert select_xbox_key_cataloguer_attributes(schema_39950, edition="DLC") == [
+        {"attribute_id": 11414, "attribute_value_id": 107783},
+        {"attribute_id": 72627, "attribute_value_id": 141782},
+    ]
+
+
+async def test_fix_categories_fix_attributes_and_dead_listing_audit(monkeypatch, tmp_path):
+    """
+    Verify Task 3 & Task 5:
+      - run_fix_categories_audit(..., apply=True) resolves & writes Xbox Key cataloguer
+        attributes even when legacy section_id was already OK.
+      - run_dead_listing_audit flags active on_demand listings with 0 sales whose cheapest
+        verified competitor is below live Xbox US breakeven (src/core/pricing.py), leaving
+        winnable or positive-sale listings untouched.
+      - --pause-dead respects DRY_RUN and pauses ONLY dead listings when DRY_RUN=False.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from scripts.fix_categories import (
+        _parse_args,
+        format_dead_audit_table,
+        run_dead_listing_audit,
+        run_fix_categories_audit,
+    )
+    from src.core.schemas import DigisellerProduct, XboxGameData
+    from src.db.models import Base, DigisellerListing, Order, SystemSetting, XboxGame
+    from src.modules.digiseller_client.client import DigisellerClient
+    from src.modules.market_scanner.scanner_service import listing_pause_reason_key
+    from src.modules.winner_finder.schemas import PlatiRawListing
+
+    assert _parse_args(["--apply", "--no-fix-attributes"]).fix_attributes is False
+    dead_args = _parse_args(["--audit-dead", "--pause-dead", "--limit", "5"])
+    assert dead_args.audit_dead is True and dead_args.pause_dead is True and dead_args.limit == 5
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'fix_attrs_dead.db'}"
+    eng = create_async_engine(db_url, echo=False)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(eng, expire_on_commit=False)
+
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    async with sf() as session:
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NHOGWARTS01",
+                    title="Hogwarts Legacy: Digital Deluxe Edition",
+                    edition="Deluxe",
+                    us_list_price_usd=79.99,
+                    us_sale_price_usd=20.00,  # net=17.00, breakeven = 17/0.95 = 17.90
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NCYBERPUNK2",
+                    title="Cyberpunk 2077: Ultimate Edition",
+                    edition="Ultimate",
+                    us_list_price_usd=79.99,
+                    us_sale_price_usd=30.00,  # net=25.50, breakeven = 25.50/0.95 = 26.85
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NWITCHER003",
+                    title="The Witcher 3",
+                    edition="Standard",
+                    us_list_price_usd=39.99,
+                    us_sale_price_usd=10.00,  # breakeven = 8.95
+                    is_on_sale=True,
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                # PID 6518990: legacy category 20887 matches consensus (OK), 0 sales, comp=$9.00 < $17.90 breakeven -> DEAD
+                DigisellerListing(
+                    digiseller_product_id=6518990,
+                    xbox_product_id="9NHOGWARTS01",
+                    current_price_usd=18.50,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                    category_id=20887,
+                ),
+                # PID 6518991: 0 sales, comp=$31.00 >= $26.85 breakeven -> WINNABLE
+                DigisellerListing(
+                    digiseller_product_id=6518991,
+                    xbox_product_id="9NCYBERPUNK2",
+                    current_price_usd=30.90,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                    category_id=27793,
+                ),
+                # PID 6518992: HAS_SALES (1 order/sale) even though comp=$5.00 < $8.95 -> NOT DEAD
+                DigisellerListing(
+                    digiseller_product_id=6518992,
+                    xbox_product_id="9NWITCHER003",
+                    current_price_usd=10.00,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                    category_id=20887,
+                ),
+            ]
+        )
+        await session.commit()
+
+    fake_tree = [
+        {"id": 20887, "name": [{"locale": "en-US", "value": "Activation keys > Games > Miscellaneous"}], "can_add": True},
+        {"id": 27793, "name": [{"locale": "en-US", "value": "Activation keys > Games > Cyberpunk 2077"}], "can_add": True},
+    ]
+    prod_data = {
+        6518990: {"product": {"id": 6518990, "section_id": 20887}},
+        6518991: {"product": {"id": 6518991, "section_id": 27793}},
+        6518992: {"product": {"id": 6518992, "section_id": 20887}},
+        700001: {"product": {"id": 700001, "section_id": 20887, "statistics": {"sales": 30}}},
+        700002: {"product": {"id": 700002, "section_id": 27793, "statistics": {"sales": 50}}},
+        700003: {"product": {"id": 700003, "section_id": 20887, "statistics": {"sales": 15}}},
+    }
+
+    mock_digi = MagicMock(spec=DigisellerClient)
+    mock_digi.get_platform_categories = AsyncMock(return_value=fake_tree)
+    mock_digi.get_product_data = AsyncMock(side_effect=lambda pid: prod_data.get(int(pid)))
+    mock_digi.update_product_category = AsyncMock(return_value={"retval": 0})
+    mock_digi.set_product_active = AsyncMock(return_value=None)
+    mock_digi.get_bulk_products_info = AsyncMock(
+        return_value={
+            6518990: DigisellerProduct(product_id=6518990, name="Hogwarts", price_usd=Decimal("18.50"), category_id=20887, sales_count=0),
+            6518991: DigisellerProduct(product_id=6518991, name="Cyberpunk", price_usd=Decimal("30.90"), category_id=27793, sales_count=0),
+            6518992: DigisellerProduct(product_id=6518992, name="Witcher", price_usd=Decimal("10.00"), category_id=20887, sales_count=3),
+        }
+    )
+
+    async def fake_resolve_placement(title: str, *, edition=None, explicit_cataloguer_category_id=None):
+        if "Hogwarts" in title:
+            return 39950, [{"attribute_id": 11414, "attribute_value_id": 107783}, {"attribute_id": 72627, "attribute_value_id": 141782}]
+        return 33177, [{"attribute_id": 37799, "attribute_value_id": 80935}, {"attribute_id": 37800, "attribute_value_id": 80939}]
+
+    mock_digi.resolve_xbox_cataloguer_placement = AsyncMock(side_effect=fake_resolve_placement)
+
+    class FakeDiscovery:
+        async def _collect_option_c_competitors(self, xbox_game, *, cluster_seed_listings):
+            if xbox_game.product_id == "9NHOGWARTS01":
+                return ({}, [PlatiRawListing(product_id=700001, title="Hogwarts Legacy Digital Deluxe Edition Xbox Key", price_usd=Decimal("9.00"), sales_count=30, from_xbox_code_facet=True, description="25-digit Xbox key")])
+            if xbox_game.product_id == "9NCYBERPUNK2":
+                return ({}, [PlatiRawListing(product_id=700002, title="Cyberpunk 2077 Ultimate Edition Xbox Key", price_usd=Decimal("31.00"), sales_count=50, from_xbox_code_facet=True, description="25-digit Xbox key")])
+            return ({}, [PlatiRawListing(product_id=700003, title="Witcher 3 Xbox Key", price_usd=Decimal("5.00"), sales_count=15, from_xbox_code_facet=True, description="25-digit Xbox key")])
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    async with httpx.AsyncClient() as http:
+        async with sf() as session:
+            # 1. --apply fixes cataloguer attributes even when status == OK
+            cat_rep = await run_fix_categories_audit(
+                session,
+                digiseller_client=mock_digi,
+                http_client=http,
+                discovery=FakeDiscovery(),  # type: ignore[arg-type]
+                apply=True,
+                fix_attributes=True,
+            )
+            assert cat_rep.attributes_fixed_count == 3
+            assert mock_digi.update_product_category.await_count == 3
+            first_call = mock_digi.update_product_category.await_args_list[0]
+            assert first_call.kwargs["subcategory_id"] == 39950
+            assert first_call.kwargs["cataloguer_attributes"] == [
+                {"attribute_id": 11414, "attribute_value_id": 107783},
+                {"attribute_id": 72627, "attribute_value_id": 141782},
+            ]
+
+            # 2. --audit-dead flags ONLY 6518990 without pausing when pause_dead=False
+            dead_dry = await run_dead_listing_audit(
+                session,
+                digiseller_client=mock_digi,
+                http_client=http,
+                discovery=FakeDiscovery(),  # type: ignore[arg-type]
+                pause_dead=False,
+                refresh_xbox=False,
+            )
+            assert dead_dry.dead_count == 1
+            assert dead_dry.winnable_count == 1
+            assert dead_dry.has_sales_count == 1
+            assert dead_dry.paused_count == 0
+            mock_digi.set_product_active.assert_not_awaited()
+            dead_tbl = format_dead_audit_table(dead_dry)
+            assert "6518990" in dead_tbl and "DEAD" in dead_tbl
+
+            # 3. --pause-dead pauses 6518990 when DRY_RUN=False
+            dead_pause = await run_dead_listing_audit(
+                session,
+                digiseller_client=mock_digi,
+                http_client=http,
+                discovery=FakeDiscovery(),  # type: ignore[arg-type]
+                pause_dead=True,
+                refresh_xbox=False,
+            )
+            assert dead_pause.paused_count == 1
+            mock_digi.set_product_active.assert_awaited_once_with(6518990, False)
+
+            paused_listing = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6518990)
+            )
+            assert paused_listing is not None and paused_listing.is_active is False
+            pause_meta = await session.get(SystemSetting, listing_pause_reason_key(6518990))
+            assert pause_meta is not None and "negative_margin" in (pause_meta.value or "")
+
+    await eng.dispose()
+
+

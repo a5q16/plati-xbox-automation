@@ -60,10 +60,15 @@ from src.modules.market_scanner.store_inventory import (
     StoreOwnedIndex,
     load_live_store_owned_index,
 )
-from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
+from src.modules.market_scanner.xbox_catalog import (
+    XboxCatalogClient,
+    is_dlc_or_upgrade_title,
+)
 from src.modules.winner_finder.classifier import (
     FourLayerClassifier,
     GroqClassifierClient,
+    load_classification_cache,
+    save_classification_cache,
 )
 from src.modules.winner_finder.demand import (
     CompetitorSnapshotInput,
@@ -528,6 +533,7 @@ class WinnerFinderEngine:
         now_utc: datetime,
         store_index: Optional[StoreOwnedIndex] = None,
         mode: Optional[WinnerMode] = None,
+        classification_cache: Optional[dict[str, dict[str, Any]]] = None,
     ) -> Optional[WinnerCandidateEvaluation]:
         game = cluster.xbox_game
         if game is None:
@@ -536,14 +542,48 @@ class WinnerFinderEngine:
         target_edition = game.edition or cluster.edition or extract_edition(game.title)
         xbox_cost_usd, sale_active_and_safe = resolve_effective_xbox_cost(game, now=now_utc)
         effective_rate = compute_effective_funding_rate(accounts, xbox_cost_usd, now=now_utc)
+        early_meta = {
+            "id_cb": cluster.id_cb,
+            "id_cs": list(cluster.id_cs),
+            "cataloguer_q": cluster.cataloguer_q,
+            "edition": target_edition,
+        }
+        if is_dlc_or_upgrade_title(game.title):
+            return WinnerCandidateEvaluation(
+                xbox_game=game,
+                xbox_cost_usd=xbox_cost_usd,
+                effective_funding_rate=effective_rate,
+                suggested_sell_price_usd=Decimal("0.00"),
+                expected_net_profit_usd=Decimal("0.00"),
+                roi_pct=Decimal("0.00"),
+                profit_tier="tier_c_standard",
+                is_eligible=False,
+                gate_failure_reason="gate1_non_game_dlc_or_upgrade",
+                verified_competitors=[],
+                excluded_competitor_pids=[],
+                rejected_verdicts=[],
+                all_verdicts=[],
+                demand=DemandMetrics(),
+                discovery_meta=early_meta,
+                llm_calls_made=0,
+            )
 
         # Classify all collected Plati competitor listings for this game across Layers 1-4
-        verdicts = await self._classifier.classify_batch(
-            xbox_title=game.title,
-            target_edition=target_edition,
-            xbox_us_effective_price=xbox_cost_usd,
-            listings=cluster.competitor_listings,
-        )
+        classify_kwargs: dict[str, Any] = {
+            "xbox_title": game.title,
+            "target_edition": target_edition,
+            "xbox_us_effective_price": xbox_cost_usd,
+            "listings": cluster.competitor_listings,
+        }
+        try:
+            batch_params = inspect.signature(self._classifier.classify_batch).parameters
+            if "classification_cache" in batch_params:
+                classify_kwargs["classification_cache"] = classification_cache
+            if "now_utc" in batch_params:
+                classify_kwargs["now_utc"] = now_utc
+        except (TypeError, ValueError):
+            pass
+        verdicts = await self._classifier.classify_batch(**classify_kwargs)
 
         by_pid: dict[int, PlatiRawListing] = {
             item.product_id: item for item in cluster.competitor_listings
@@ -1028,6 +1068,7 @@ class WinnerFinderEngine:
         rejected_candidates: list[WinnerCandidateEvaluation] = []
         errors: list[str] = []
         review_cache: dict[tuple[int, int], tuple[int, Optional[datetime]]] = {}
+        classification_cache = await load_classification_cache(session, now_utc=started_at)
 
         total_classified = 0
         total_rejected_comps = 0
@@ -1045,18 +1086,23 @@ class WinnerFinderEngine:
             title_label = game.title or cluster.canonical_title
             edition_label = game.edition or cluster.edition or "Standard"
             try:
-                ev = await self.evaluate_cluster(
-                    cluster,
-                    session=session,
-                    accounts=accounts,
-                    active_listing_pids=active_listing_pids,
-                    skip_opp_pids=skip_opp_pids,
-                    pending_opp_by_pid=pending_opp_by_pid,
-                    review_cache=review_cache,
-                    now_utc=started_at,
-                    store_index=store_index,
-                    mode=active_mode,
-                )
+                eval_kwargs: dict[str, Any] = {
+                    "session": session,
+                    "accounts": accounts,
+                    "active_listing_pids": active_listing_pids,
+                    "skip_opp_pids": skip_opp_pids,
+                    "pending_opp_by_pid": pending_opp_by_pid,
+                    "review_cache": review_cache,
+                    "now_utc": started_at,
+                    "store_index": store_index,
+                    "mode": active_mode,
+                }
+                try:
+                    if "classification_cache" in inspect.signature(self.evaluate_cluster).parameters:
+                        eval_kwargs["classification_cache"] = classification_cache
+                except (TypeError, ValueError):
+                    pass
+                ev = await self.evaluate_cluster(cluster, **eval_kwargs)
             except Exception as exc:
                 eval_skipped_errors += 1
                 logger.warning(
@@ -1106,6 +1152,11 @@ class WinnerFinderEngine:
             discovery_stats.store_owned_excluded_count += gate5_store_owned_excluded
 
         if session is not None:
+            await save_classification_cache(
+                session,
+                classification_cache,
+                now_utc=started_at,
+            )
             await session.commit()
 
         ranked_winners = rank_winners(raw_winners, now=started_at)

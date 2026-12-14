@@ -1468,6 +1468,56 @@ async def _match_game_dictionary_category(
     return None
 
 
+async def resolve_xbox_cataloguer_placement_safe(
+    digiseller_client: Any,
+    game_title: str,
+    *,
+    edition: Optional[str] = None,
+    explicit_cataloguer_category_id: Optional[int] = None,
+) -> tuple[Optional[int], list[dict[str, int]]]:
+    """
+    Safely invoke ``DigisellerClient.resolve_xbox_cataloguer_placement`` when the
+    client supports it, returning ``(None, [])`` cleanly for unconfigured mocks.
+    """
+    resolver = getattr(digiseller_client, "resolve_xbox_cataloguer_placement", None)
+    if not callable(resolver):
+        return None, []
+    try:
+        maybe = resolver(
+            game_title,
+            edition=edition,
+            explicit_cataloguer_category_id=explicit_cataloguer_category_id,
+        )
+        if not inspect.isawaitable(maybe):
+            return None, []
+        res = await maybe
+    except Exception as exc:
+        logger.debug("Cataloguer placement resolution skipped for {!r}: {}", game_title, exc)
+        return None, []
+
+    if not isinstance(res, tuple) or len(res) != 2:
+        return None, []
+    raw_cat_id, raw_attrs = res
+    if not isinstance(raw_attrs, list):
+        return None, []
+    clean_attrs = [
+        {
+            "attribute_id": int(a["attribute_id"]),
+            "attribute_value_id": int(a["attribute_value_id"]),
+        }
+        for a in raw_attrs
+        if isinstance(a, dict)
+        and a.get("attribute_id") is not None
+        and a.get("attribute_value_id") is not None
+        and int(a["attribute_id"]) > 0
+        and int(a["attribute_value_id"]) > 0
+    ]
+    clean_cat_id = (
+        int(raw_cat_id) if isinstance(raw_cat_id, int) and not isinstance(raw_cat_id, bool) and raw_cat_id > 0 else None
+    )
+    return clean_cat_id, clean_attrs
+
+
 async def resolve_consensus_plati_category(
     *,
     game_title: str,
@@ -1883,12 +1933,22 @@ async def publish_opportunity_listing(
                     digiseller_client=client,
                     explicit_subcategory_id=explicit_subcat_id,
                 )
+            cat_sub_id, cataloguer_attrs = await resolve_xbox_cataloguer_placement_safe(
+                client,
+                game_data.title,
+                edition=game_data.edition,
+                explicit_cataloguer_category_id=subcategory_id,
+            )
+            if cat_sub_id is not None:
+                subcategory_id = cat_sub_id
             logger.info(
-                "Resolved Plati category for opp #{} ({!r}): {} (id={}, source={})",
+                "Resolved Plati category for opp #{} ({!r}): {} (id={}, subcat={}, attrs={}, source={})",
                 opp_id,
                 game_data.title,
                 category_name,
                 category_id,
+                subcategory_id,
+                len(cataloguer_attrs),
                 category_source,
             )
 
@@ -1912,18 +1972,21 @@ async def publish_opportunity_listing(
                     opp_id,
                 )
             else:
-                product_id = await client.create_uniquefixed_product(
-                    name=title_en,
-                    price_usd=sell_price,
-                    category_id=category_id,
-                    description=desc_en,
-                    subcategory_id=subcategory_id,
-                    image_url=game_data.cover_image_url,
-                    name_ru=title_ru,
-                    description_ru=desc_ru,
-                    auto_verify=True,
-                    verify_url=delivery_form_url,
-                )
+                create_kwargs: dict[str, Any] = {
+                    "name": title_en,
+                    "price_usd": sell_price,
+                    "category_id": category_id,
+                    "description": desc_en,
+                    "subcategory_id": subcategory_id,
+                    "image_url": game_data.cover_image_url,
+                    "name_ru": title_ru,
+                    "description_ru": desc_ru,
+                    "auto_verify": True,
+                    "verify_url": delivery_form_url,
+                }
+                if cataloguer_attrs:
+                    create_kwargs["cataloguer_attributes"] = cataloguer_attrs
+                product_id = await client.create_uniquefixed_product(**create_kwargs)
                 if product_id > 0:
                     async with session_factory() as session:
                         pid_row = await session.get(SystemSetting, created_pid_key)
@@ -2067,10 +2130,13 @@ async def publish_opportunity_listing(
                         upd_fn = getattr(client, "update_product_category", None)
                         if callable(upd_fn):
                             try:
+                                upd_kwargs: dict[str, Any] = {"subcategory_id": subcategory_id}
+                                if cataloguer_attrs:
+                                    upd_kwargs["cataloguer_attributes"] = cataloguer_attrs
                                 maybe_upd = upd_fn(
                                     product_id,
                                     category_id,
-                                    subcategory_id=subcategory_id,
+                                    **upd_kwargs,
                                 )
                                 if inspect.isawaitable(maybe_upd):
                                     await maybe_upd

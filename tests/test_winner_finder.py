@@ -1521,9 +1521,9 @@ async def test_live_store_exclusion_filters_owned_games_in_winner_finder_and_sca
 async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(monkeypatch):
     """
     Verify widened discovery parameters:
-      - settings.WINNER_DEFAULT_MAX_CANDIDATES == 100
-      - Source A fetches up to 6 popular Cataloguer pages (600 items capacity)
-      - Source B spies up to 15 sellers and up to 200 items/seller (2 pages)
+      - settings.WINNER_DEFAULT_MAX_CANDIDATES == 150
+      - Source A fetches up to 8 popular Cataloguer pages via ``sortBy=popular`` (no invalid sortBy=sales/new)
+      - Source B spies up to 25 sellers and up to 250 items/seller
       - Source D integrates Xbox US Active Deals Cross-Feed (source_d_xbox_deals > 0)
     """
     from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
@@ -1536,8 +1536,7 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
     assert settings.WINNER_SELLER_ROWS_LIMIT == 250
 
     seen_popular_pages: list[int] = []
-    seen_sales_pages: list[int] = []
-    seen_new_pages: list[int] = []
+    seen_invalid_sorts: list[str] = []
     seen_seller_pages: dict[str, list[int]] = {}
 
     def wide_handler(request: httpx.Request) -> httpx.Response:
@@ -1546,48 +1545,32 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
             qs = dict(request.url.params)
             pg = int(qs.get("page", "1"))
             sort_by = qs.get("sortBy")
-            if sort_by == "popular":
-                seen_popular_pages.append(pg)
-                items = [
-                    {
-                        "product_id": pg * 1000 + i,
-                        "name": [
-                            {
-                                "locale": "en-US",
-                                "value": f"Popular Game {pg}-{i} Xbox Key",
-                            }
-                        ],
-                        "price": 24.99,
-                        "currency": "USD",
-                        "month_sales": 10,
-                        "total_sales": 50 - (i % 10),
-                        "hide_total_sales": False,
-                        "seller_id": 1000 + (pg * 3 + (i % 3)),
-                        "seller_name": f"TopSeller_{pg}_{i % 3}",
-                    }
-                    for i in range(100 if pg < 5 else 5)
-                ]
-                return httpx.Response(200, json={"retval": 0, "content": {"items": items}})
-            if sort_by == "sales":
-                seen_sales_pages.append(pg)
-                items = [
-                    {
-                        "product_id": 50000 + pg * 100 + i,
-                        "name": [{"locale": "en-US", "value": f"Top Sales Game {pg}-{i} Xbox Key"}],
-                        "price": 12.99,
-                        "currency": "USD",
-                        "month_sales": 20,
-                        "total_sales": 90,
-                        "hide_total_sales": False,
-                        "seller_id": 2000 + i,
-                        "seller_name": f"SalesSeller_{i}",
-                    }
-                    for i in range(100)
-                ]
-                return httpx.Response(200, json={"retval": 0, "content": {"items": items}})
-            if sort_by == "new":
-                seen_new_pages.append(pg)
-            return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+            if sort_by in ("popular", "price-asc", "price-desc"):
+                if sort_by == "popular":
+                    seen_popular_pages.append(pg)
+                    items = [
+                        {
+                            "product_id": pg * 1000 + i,
+                            "name": [
+                                {
+                                    "locale": "en-US",
+                                    "value": f"Popular Game {pg}-{i} Xbox Key",
+                                }
+                            ],
+                            "price": 24.99,
+                            "currency": "USD",
+                            "month_sales": 10,
+                            "total_sales": 50 - (i % 10),
+                            "hide_total_sales": False,
+                            "seller_id": 1000 + (pg * 3 + (i % 3)),
+                            "seller_name": f"TopSeller_{pg}_{i % 3}",
+                        }
+                        for i in range(100 if pg < 8 else 5)
+                    ]
+                    return httpx.Response(200, json={"retval": 0, "content": {"items": items}})
+                return httpx.Response(200, json={"retval": 0, "content": {"items": []}})
+            seen_invalid_sorts.append(str(sort_by))
+            return httpx.Response(400, json={"retval": -1, "retdesc": "Invalid value in field 'sortby'"})
         if "plati.market/xml/seller_goods.asp" in url_str:
             body = request.content.decode("utf-8", errors="ignore")
             return httpx.Response(
@@ -1639,9 +1622,8 @@ async def test_widened_discovery_6_pages_15_sellers_source_d_and_default_100(mon
         )
         clusters, stats = await disc.discover_candidates(max_candidates=100, seed_sellers=["1460977"])
 
-    assert seen_popular_pages == [1, 2, 3, 4, 5]
-    assert seen_sales_pages == [1, 2, 3]
-    assert seen_new_pages == [1]
+    assert seen_popular_pages == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert seen_invalid_sorts == []
     assert stats.source_d_xbox_deals == 1
     assert any(c.xbox_game and c.xbox_game.product_id == "9NSRCDDEAL01" for c in clusters)
 
@@ -2623,4 +2605,293 @@ async def test_impulse_tier_demand_proof_gate_turnover_ranking_and_min_price_499
     rejected_map = {r.xbox_game.product_id: r for r in rep.rejected_candidates}
     assert "9NDEADPRAG" in rejected_map
     assert "gate3_unproven_demand" in (rejected_map["9NDEADPRAG"].gate_failure_reason or "")
+
+
+async def test_groq_model_default_429_retry_400_fallback_and_resilient_json(monkeypatch):
+    """
+    Verify Task 1:
+      - Default classifier model is ``llama-3.1-8b-instant`` with fallback ``llama-3.3-70b-versatile``.
+      - HTTP 429 retries with backoff and recovers.
+      - HTTP 400 (``json_validate_failed``) automatically retries without ``response_format``
+        and parses fenced markdown JSON cleanly.
+      - Model error (503) falls back to ``llama-3.3-70b-versatile``.
+    """
+    from src.modules.winner_finder.classifier import (
+        GroqClassifierClient,
+        _extract_json_object,
+    )
+
+    assert settings.GROQ_CLASSIFIER_MODEL == "llama-3.1-8b-instant"
+    assert settings.GROQ_CLASSIFIER_FALLBACK_MODEL == "llama-3.3-70b-versatile"
+
+    fenced = 'Sure, here is the JSON:\n```json\n{"product_match": true, "edition_match": true, "platform_match": true, "region_match": true, "delivery_type": "key_25digit", "confidence": 0.94, "rejection_reason": ""}\n```'
+    assert _extract_json_object(fenced)["delivery_type"] == "key_25digit"
+
+    sent_payloads: list[dict] = []
+    call_idx = 0
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        sent_payloads.append(body)
+        # Call 1: 429 rate limit -> Call 2: 400 json_validate_failed -> Call 3: raw JSON fenced success
+        if call_idx == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, text="rate_limit_exceeded")
+        if call_idx == 2:
+            assert body.get("model") == "llama-3.1-8b-instant"
+            assert body.get("response_format") == {"type": "json_object"}
+            return httpx.Response(400, json={"error": {"code": "json_validate_failed"}})
+        if call_idx == 3:
+            assert body.get("model") == "llama-3.1-8b-instant"
+            assert "response_format" not in body
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": fenced}}]},
+            )
+        # Second test invoke: 503 on 8b-instant -> fallback to llama-3.3-70b-versatile
+        if body.get("model") == "llama-3.1-8b-instant":
+            return httpx.Response(503, text="model overloaded")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"product_match": true, "edition_match": true, "platform_match": true, "region_match": true, "delivery_type": "key_25digit", "confidence": 0.91, "rejection_reason": ""}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    listing = PlatiRawListing(
+        product_id=777001,
+        title="Hogwarts Legacy Xbox Series X|S Argentina",
+        price_usd=Decimal("15.00"),
+        from_xbox_code_facet=True,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)) as http:
+        client = GroqClassifierClient(
+            http,
+            api_key="test-key",
+            min_delay_s=0.0,
+            retry_backoffs=(0.0, 0.0),
+        )
+        res1 = await client.classify(
+            xbox_title="Hogwarts Legacy",
+            target_edition="Standard",
+            xbox_us_price_usd=Decimal("69.99"),
+            listing=listing,
+            anomaly_reasons=["ambiguous_delivery_type"],
+        )
+        assert res1 is not None and res1.delivery_type == "key_25digit"
+        assert call_idx == 3
+
+        res2 = await client.classify(
+            xbox_title="Hogwarts Legacy",
+            target_edition="Standard",
+            xbox_us_price_usd=Decimal("69.99"),
+            listing=listing,
+            anomaly_reasons=["ambiguous_delivery_type"],
+        )
+        assert res2 is not None and res2.confidence >= 0.90
+        assert sent_payloads[-1]["model"] == "llama-3.3-70b-versatile"
+
+
+async def test_14_day_classification_cache_second_pass_zero_groq_and_pruning(
+    db_setup, wf_settings, monkeypatch
+):
+    """
+    Verify Task 1:
+      - First WinnerFinderEngine.run classifies an ambiguous listing via Groq and saves it to
+        SystemSetting('WF_LLM_CLASSIFICATION_CACHE').
+      - Second run within 14 days serves from cache with ZERO Groq HTTP calls.
+      - Entries older than 14 days are pruned automatically.
+      - Unambiguous regional 25-digit key with explicit 25-digit/redeem proof & matching peers
+        settles deterministically with 0 Groq calls.
+    """
+    from src.db.models import SystemSetting
+    from src.modules.winner_finder.schemas import DiscoveryStats
+    from src.modules.winner_finder.classifier import (
+        CLASSIFICATION_CACHE_KEY,
+        FourLayerClassifier,
+        GroqClassifierClient,
+        prune_classification_cache,
+    )
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-groq-key")
+
+    now_utc = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    pruned = prune_classification_cache(
+        {
+            "1:old": {"verdict": "pass", "edition": "Standard", "reason": "", "ts": (now_utc - timedelta(days=15)).isoformat()},
+            "2:fresh": {"verdict": "fail", "edition": "Standard", "reason": "account", "ts": (now_utc - timedelta(days=2)).isoformat()},
+        },
+        now_utc=now_utc,
+    )
+    assert "1:old" not in pruned and "2:fresh" in pruned
+
+    # Unambiguous regional key with explicit 25-digit proof + matching peer median settles without Groq
+    async with httpx.AsyncClient() as http:
+        clf_det = FourLayerClassifier(use_llm=False)
+        peers = [
+            PlatiRawListing(
+                product_id=881001,
+                title="RDR2 Ultimate Edition Xbox Series X|S Key (AR)",
+                price_usd=Decimal("16.50"),
+                from_xbox_code_facet=True,
+                description="Official 25-digit digital code for redeem.microsoft.com",
+            ),
+            PlatiRawListing(
+                product_id=881002,
+                title="RDR2 Ultimate Edition Xbox Series X|S Key (TR)",
+                price_usd=Decimal("17.90"),
+                from_xbox_code_facet=True,
+                description="25-значный цифровой ключ активации Microsoft",
+            ),
+        ]
+        det_verdict = await clf_det.classify_listing(
+            xbox_title="Red Dead Redemption 2: Ultimate Edition",
+            target_edition="Ultimate",
+            xbox_us_effective_price=Decimal("99.99"),
+            listing=peers[0],
+            peers=peers,
+        )
+        assert det_verdict.passed is True
+        assert det_verdict.llm_invoked is False
+
+    groq_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal groq_calls
+        url_str = str(request.url)
+        if "chat/completions" in url_str:
+            groq_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"product_match": true, "edition_match": true, "platform_match": true, "region_match": true, "delivery_type": "key_25digit", "confidence": 0.95, "rejection_reason": ""}'
+                            }
+                        }
+                    ]
+                },
+            )
+        if "api.digiseller.ru/api/reviews" in url_str:
+            return httpx.Response(
+                200,
+                json={"retval": 0, "review": [{"id": i, "dateUtc": "12.12.2026 10:00:00", "type": "good"} for i in range(5)]},
+            )
+        return httpx.Response(404, json={})
+
+    ambiguous_cluster = DiscoveredCandidateCluster(
+        cluster_key="sekiro::standard",
+        canonical_title="Sekiro: Shadows Die Twice",
+        edition="Standard",
+        xbox_game=XboxGameData(
+            product_id="9NSEKIRO0001",
+            title="Sekiro: Shadows Die Twice",
+            edition="Standard",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("15.00"),
+            is_on_sale=True,
+            is_giftable=True,
+        ),
+        competitor_listings=[
+            PlatiRawListing(
+                product_id=882001,
+                title="SEKIRO SHADOWS DIE TWICE X S ARG",
+                price_usd=Decimal("19.99"),
+                sales_count=55,
+                from_xbox_code_facet=False,
+                description="Instant delivery digital Xbox release",  # no "key" keyword -> ambiguous -> Groq
+            )
+        ],
+    )
+    mock_disc = MagicMock(spec=PlatiFirstDiscovery)
+    mock_disc.discover_candidates = AsyncMock(return_value=([ambiguous_cluster], DiscoveryStats()))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        llm = GroqClassifierClient(http, api_key="test-groq-key", min_delay_s=0.0)
+        clf = FourLayerClassifier(llm_client=llm, use_llm=True)
+        eng = WinnerFinderEngine(http, discovery=mock_disc, classifier=clf, use_llm=True)
+        async with db_setup() as session:
+            rep1 = await eng.run(session, max_candidates=10, now=now_utc)
+        assert groq_calls == 1
+        assert len(rep1.winners) == 1
+
+        async with db_setup() as session:
+            cached_row = await session.get(SystemSetting, CLASSIFICATION_CACHE_KEY)
+            assert cached_row is not None and "882001:" in (cached_row.value or "")
+            rep2 = await eng.run(session, max_candidates=10, now=now_utc + timedelta(hours=6))
+        assert groq_calls == 1  # Zero extra Groq calls on second scan!
+        assert len(rep2.winners) == 1
+        assert rep2.llm_calls_total == 0
+
+
+async def test_plati_title_noise_stripping_clustering_and_dlc_upgrade_gate(db_setup, wf_settings):
+    """
+    Verify Task 2 & Task 4:
+      - Word-boundary stripping of X S, XS, X|S, SERIES, PC, WIN10, WINDOWS, GIFT, CODE, EU, GLOBAL, ANY REGION
+        plus Assassin s -> Assassin's & Tom Clancy s -> Tom Clancy's merges Plati noisy titles into parent clusters.
+      - WinnerFinderEngine rejects Upgrade / Add-On titles at Gate 1 (``gate1_non_game_dlc_or_upgrade``).
+    """
+    from src.modules.market_scanner.xbox_catalog import _clean_autosuggest_query
+    from src.modules.winner_finder.discovery import normalize_canonical_cluster_key
+    from src.modules.winner_finder.schemas import DiscoveryStats
+
+    assert _clean_autosuggest_query("SEKIRO SHADOWS DIE TWICE X S") == "SEKIRO SHADOWS DIE TWICE"
+    assert _clean_autosuggest_query("FAR CRY 6 X S WIN10 PC EU GLOBAL") == "FAR CRY 6"
+    assert _clean_autosuggest_query("STAR WARS JEDI SURVIVOR X S ANY REGION GIFT CODE") == "STAR WARS JEDI SURVIVOR"
+    assert _clean_autosuggest_query("RED DEAD REDEMPTION 2 XS WINDOWS") == "RED DEAD REDEMPTION 2"
+    assert _clean_autosuggest_query("The Last of Us Part I X S US") == "The Last of Us Part I"
+    assert _clean_autosuggest_query("Assassin s Creed Valhalla X S") == "Assassin's Creed Valhalla"
+    assert _clean_autosuggest_query("Tom Clancy s Rainbow Six Siege XS") == "Tom Clancy's Rainbow Six Siege"
+
+    k_plati_1, _, _ = normalize_canonical_cluster_key("SEKIRO SHADOWS DIE TWICE X S WIN 10")
+    k_store_1, _, _ = normalize_canonical_cluster_key("Sekiro: Shadows Die Twice")
+    assert k_plati_1 == k_store_1
+
+    k_plati_2, _, _ = normalize_canonical_cluster_key("RED DEAD REDEMPTION 2 XS GLOBAL CODE")
+    k_store_2, _, _ = normalize_canonical_cluster_key("Red Dead Redemption 2")
+    assert k_plati_2 == k_store_2
+
+    k_plati_3, can_3, _ = normalize_canonical_cluster_key("Assassin s Creed Mirage X S")
+    k_store_3, _, _ = normalize_canonical_cluster_key("Assassin's Creed Mirage")
+    assert k_plati_3 == k_store_3
+    assert "Assassin's" in can_3
+
+    upgrade_cluster = DiscoveredCandidateCluster(
+        cluster_key="starfield upgrade::standard",
+        canonical_title="Starfield Premium Edition Upgrade",
+        edition="Standard",
+        xbox_game=XboxGameData(
+            product_id="9NNS5CDB6CVM",
+            title="Starfield Premium Edition Upgrade",
+            edition="Standard",
+            us_list_price_usd=Decimal("10.49"),
+            is_giftable=True,
+        ),
+        competitor_listings=[
+            PlatiRawListing(
+                product_id=990123,
+                title="Starfield Xbox Key",
+                price_usd=Decimal("39.99"),
+                sales_count=40,
+                from_xbox_code_facet=True,
+            )
+        ],
+    )
+    mock_disc = MagicMock(spec=PlatiFirstDiscovery)
+    mock_disc.discover_candidates = AsyncMock(return_value=([upgrade_cluster], DiscoveryStats()))
+    async with httpx.AsyncClient() as http:
+        eng = WinnerFinderEngine(http, discovery=mock_disc, use_llm=False)
+        async with db_setup() as session:
+            rep = await eng.run(session, max_candidates=10)
+    assert len(rep.winners) == 0
+    assert rep.rejected_candidates[0].gate_failure_reason == "gate1_non_game_dlc_or_upgrade"
+
 

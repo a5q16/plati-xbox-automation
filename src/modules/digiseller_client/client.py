@@ -15,7 +15,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import PurePosixPath
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import urlparse
 
 import httpx
@@ -35,6 +35,159 @@ _MSK_TZ = timezone(timedelta(hours=3))
 DIGISELLER_UNIQUE_CODE_RE = re.compile(r"^[A-F0-9]{16}$")
 _VALID_PAID_UNIQUE_CODE_STATES = frozenset({1, 2, 3, 5})
 _CONFIRMED_OR_DELIVERED_UNIQUE_CODE_STATES = frozenset({2, 3})
+CATALOGUER_GAMES_ROOT_ID = 33177
+DEFAULT_XBOX_PLATFORM_ATTR = (37799, 80935)
+DEFAULT_KEYS_TYPE_ATTR = (37800, 80939)
+
+
+def _localized_names(raw_name: Any) -> list[tuple[str, str]]:
+    """Extract ``(locale_lower, value_text)`` pairs from Digiseller localized lists."""
+    if isinstance(raw_name, str) and raw_name.strip():
+        return [("", raw_name.strip())]
+    if not isinstance(raw_name, list):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for entry in raw_name:
+        if isinstance(entry, dict):
+            loc = str(entry.get("locale") or "").strip().lower()
+            val = str(entry.get("value") or "").strip()
+            if val:
+                pairs.append((loc, val))
+        elif isinstance(entry, str) and entry.strip():
+            pairs.append(("", entry.strip()))
+    return pairs
+
+
+def _preferred_en_name(raw_name: Any) -> str:
+    pairs = _localized_names(raw_name)
+    for loc, val in pairs:
+        if loc == "en-us":
+            return val
+    for loc, val in pairs:
+        if loc.startswith("en"):
+            return val
+    return pairs[0][1] if pairs else ""
+
+
+def _pick_cataloguer_value_id(
+    values: Any,
+    exact_candidates: Sequence[str],
+    fallback_substrings: Sequence[str] = (),
+    forbidden_substrings: Sequence[str] = (),
+) -> Optional[int]:
+    if not isinstance(values, list):
+        return None
+    normalized_rows: list[tuple[int, list[str]]] = []
+    for item in values:
+        if not isinstance(item, dict):
+            continue
+        vid = _to_int(item.get("attribute_value_id") or item.get("id"), default=0)
+        if vid <= 0:
+            continue
+        labels = [val.strip().lower() for _, val in _localized_names(item.get("name")) if val.strip()]
+        if labels:
+            normalized_rows.append((vid, labels))
+
+    for target in exact_candidates:
+        t_low = target.lower()
+        for vid, labels in normalized_rows:
+            if any(lbl == t_low for lbl in labels):
+                if not any(f in lbl for lbl in labels for f in forbidden_substrings):
+                    return vid
+
+    for sub in fallback_substrings:
+        s_low = sub.lower()
+        for vid, labels in normalized_rows:
+            if any(s_low in lbl for lbl in labels):
+                if not any(f in lbl for lbl in labels for f in forbidden_substrings):
+                    return vid
+    return None
+
+
+def _normalize_cataloguer_attributes(
+    cataloguer_attributes: Optional[Sequence[dict[str, int]]],
+) -> list[dict[str, int]]:
+    return [
+        {
+            "attribute_id": int(a["attribute_id"]),
+            "attribute_value_id": int(a["attribute_value_id"]),
+        }
+        for a in (cataloguer_attributes or ())
+        if isinstance(a, dict)
+        and a.get("attribute_id") is not None
+        and a.get("attribute_value_id") is not None
+        and int(a["attribute_id"]) > 0
+        and int(a["attribute_value_id"]) > 0
+    ]
+
+
+def select_xbox_key_cataloguer_attributes(
+    schema: Sequence[dict[str, Any]],
+    *,
+    edition: Optional[str] = None,
+) -> list[dict[str, int]]:
+    """
+    Pick ``Platform=Xbox``, ``Content type=Keys``, and optional matching ``Edition``
+    ``{attribute_id, attribute_value_id}`` pairs from a Digiseller cataloguer attribute schema.
+    """
+    if not schema:
+        return []
+
+    selected: list[dict[str, int]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    clean_edition = re.sub(r"\bedition\b", "", (edition or ""), flags=re.IGNORECASE).strip().lower()
+
+    def _add(aid: int, vid: Optional[int]) -> None:
+        if aid > 0 and vid is not None and vid > 0 and (aid, vid) not in seen_pairs:
+            seen_pairs.add((aid, vid))
+            selected.append({"attribute_id": aid, "attribute_value_id": vid})
+
+    for attr in schema:
+        if not isinstance(attr, dict):
+            continue
+        aid = _to_int(attr.get("attribute_id") or attr.get("id"), default=0)
+        if aid <= 0:
+            continue
+        attr_labels = [val.lower() for _, val in _localized_names(attr.get("name"))]
+        joined = " | ".join(attr_labels)
+        values = attr.get("values") or attr.get("attribute_values") or []
+
+        if any(tok in joined for tok in ("platform", "платформ")):
+            vid = _pick_cataloguer_value_id(
+                values,
+                exact_candidates=("xbox", "xbox series x|s", "xbox one"),
+                fallback_substrings=("xbox",),
+                forbidden_substrings=("game pass",),
+            )
+            _add(aid, vid)
+        elif any(tok in joined for tok in ("content type", "тип товара", "тип контента", "content")):
+            vid = _pick_cataloguer_value_id(
+                values,
+                exact_candidates=("keys", "key", "ключи", "ключ"),
+                fallback_substrings=("xbox code", "key", "код"),
+                forbidden_substrings=("account", "аккаунт", "activation", "активац", "service", "услуг"),
+            )
+            _add(aid, vid)
+        elif clean_edition and clean_edition != "standard" and any(
+            tok in joined for tok in ("edition", "издан")
+        ):
+            vid = _pick_cataloguer_value_id(
+                values,
+                exact_candidates=(clean_edition, f"{clean_edition} edition"),
+                fallback_substrings=(clean_edition,),
+                forbidden_substrings=("dlc", "upgrade", "pass"),
+            )
+            _add(aid, vid)
+        elif clean_edition == "standard" and any(tok in joined for tok in ("edition", "издан")):
+            vid = _pick_cataloguer_value_id(
+                values,
+                exact_candidates=("standard", "standard edition", "стандарт"),
+                fallback_substrings=(),
+                forbidden_substrings=("dlc",),
+            )
+            _add(aid, vid)
+
+    return selected
 
 
 def is_real_digiseller_unique_code(unique_code: Optional[str]) -> bool:
@@ -352,6 +505,7 @@ class DigisellerClient:
         description: str,
         *,
         subcategory_id: Optional[int] = None,
+        cataloguer_attributes: Optional[Sequence[dict[str, int]]] = None,
         image_url: Optional[str] = None,
         name_ru: Optional[str] = None,
         description_ru: Optional[str] = None,
@@ -368,8 +522,11 @@ class DigisellerClient:
         await self._ensure_not_panic_stopped()
 
         category_entry: dict[str, Any] = {"owner": 1, "category_id": category_id}
-        if subcategory_id is not None:
-            category_entry["cataloguer_category_id"] = subcategory_id
+        if subcategory_id is not None and int(subcategory_id) > 0:
+            category_entry["cataloguer_category_id"] = int(subcategory_id)
+        clean_cat_attrs = _normalize_cataloguer_attributes(cataloguer_attributes)
+        if clean_cat_attrs:
+            category_entry["cataloguer_attributes"] = clean_cat_attrs
 
         price_val = Decimal(str(price_usd)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
         payload: dict[str, Any] = {
@@ -719,12 +876,187 @@ class DigisellerClient:
         """CONTRACTS.md §4.3 alias for attach_platform_category."""
         await self.attach_platform_category(product_id, category_id)
 
+    async def search_cataloguer_category(self, game_title: str) -> int:
+        """
+        Resolve the best-matching Plati cataloguer category ID under ``Games`` (``33177``)
+        via ``GET /api/cataloguer/front/categories/searchByCategoryName``.
+        Falls back to ``33177`` (``Games``) if no specific game node matches cleanly.
+        """
+        from src.modules.market_scanner._editions import strip_edition_markers
+        from src.modules.market_scanner.xbox_catalog import _clean_autosuggest_query
+
+        clean_query = strip_edition_markers(_clean_autosuggest_query(game_title)) or game_title
+        clean_query = re.sub(r"\s+", " ", clean_query).strip()
+        if not clean_query:
+            return CATALOGUER_GAMES_ROOT_ID
+
+        cache = getattr(self, "_cataloguer_cat_cache", None)
+        if cache is None:
+            cache = {}
+            self._cataloguer_cat_cache = cache
+        cache_k = clean_query.lower()
+        if cache_k in cache:
+            return cache[cache_k]
+
+        try:
+            data = await self._request(
+                "GET",
+                "/api/cataloguer/front/categories/searchByCategoryName",
+                requires_auth=False,
+                params={"ownerId": "plati", "name": clean_query, "lang": "en-US"},
+                context="search_cataloguer_category",
+            )
+        except Exception as exc:
+            logger.debug("Cataloguer search failed for {!r}: {}", clean_query, exc)
+            return CATALOGUER_GAMES_ROOT_ID
+
+        content = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(content, list):
+            cache[cache_k] = CATALOGUER_GAMES_ROOT_ID
+            return CATALOGUER_GAMES_ROOT_ID
+
+        norm_q = re.sub(r"[^a-z0-9]+", " ", cache_k).strip()
+        q_tokens = set(norm_q.split()) - {"the", "a", "an", "of"}
+        best_score: tuple[int, int, int] = (0, 0, -1)
+        best_cid = CATALOGUER_GAMES_ROOT_ID
+
+        def _walk_games_nodes(node: Any) -> list[dict[str, Any]]:
+            collected_nodes: list[dict[str, Any]] = []
+            if isinstance(node, dict):
+                collected_nodes.append(node)
+                children = node.get("children")
+                if isinstance(children, dict):
+                    collected_nodes.extend(_walk_games_nodes(children))
+                elif isinstance(children, list):
+                    for ch in children:
+                        collected_nodes.extend(_walk_games_nodes(ch))
+            elif isinstance(node, list):
+                for entry in node:
+                    collected_nodes.extend(_walk_games_nodes(entry))
+            return collected_nodes
+
+        for root in content:
+            if not isinstance(root, dict):
+                continue
+            root_id = _to_int(root.get("category_id") or root.get("id"), default=0)
+            root_name = _preferred_en_name(root.get("name")).strip().lower()
+            if root_id != CATALOGUER_GAMES_ROOT_ID and root_name != "games":
+                continue
+            for node in _walk_games_nodes(root):
+                cid = _to_int(node.get("category_id") or node.get("id"), default=0)
+                if cid <= 0 or cid == CATALOGUER_GAMES_ROOT_ID:
+                    continue
+                node_name = _preferred_en_name(node.get("name")).strip()
+                norm_node = re.sub(r"[^a-z0-9]+", " ", node_name.lower()).strip()
+                if not norm_node:
+                    continue
+                node_tokens = set(norm_node.split()) - {"the", "a", "an", "of"}
+                if not node_tokens:
+                    continue
+                is_leaf = 1 if node.get("has_child_categories") in (False, None) else 0
+                use_cnt = _to_int(node.get("total_actual_use_count") or node.get("use_count"), default=0)
+                if norm_node == norm_q:
+                    cand_score = (3, is_leaf, use_cnt)
+                elif q_tokens and node_tokens == q_tokens:
+                    cand_score = (2, is_leaf, use_cnt)
+                elif q_tokens and q_tokens.issubset(node_tokens) and len(node_tokens) <= len(q_tokens) + 1:
+                    cand_score = (1, is_leaf, use_cnt)
+                else:
+                    continue
+                if cand_score > best_score:
+                    best_score = cand_score
+                    best_cid = cid
+
+        cache[cache_k] = best_cid
+        return best_cid
+
+    async def get_cataloguer_attributes(self, cataloguer_category_id: int) -> list[dict[str, Any]]:
+        """
+        Fetch attribute definitions & allowed values for ``cataloguer_category_id``
+        via ``GET /api/cataloguer/{cataloguer_category_id}/attributes?token=...``.
+        """
+        cid = int(cataloguer_category_id)
+        if cid <= 0:
+            return []
+        cache = getattr(self, "_cataloguer_attr_cache", None)
+        if cache is None:
+            cache = {}
+            self._cataloguer_attr_cache = cache
+        if cid in cache:
+            return cache[cid]
+
+        try:
+            data = await self._request(
+                "GET",
+                f"/api/cataloguer/{cid}/attributes",
+                requires_auth=True,
+                context="get_cataloguer_attributes",
+            )
+        except Exception as exc:
+            logger.debug("Cataloguer attributes fetch failed for category {}: {}", cid, exc)
+            return []
+
+        content = data.get("content") if isinstance(data, dict) else None
+        schema = [item for item in content if isinstance(item, dict)] if isinstance(content, list) else []
+        if schema:
+            cache[cid] = schema
+        return schema
+
+    async def resolve_xbox_cataloguer_placement(
+        self,
+        game_title: str,
+        *,
+        edition: Optional[str] = None,
+        explicit_cataloguer_category_id: Optional[int] = None,
+    ) -> tuple[int, list[dict[str, int]]]:
+        """
+        Resolve ``(cataloguer_category_id, cataloguer_attributes)`` assigning
+        ``Platform=Xbox``, ``Content type=Keys``, and optional ``Edition`` for Plati filter visibility.
+        """
+        cat_id = (
+            int(explicit_cataloguer_category_id)
+            if explicit_cataloguer_category_id is not None and int(explicit_cataloguer_category_id) > 0
+            else await self.search_cataloguer_category(game_title)
+        )
+        schema = await self.get_cataloguer_attributes(cat_id)
+        attrs = select_xbox_key_cataloguer_attributes(schema, edition=edition)
+
+        def _has_platform_attr(s: Sequence[dict[str, Any]], picked: Sequence[dict[str, int]]) -> bool:
+            picked_ids = {int(a["attribute_id"]) for a in picked}
+            for item in s:
+                aid = _to_int(item.get("attribute_id") or item.get("id"), default=0)
+                if aid not in picked_ids:
+                    continue
+                labels = " ".join(val.lower() for _, val in _localized_names(item.get("name")))
+                if "platform" in labels or "платформ" in labels:
+                    return True
+            return False
+
+        if cat_id != CATALOGUER_GAMES_ROOT_ID and (not schema or not _has_platform_attr(schema, attrs)):
+            cat_id = CATALOGUER_GAMES_ROOT_ID
+            schema = await self.get_cataloguer_attributes(cat_id)
+            attrs = select_xbox_key_cataloguer_attributes(schema, edition=edition)
+
+        if cat_id == CATALOGUER_GAMES_ROOT_ID and not attrs:
+            attrs = [
+                {
+                    "attribute_id": DEFAULT_XBOX_PLATFORM_ATTR[0],
+                    "attribute_value_id": DEFAULT_XBOX_PLATFORM_ATTR[1],
+                },
+                {
+                    "attribute_id": DEFAULT_KEYS_TYPE_ATTR[0],
+                    "attribute_value_id": DEFAULT_KEYS_TYPE_ATTR[1],
+                },
+            ]
+        return cat_id, attrs
+
     async def update_product_category(
         self,
         product_id: int,
         category_id: int,
         *,
         subcategory_id: Optional[int] = None,
+        cataloguer_attributes: Optional[Sequence[dict[str, int]]] = None,
     ) -> dict[str, Any]:
         """
         Replace a listing's Plati catalog placement using the UniqueFixed edit API.
@@ -739,6 +1071,9 @@ class DigisellerClient:
         }
         if subcategory_id is not None and int(subcategory_id) > 0:
             cat_entry["cataloguer_category_id"] = int(subcategory_id)
+        clean_cat_attrs = _normalize_cataloguer_attributes(cataloguer_attributes)
+        if clean_cat_attrs:
+            cat_entry["cataloguer_attributes"] = clean_cat_attrs
 
         if self._is_dry_run(
             "update_product_category",

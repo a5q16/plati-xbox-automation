@@ -122,6 +122,8 @@ class Settings(BaseSettings):
     LLM_API_BASE_URL: str = "https://api.groq.com/openai/v1"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_CLASSIFIER_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_CLASSIFIER_FALLBACK_MODEL: str = "llama-3.3-70b-versatile"
 
     # ------------------------------------------------------------------ #
     #  Winner Finder (Phase 3)                                             #

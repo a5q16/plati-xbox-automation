@@ -24,7 +24,7 @@ from typing import Any, Optional, Sequence
 
 import httpx
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -33,20 +33,26 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.core.config import settings
 from src.core.schemas import CompetitorListing, XboxGameData
-from src.db.models import DigisellerListing, InventoryLot, MSAccount, SystemSetting, XboxGame
+from src.db.models import DigisellerListing, InventoryLot, MSAccount, Order, SystemSetting, XboxGame
 from src.db.session import engine, get_session, init_db
 from src.modules.digiseller_client.auth import DigisellerAuth
 from src.modules.digiseller_client.client import DigisellerClient
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import (
+    calculate_breakeven_sell_price,
     compute_tiered_floor_price,
     dump_competitor_id_list,
     listing_floor_key,
     parse_plati_comp_cache,
     save_plati_comp_cache,
 )
-from src.modules.market_scanner.scanner_service import resolve_listing_cost_and_rate
+from src.modules.market_scanner.scanner_service import (
+    resolve_listing_cost_and_rate,
+    save_listing_pause_reason,
+)
+from src.modules.winner_finder.engine import resolve_effective_xbox_cost
 from src.modules.market_scanner.store_inventory import AUTO_SYNC_IGNORE_PREFIX
+from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
 from src.modules.telegram_bot.deal_cards import (
     _BUILTIN_PLATI_CATEGORIES,
     _extract_competitor_category_id,
@@ -54,6 +60,7 @@ from src.modules.telegram_bot.deal_cards import (
     _fetch_platform_categories_tree,
     _flatten_plati_categories,
     resolve_consensus_plati_category,
+    resolve_xbox_cataloguer_placement_safe,
 )
 from src.modules.winner_finder.classifier import FourLayerClassifier
 from src.modules.winner_finder.discovery import PlatiFirstDiscovery
@@ -79,6 +86,9 @@ class ListingCategoryAuditItem:
     pinned_ids: list[int] = field(default_factory=list)
     excluded_ids: list[int] = field(default_factory=list)
     tiered_floor_usd: Optional[Decimal] = None
+    cataloguer_category_id: Optional[int] = None
+    cataloguer_attributes: list[dict[str, int]] = field(default_factory=list)
+    attributes_fixed: bool = False
     status: str = "OK"  # OK | MISMATCH | SKIPPED | ERROR
     applied: bool = False
     repricer_synced: bool = False
@@ -92,10 +102,41 @@ class FixCategoriesReport:
     ok_count: int = 0
     mismatch_count: int = 0
     applied_count: int = 0
+    attributes_fixed_count: int = 0
     repricer_synced_count: int = 0
     skipped_count: int = 0
     error_count: int = 0
     items: list[ListingCategoryAuditItem] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class DeadListingAuditItem:
+    pid: int
+    xbox_product_id: str
+    title: str
+    sales_count: int
+    xbox_cost_usd: Decimal = Decimal("0.00")
+    breakeven_usd: Decimal = Decimal("0.00")
+    cheapest_comp_usd: Optional[Decimal] = None
+    gap_usd: Optional[Decimal] = None
+    is_dead: bool = False
+    paused: bool = False
+    status: str = "WINNABLE"  # DEAD | PAUSED | WINNABLE | NO_COMP | HAS_SALES | SKIPPED | ERROR
+    error: Optional[str] = None
+
+
+@dataclass(slots=True)
+class DeadListingAuditReport:
+    dry_run: bool = True
+    total_scanned: int = 0
+    dead_count: int = 0
+    paused_count: int = 0
+    winnable_count: int = 0
+    has_sales_count: int = 0
+    no_comp_count: int = 0
+    skipped_count: int = 0
+    error_count: int = 0
+    items: list[DeadListingAuditItem] = field(default_factory=list)
 
 
 def _should_skip_listing(
@@ -283,27 +324,7 @@ async def _collect_verified_competitors_for_listing(
     return meta, verified_raw, excluded_ids
 
 
-async def run_fix_categories_audit(
-    session: AsyncSession,
-    *,
-    digiseller_client: Optional[DigisellerClient] = None,
-    http_client: Optional[httpx.AsyncClient] = None,
-    discovery: Optional[PlatiFirstDiscovery] = None,
-    classifier: Optional[FourLayerClassifier] = None,
-    apply: bool = False,
-    also_sync_repricer: bool = False,
-    limit: Optional[int] = None,
-) -> FixCategoriesReport:
-    """
-    Audit ALL active tracked Xbox listings against Competitor-Consensus Plati categories.
-
-    - ``apply=True`` pushes ``DigisellerClient.update_product_category(pid, target_cat_id)``
-      (respecting ``settings.DRY_RUN``) for every mismatched listing.
-    - ``also_sync_repricer=True`` backfills ``pinned_competitor_ids`` (top 3–5 verified key comps),
-      ``excluded_competitor_ids``, and tiered ``LISTING_FLOOR:{pid}`` (when no manual floor exists).
-    """
-    report = FixCategoriesReport(dry_run=not apply)
-
+async def _load_ignored_pids(session: AsyncSession) -> set[int]:
     ignored_rows = (
         await session.scalars(
             select(SystemSetting).where(SystemSetting.key.startswith(AUTO_SYNC_IGNORE_PREFIX))
@@ -314,6 +335,52 @@ async def run_fix_categories_audit(
         suffix = str(row.key or "")[len(AUTO_SYNC_IGNORE_PREFIX) :].strip()
         if suffix.isdigit() and str(row.value or "").strip().lower() in {"1", "true", "yes"}:
             ignored_pids.add(int(suffix))
+    return ignored_pids
+
+
+async def _close_owned_clients(
+    own_digi: bool,
+    digiseller_client: Any,
+    own_http: bool,
+    http_client: Optional[httpx.AsyncClient],
+) -> None:
+    if own_digi and digiseller_client is not None:
+        close_fn = getattr(digiseller_client, "aclose", None) or getattr(
+            digiseller_client, "close", None
+        )
+        if callable(close_fn):
+            res = close_fn()
+            if inspect.isawaitable(res):
+                await res
+    if own_http and http_client is not None:
+        await http_client.aclose()
+
+
+async def run_fix_categories_audit(
+    session: AsyncSession,
+    *,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    discovery: Optional[PlatiFirstDiscovery] = None,
+    classifier: Optional[FourLayerClassifier] = None,
+    apply: bool = False,
+    also_sync_repricer: bool = False,
+    fix_attributes: Optional[bool] = None,
+    limit: Optional[int] = None,
+) -> FixCategoriesReport:
+    """
+    Audit ALL active tracked Xbox listings against Competitor-Consensus Plati categories
+    and Plati cataloguer Xbox filter attributes (``Platform=Xbox``, ``Content type=Keys``).
+
+    - ``apply=True`` pushes ``DigisellerClient.update_product_category(...)`` (respecting
+      ``settings.DRY_RUN``) for mismatched categories and (unless ``fix_attributes=False``)
+      assigns Xbox cataloguer filter attributes across existing active listings.
+    - ``also_sync_repricer=True`` backfills ``pinned_competitor_ids`` (top 3–5 verified key comps),
+      ``excluded_competitor_ids``, and tiered ``LISTING_FLOOR:{pid}`` (when no manual floor exists).
+    """
+    effective_fix_attributes = bool(apply) if fix_attributes is None else bool(fix_attributes)
+    report = FixCategoriesReport(dry_run=not apply)
+    ignored_pids = await _load_ignored_pids(session)
 
     floor_rows = (
         await session.scalars(
@@ -428,17 +495,42 @@ async def run_fix_categories_audit(
                 else:
                     report.ok_count += 1
 
+                cat_sub_id: Optional[int] = target_subcat_id
+                cat_attrs: list[dict[str, int]] = []
+                if effective_fix_attributes or apply:
+                    resolved_sub_id, resolved_attrs = await resolve_xbox_cataloguer_placement_safe(
+                        digiseller_client,
+                        game.title,
+                        edition=game.edition,
+                        explicit_cataloguer_category_id=target_subcat_id or listing.subcategory_id,
+                    )
+                    if resolved_sub_id is not None:
+                        cat_sub_id = resolved_sub_id
+                    cat_attrs = resolved_attrs
+
                 applied = False
-                if apply and status == "MISMATCH" and target_cat_id > 0:
+                attrs_fixed = False
+                needs_cat_write = status == "MISMATCH"
+                needs_attr_write = effective_fix_attributes and bool(cat_attrs)
+                if apply and target_cat_id > 0 and (needs_cat_write or needs_attr_write):
+                    upd_kwargs: dict[str, Any] = {"subcategory_id": cat_sub_id}
+                    if cat_attrs:
+                        upd_kwargs["cataloguer_attributes"] = cat_attrs
                     await digiseller_client.update_product_category(
                         pid,
                         target_cat_id,
-                        subcategory_id=target_subcat_id,
+                        **upd_kwargs,
                     )
                     if not settings.DRY_RUN:
                         listing.category_id = target_cat_id
-                    applied = True
-                    report.applied_count += 1
+                        if cat_sub_id is not None:
+                            listing.subcategory_id = cat_sub_id
+                    if needs_cat_write:
+                        applied = True
+                        report.applied_count += 1
+                    if needs_attr_write:
+                        attrs_fixed = True
+                        report.attributes_fixed_count += 1
 
                 tiered_floor_val: Optional[Decimal] = None
                 repricer_synced = False
@@ -501,6 +593,9 @@ async def run_fix_categories_audit(
                         pinned_ids=top_comp_ids[:5],
                         excluded_ids=excluded_ids,
                         tiered_floor_usd=tiered_floor_val,
+                        cataloguer_category_id=cat_sub_id,
+                        cataloguer_attributes=cat_attrs,
+                        attributes_fixed=attrs_fixed,
                         status=status,
                         applied=applied,
                         repricer_synced=repricer_synced,
@@ -527,18 +622,308 @@ async def run_fix_categories_audit(
         if apply or also_sync_repricer:
             await session.commit()
     finally:
-        if own_digi and digiseller_client is not None:
-            close_fn = getattr(digiseller_client, "aclose", None) or getattr(
-                digiseller_client, "close", None
-            )
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
-        if own_http and http_client is not None:
-            await http_client.aclose()
+        await _close_owned_clients(own_digi, digiseller_client, own_http, http_client)
 
     return report
+
+
+def _extract_product_data_sales(payload: Any) -> int:
+    if not isinstance(payload, dict):
+        return 0
+    prod = payload.get("product") if isinstance(payload.get("product"), dict) else payload
+    stats = prod.get("statistics") if isinstance(prod.get("statistics"), dict) else {}
+    for raw in (
+        stats.get("sales"),
+        stats.get("sells"),
+        prod.get("cnt_sell"),
+        prod.get("sales_count"),
+    ):
+        if raw is not None:
+            try:
+                val = int(raw)
+                return max(0, val)
+            except (TypeError, ValueError):
+                continue
+    return 0
+
+
+async def run_dead_listing_audit(
+    session: AsyncSession,
+    *,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    xbox_client: Optional[XboxCatalogClient] = None,
+    discovery: Optional[PlatiFirstDiscovery] = None,
+    classifier: Optional[FourLayerClassifier] = None,
+    pause_dead: bool = False,
+    refresh_xbox: bool = True,
+    limit: Optional[int] = None,
+) -> DeadListingAuditReport:
+    """
+    Scan active ``on_demand`` listings, compare live Xbox US breakeven (via ``src/core/pricing.py``)
+    against cheapest verified Plati competitor price, and flag unwinnable zero-sale listings
+    (``sales == 0 and cheapest_comp < breakeven``). With ``pause_dead=True`` (respecting
+    ``settings.DRY_RUN``), pauses flagged listings on Digiseller & DB cleanly.
+    """
+    report = DeadListingAuditReport(dry_run=(not pause_dead) or bool(settings.DRY_RUN))
+    ignored_pids = await _load_ignored_pids(session)
+    accounts = list((await session.scalars(select(MSAccount))).all())
+    default_rate = settings.default_funding_rate_decimal
+
+    joined_rows = (
+        await session.execute(
+            select(DigisellerListing, XboxGame)
+            .outerjoin(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .where(
+                DigisellerListing.is_active == True,  # noqa: E712
+                DigisellerListing.fulfillment_mode == "on_demand",
+            )
+            .order_by(DigisellerListing.digiseller_product_id.asc())
+        )
+    ).all()
+
+    order_rows = (
+        await session.execute(
+            select(Order.digiseller_product_id, func.count(Order.id)).group_by(
+                Order.digiseller_product_id
+            )
+        )
+    ).all()
+    db_order_counts: dict[int, int] = {
+        int(pid): int(cnt or 0) for pid, cnt in order_rows if pid is not None
+    }
+
+    own_http = http_client is None
+    own_digi = digiseller_client is None
+    if http_client is None:
+        http_client = httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+    if digiseller_client is None:
+        auth = DigisellerAuth(
+            int(settings.DIGISELLER_SELLER_ID or 0),
+            str(settings.DIGISELLER_API_KEY or ""),
+        )
+        digiseller_client = DigisellerClient(auth, http_client)
+
+    try:
+        if discovery is None:
+            analyzer = PlatiAnalyzer(http_client)
+            discovery = PlatiFirstDiscovery(http_client, plati_analyzer=analyzer)
+        if classifier is None:
+            classifier = FourLayerClassifier(use_llm=False)
+        if xbox_client is None:
+            xbox_client = XboxCatalogClient(http_client)
+
+        tracked_pids = [
+            int(listing.digiseller_product_id)
+            for listing, _ in joined_rows
+            if int(getattr(listing, "digiseller_product_id", 0) or 0) > 0
+        ]
+        bulk_info: dict[int, Any] = {}
+        bulk_fn = getattr(digiseller_client, "get_bulk_products_info", None)
+        if callable(bulk_fn) and tracked_pids:
+            try:
+                maybe_bulk = bulk_fn(tracked_pids)
+                if inspect.isawaitable(maybe_bulk):
+                    res_bulk = await maybe_bulk
+                    if isinstance(res_bulk, dict):
+                        bulk_info = res_bulk
+            except Exception as exc:
+                logger.debug("Bulk sales fetch failed during dead-listing audit: {}", exc)
+
+        live_xbox_map: dict[str, XboxGameData] = {}
+        if refresh_xbox:
+            xbox_pids = sorted(
+                {
+                    str(game.product_id)
+                    for listing, game in joined_rows
+                    if game is not None and _should_skip_listing(listing, game, ignored_pids) is None
+                }
+            )
+            fetch_fn = getattr(xbox_client, "fetch_products_by_ids", None)
+            if callable(fetch_fn) and xbox_pids:
+                try:
+                    maybe_refreshed = fetch_fn(xbox_pids)
+                    if inspect.isawaitable(maybe_refreshed):
+                        refreshed_list = await maybe_refreshed
+                        if isinstance(refreshed_list, list):
+                            for xg in refreshed_list:
+                                if isinstance(xg, XboxGameData):
+                                    live_xbox_map[xg.product_id] = xg
+                except Exception as exc:
+                    logger.debug("Live Xbox refresh skipped in dead-listing audit: {}", exc)
+
+        processed = 0
+        for listing, game in joined_rows:
+            if limit is not None and processed >= int(limit):
+                break
+            skip_reason = _should_skip_listing(listing, game, ignored_pids)
+            pid = int(getattr(listing, "digiseller_product_id", 0) or 0)
+            if skip_reason is not None or game is None:
+                report.skipped_count += 1
+                report.items.append(
+                    DeadListingAuditItem(
+                        pid=pid,
+                        xbox_product_id=str(getattr(listing, "xbox_product_id", "") or ""),
+                        title=str(getattr(game, "title", None) or f"Listing #{pid}"),
+                        sales_count=0,
+                        status="SKIPPED",
+                        error=skip_reason,
+                    )
+                )
+                continue
+
+            processed += 1
+            report.total_scanned += 1
+            try:
+                bulk_prod = bulk_info.get(pid)
+                if bulk_prod is not None:
+                    live_sales = max(0, int(getattr(bulk_prod, "sales_count", 0) or 0))
+                else:
+                    live_payload = await _fetch_competitor_product_data(pid, digiseller_client)
+                    live_sales = _extract_product_data_sales(live_payload)
+                sales_count = max(live_sales, db_order_counts.get(pid, 0))
+
+                lot = (
+                    await session.get(InventoryLot, int(listing.inventory_lot_id))
+                    if getattr(listing, "inventory_lot_id", None)
+                    else None
+                )
+                xbox_cost, eff_rate, _ = resolve_listing_cost_and_rate(
+                    listing,
+                    game,
+                    accounts,
+                    inventory_lot=lot,
+                    default_rate=default_rate,
+                )
+                if getattr(listing, "override_cost_usd", None) is None and game.product_id in live_xbox_map:
+                    live_cost, _ = resolve_effective_xbox_cost(live_xbox_map[game.product_id])
+                    if live_cost > Decimal("0.00"):
+                        xbox_cost = live_cost
+
+                breakeven = calculate_breakeven_sell_price(
+                    xbox_cost,
+                    eff_rate,
+                    settings.total_fee_decimal,
+                )
+
+                _, verified_raw, _ = await _collect_verified_competitors_for_listing(
+                    session=session,
+                    listing=listing,
+                    game=game,
+                    discovery=discovery,
+                    classifier=classifier,
+                )
+                cheapest_comp = (
+                    verified_raw[0].price_usd
+                    if verified_raw and verified_raw[0].price_usd > Decimal("0.00")
+                    else None
+                )
+                gap = (
+                    (cheapest_comp - breakeven).quantize(Decimal("0.01"))
+                    if cheapest_comp is not None
+                    else None
+                )
+
+                is_dead = (
+                    sales_count == 0
+                    and cheapest_comp is not None
+                    and cheapest_comp < breakeven
+                )
+                paused = False
+                if sales_count > 0:
+                    status = "HAS_SALES"
+                    report.has_sales_count += 1
+                elif cheapest_comp is None:
+                    status = "NO_COMP"
+                    report.no_comp_count += 1
+                elif is_dead:
+                    report.dead_count += 1
+                    status = "DEAD"
+                    if pause_dead:
+                        pause_fn = getattr(digiseller_client, "set_product_active", None)
+                        if callable(pause_fn):
+                            maybe_pause = pause_fn(pid, False)
+                            if inspect.isawaitable(maybe_pause):
+                                await maybe_pause
+                        if not settings.DRY_RUN:
+                            listing.is_active = False
+                            await save_listing_pause_reason(
+                                session,
+                                pid,
+                                reason="negative_margin",
+                                xbox_product_id=game.product_id,
+                            )
+                            paused = True
+                            status = "PAUSED"
+                            report.paused_count += 1
+                else:
+                    status = "WINNABLE"
+                    report.winnable_count += 1
+
+                report.items.append(
+                    DeadListingAuditItem(
+                        pid=pid,
+                        xbox_product_id=game.product_id,
+                        title=game.title,
+                        sales_count=sales_count,
+                        xbox_cost_usd=xbox_cost,
+                        breakeven_usd=breakeven,
+                        cheapest_comp_usd=cheapest_comp,
+                        gap_usd=gap,
+                        is_dead=is_dead,
+                        paused=paused,
+                        status=status,
+                    )
+                )
+            except Exception as exc:
+                logger.exception("audit_dead failed on PID {}: {}", pid, exc)
+                report.error_count += 1
+                report.items.append(
+                    DeadListingAuditItem(
+                        pid=pid,
+                        xbox_product_id=game.product_id,
+                        title=game.title,
+                        sales_count=0,
+                        status="ERROR",
+                        error=str(exc),
+                    )
+                )
+
+        if pause_dead and not settings.DRY_RUN and report.paused_count > 0:
+            await session.commit()
+    finally:
+        await _close_owned_clients(own_digi, digiseller_client, own_http, http_client)
+
+    return report
+
+
+def format_dead_audit_table(report: DeadListingAuditReport) -> str:
+    """Format CLI table of dead / unwinnable zero-sale listings undercut below breakeven."""
+    header = (
+        f"{'PID':<8} | {'Game':<30} | {'Sales':<5} | {'Xbox US':<8} | "
+        f"{'Breakeven':<9} | {'Cheapest':<9} | {'Gap':<8} | Status"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for item in report.items:
+        if item.status == "SKIPPED":
+            continue
+        game_col = item.title[:29] + "…" if len(item.title) > 30 else item.title
+        comp_col = f"${item.cheapest_comp_usd:.2f}" if item.cheapest_comp_usd is not None else "n/a"
+        gap_col = f"{item.gap_usd:+.2f}" if item.gap_usd is not None else "n/a"
+        lines.append(
+            f"{item.pid:<8} | {game_col:<30} | {item.sales_count:<5} | "
+            f"${item.xbox_cost_usd:<7.2f} | ${item.breakeven_usd:<8.2f} | "
+            f"{comp_col:<9} | {gap_col:<8} | {item.status}"
+        )
+    lines.append(sep)
+    lines.append(
+        f"Dead Audit Summary (dry_run={report.dry_run}): scanned={report.total_scanned} | "
+        f"dead={report.dead_count} | paused={report.paused_count} | "
+        f"winnable={report.winnable_count} | has_sales={report.has_sales_count} | "
+        f"no_comp={report.no_comp_count} | skipped={report.skipped_count} | errors={report.error_count}"
+    )
+    return "\n".join(lines)
 
 
 def _short_cat(cat_id: int, name: str, max_len: int = 34) -> str:
@@ -565,8 +950,12 @@ def format_audit_table(report: FixCategoriesReport) -> str:
         targ_col = _short_cat(item.target_category_id, item.target_category_name)
         price_col = f"${item.top_comp_price_usd:.2f}" if item.top_comp_price_usd is not None else "n/a"
         status_col = item.status
-        if item.applied:
+        if item.applied and item.attributes_fixed:
+            status_col = "FIXED+ATTRS"
+        elif item.applied:
             status_col = "FIXED"
+        elif item.attributes_fixed:
+            status_col = "ATTRS_FIXED"
         elif item.status == "ERROR" and item.error:
             status_col = f"ERROR ({item.error[:24]})"
         lines.append(
@@ -576,6 +965,7 @@ def format_audit_table(report: FixCategoriesReport) -> str:
     lines.append(
         f"Summary: scanned={report.total_scanned} | ok={report.ok_count} | "
         f"mismatch={report.mismatch_count} | fixed={report.applied_count} | "
+        f"attrs_fixed={report.attributes_fixed_count} | "
         f"repricer_synced={report.repricer_synced_count} | skipped={report.skipped_count} | errors={report.error_count}"
     )
     return "\n".join(lines)
@@ -623,6 +1013,29 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Also auto-pin top 3–5 verified competitors, exclude flagged non-keys, and set tiered LISTING_FLOOR.",
     )
     parser.add_argument(
+        "--fix-attributes",
+        dest="fix_attributes",
+        action="store_true",
+        default=None,
+        help="Resolve and assign Plati Xbox Key cataloguer attributes (enabled by default on --apply).",
+    )
+    parser.add_argument(
+        "--no-fix-attributes",
+        dest="fix_attributes",
+        action="store_false",
+        help="Skip cataloguer Xbox attribute resolution/assignment.",
+    )
+    parser.add_argument(
+        "--audit-dead",
+        action="store_true",
+        help="Scan active on_demand listings and flag zero-sale listings undercut below Xbox US breakeven.",
+    )
+    parser.add_argument(
+        "--pause-dead",
+        action="store_true",
+        help="Pause flagged zero-sale unwinnable listings (respects settings.DRY_RUN).",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -636,10 +1049,20 @@ async def _run_cli(args: argparse.Namespace) -> int:
     apply = bool(args.apply) and not bool(args.dry_run)
     try:
         async with get_session() as session:
+            if args.audit_dead or args.pause_dead:
+                dead_report = await run_dead_listing_audit(
+                    session,
+                    pause_dead=bool(args.pause_dead),
+                    limit=args.limit,
+                )
+                print(format_dead_audit_table(dead_report))
+                return 1 if dead_report.error_count > 0 else 0
+
             report = await run_fix_categories_audit(
                 session,
                 apply=apply,
                 also_sync_repricer=bool(args.also_sync_repricer),
+                fix_attributes=args.fix_attributes,
                 limit=args.limit,
             )
     finally:

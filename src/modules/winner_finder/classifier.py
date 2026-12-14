@@ -22,7 +22,9 @@ Layers:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import json
 import re
 import statistics
@@ -32,8 +34,10 @@ from typing import Any, Optional, Sequence
 import httpx
 from loguru import logger
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
+from src.db.models import SystemSetting
 from src.modules.market_scanner._editions import (
     detect_description_edition_conflict,
     editions_match,
@@ -113,10 +117,14 @@ _OPTIONAL_UPSELL_SENTENCE_RE = re.compile(
 _ACCOUNT_DESC_RE = re.compile(
     r"(?:"
     r"\bshared\s+(?:account|profile|login|access|library|xbox|console|offline)\b|"
-    r"общий\s+аккаунт|домашний\s+аккаунт|\boffline\b|офф?лайн|"
+    r"общий\s+аккаунт|общая\s+учетн\w*|домашний\s+аккаунт|домашний\s+xbox|"
+    r"семейный\s+доступ|\bfamily\s+sharing\b|смена\s+домашней\s+консоли|"
+    r"\boffline\b|офф?лайн|"
     r"\bp[123]\b|\bп[123]\b|с\s+заходом|"
-    r"данные\s+от\s+(?:вашего\s+|своего\s+)?аккаунт\w*|"
-    r"логин\s+и\s+пароль|"
+    r"данные\s+(?:для\s+входа|от\s+(?:вашего\s+|своего\s+)?(?:аккаунт\w*|учетн\w*))|"
+    r"передач\w*\s+аккаунт\w*|требуется\s+(?:доступ|вход)\s+(?:к|в)\s+аккаунт\w*|"
+    r"(?:логин|почт\w*)\s*(?:и|/|\+)\s*парол\w*|резервн\w*\s+код\w*|код\s+подтверждения|\b2fa\b|"
+    r"\bemail\s*(?:and|&|/|\+)\s*pass(?:word)?\b|"
     r"\b(?:provide|send|give|share)\s+(?:us\s+)?(?:your\s+)?(?:account\s+)?(?:login|credentials|password)\b"
     r")",
     re.IGNORECASE,
@@ -125,10 +133,11 @@ _ACCOUNT_DESC_RE = re.compile(
 # Explicit account-activation phrases (distinct from standalone account login)
 _ACTIVATION_PHRASE_RE = re.compile(
     r"(?:"
-    r"покупка\s+(?:игры\s+)?на\s+(?:ваш|свой|любой)\s+аккаунт\w*|"
+    r"покупка\s+(?:игры\s+)?на\s+(?:ваш|свой|любой)?\s*аккаунт\w*|"
+    r"(?:купим|оформим|приобретем|активируем)\s+(?:игру\s+)?(?:на|для)\s+(?:ваш\w*|сво\w*|любо\w*)\s+аккаунт\w*|"
     r"активац\w*\s+на\s+(?:ваш|свой|наш|новый|любой)\s+аккаунт\w*|"
     r"на\s+(?:ваш|свой)\s+(?:личный\s+)?(?:аккаунт|профиль|xbox)|"
-    r"для\s+вашего\s+аккаунт\w*|"
+    r"для\s+вашего\s+аккаунт\w*|помощь\s+в\s+покупке|"
     r"\bactivation\s+on\s+(?:my|our|your)\s+(?:microsoft\s+)?account\b|"
     r"\b(?:buy|purchase|acquire|redeem|activate)\s+(?:on|to)\s+(?:your|my|our|any)\s+(?:microsoft\s+)?account\b|"
     r"\b(?:for|to)\s+(?:absolutely\s+)?any\s+account\b|"
@@ -137,7 +146,40 @@ _ACTIVATION_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DIGITAL_KEY_EXTRA_RE = re.compile(
+    r"(?:"
+    r"\bcd[\s\-]?keys?\b|\blicense\s+key\b|\bofficial\s+key\b|"
+    r"лицензионн\w*\s+ключ\w*|ключ\s+активации|цифров\w*\s+(?:ключ|код)|"
+    r"redeem\.microsoft\.com|microsoft\.com/redeem|xbox\.com/(?:[a-z]{2}-[a-z]{2}/)?redeem|"
+    r"25[\s\-]*(?:digit\w*|char(?:acter)?s?|знач\w*|знак\w*|символ\w*)"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_25DIGIT_PROOF_RE = re.compile(
+    r"(?:"
+    r"25[\s\-]*(?:digit\w*|char(?:acter)?s?|знач\w*|знак\w*|символ\w*)|"
+    r"redeem\.microsoft\.com|microsoft\.com/redeem|xbox\.com/(?:[a-z]{2}-[a-z]{2}/)?redeem"
+    r")",
+    re.IGNORECASE,
+)
+
+_OPTION_EXTRA_TRAP_RE = re.compile(
+    r"(?:\b2fa\b|резервн\w*\s+код|почт\w*|парол\w*|на\s+(?:ваш|свой)\s+аккаунт|активац\w*\s+на\s+аккаунт)",
+    re.IGNORECASE,
+)
+
+CLASSIFICATION_CACHE_KEY = "WF_LLM_CLASSIFICATION_CACHE"
+CLASSIFICATION_CACHE_TTL_DAYS = 14
+CLASSIFICATION_CACHE_MAX_ENTRIES = 2500
+
 _ALNUM_TOKEN_SPLIT_RE = re.compile(r"([a-z])(\d)", re.IGNORECASE)
+
+
+def _has_digital_key_signal(text: str) -> bool:
+    return bool(
+        text and (_DIGITAL_KEY_SIGNAL_RE.search(text) or _DIGITAL_KEY_EXTRA_RE.search(text))
+    )
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -146,6 +188,156 @@ def _strip_json_fences(raw_text: str) -> str:
         stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
         stripped = re.sub(r"\s*```$", "", stripped)
     return stripped.strip()
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """
+    Parse JSON resiliently: strips markdown code fences first, then falls back
+    to extracting the first balanced top-level ``{...}`` JSON object.
+    """
+    cleaned = _strip_json_fences(raw_text)
+    try:
+        loaded = json.loads(cleaned)
+        if isinstance(loaded, dict):
+            return loaded
+    except ValueError:
+        pass
+
+    start = cleaned.find("{")
+    while start != -1:
+        depth = 0
+        in_string = False
+        escaped = False
+        for idx in range(start, len(cleaned)):
+            ch = cleaned[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = cleaned[start : idx + 1]
+                    try:
+                        loaded = json.loads(candidate)
+                        if isinstance(loaded, dict):
+                            return loaded
+                    except ValueError:
+                        break
+        start = cleaned.find("{", start + 1)
+
+    raise ValueError(f"Could not extract valid JSON object from LLM output: {cleaned[:120]!r}")
+
+
+def _parse_utc_iso(raw_ts: Any) -> Optional[datetime]:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    text = raw_ts.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_classification_cache_key(
+    plati_id: int,
+    listing_title: str,
+    xbox_title: str = "",
+    target_edition: str = "Standard",
+) -> str:
+    """Compute compact deterministic cache key ``f'{plati_id}:{title_hash}'``."""
+    raw = (
+        f"{listing_title.strip().lower()}|"
+        f"{xbox_title.strip().lower()}|"
+        f"{(target_edition or 'Standard').strip().lower()}"
+    )
+    title_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{int(plati_id)}:{title_hash}"
+
+
+def prune_classification_cache(
+    cache: Optional[dict[str, Any]],
+    *,
+    now_utc: Optional[datetime] = None,
+    ttl_days: int = CLASSIFICATION_CACHE_TTL_DAYS,
+    max_entries: int = CLASSIFICATION_CACHE_MAX_ENTRIES,
+) -> dict[str, dict[str, Any]]:
+    """Drop expired (>14d) or malformed entries and bound total serialized size."""
+    if not isinstance(cache, dict):
+        return {}
+    ref_now = now_utc or datetime.now(tz=timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    cutoff = ref_now - timedelta(days=max(1, int(ttl_days)))
+
+    valid: list[tuple[datetime, str, dict[str, Any]]] = []
+    for k, entry in cache.items():
+        if not isinstance(k, str) or not isinstance(entry, dict):
+            continue
+        dt = _parse_utc_iso(entry.get("ts"))
+        if dt is None or dt < cutoff:
+            continue
+        if entry.get("verdict") not in ("pass", "fail"):
+            continue
+        valid.append((dt, k, entry))
+
+    valid.sort(key=lambda item: item[0], reverse=True)
+    if len(valid) > max(1, int(max_entries)):
+        valid = valid[: int(max_entries)]
+    return {k: entry for _, k, entry in valid}
+
+
+async def load_classification_cache(
+    session: Optional[AsyncSession],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, dict[str, Any]]:
+    """Load and prune the 14-day Groq classification cache once per scan."""
+    if session is None:
+        return {}
+    try:
+        row = await session.get(SystemSetting, CLASSIFICATION_CACHE_KEY)
+    except Exception as exc:
+        logger.debug("Unable to load classification cache: {}", exc)
+        return {}
+    if row is None or not row.value:
+        return {}
+    try:
+        parsed = json.loads(row.value)
+    except ValueError:
+        return {}
+    return prune_classification_cache(parsed, now_utc=now_utc)
+
+
+async def save_classification_cache(
+    session: Optional[AsyncSession],
+    cache: Optional[dict[str, Any]],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> None:
+    """Persist the pruned 14-day Groq classification cache once at scan completion."""
+    if session is None or cache is None:
+        return
+    pruned = prune_classification_cache(cache, now_utc=now_utc)
+    serialized = json.dumps(pruned, ensure_ascii=False, separators=(",", ":"))
+    existing = await session.get(SystemSetting, CLASSIFICATION_CACHE_KEY)
+    if existing is None:
+        session.add(SystemSetting(key=CLASSIFICATION_CACHE_KEY, value=serialized))
+    else:
+        existing.value = serialized
 
 
 def _target_has_sequel_number(xbox_title: str) -> bool:
@@ -233,7 +425,8 @@ def _tokens_match_game_layer2(xbox_title: str, listing_title: str) -> tuple[bool
 class GroqClassifierClient:
     """
     Rate-limited, timeout-bounded OpenAI-compatible JSON classifier for Groq
-    (``{LLM_API_BASE_URL}/chat/completions`` using ``LLM_MODEL``).
+    (``{LLM_API_BASE_URL}/chat/completions`` using ``GROQ_CLASSIFIER_MODEL`` with
+    automatic fallback to ``GROQ_CLASSIFIER_FALLBACK_MODEL``).
     """
 
     def __init__(
@@ -243,18 +436,30 @@ class GroqClassifierClient:
         api_base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        fallback_model: Optional[str] = None,
         timeout_s: float = 12.0,
         max_concurrency: int = 2,
-        min_delay_s: float = 0.25,
+        min_delay_s: float = 0.35,
+        retry_backoffs: tuple[float, ...] = (1.5, 3.0),
     ) -> None:
         self._client = httpx_client
         self._base_url = (api_base_url or settings.LLM_API_BASE_URL or "").strip().rstrip("/")
         self._api_key = (api_key if api_key is not None else (settings.LLM_API_KEY or "")).strip()
-        self._model = (model or settings.LLM_MODEL or "openai/gpt-oss-120b").strip()
+        self._model = (
+            model
+            or getattr(settings, "GROQ_CLASSIFIER_MODEL", None)
+            or "llama-3.1-8b-instant"
+        ).strip()
+        self._fallback_model = (
+            fallback_model
+            or getattr(settings, "GROQ_CLASSIFIER_FALLBACK_MODEL", None)
+            or "llama-3.3-70b-versatile"
+        ).strip()
         self._timeout_s = float(timeout_s)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._rate_lock = asyncio.Lock()
         self._min_delay_s = max(0.0, float(min_delay_s))
+        self._retry_backoffs = tuple(max(0.0, float(d)) for d in retry_backoffs)
         self._last_ts = 0.0
 
     @property
@@ -271,6 +476,86 @@ class GroqClassifierClient:
                 await asyncio.sleep(self._min_delay_s - elapsed)
             self._last_ts = time.monotonic()
 
+    @staticmethod
+    def _parse_retry_after(resp: httpx.Response, default_delay: float) -> float:
+        raw = resp.headers.get("Retry-After")
+        if raw:
+            try:
+                parsed = float(raw.strip())
+                return min(max(0.0, parsed), 10.0)
+            except ValueError:
+                pass
+        return default_delay
+
+    async def _send_model_request(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        endpoint: str,
+        headers: dict[str, str],
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        listing_id: int,
+        use_response_format: bool,
+    ) -> tuple[Optional[LLMClassificationResult], Optional[int], str]:
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "temperature": 0,
+            "max_tokens": 350,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if use_response_format:
+            payload["response_format"] = {"type": "json_object"}
+
+        max_attempts = 1 + len(self._retry_backoffs)
+        resp: Optional[httpx.Response] = None
+        for attempt in range(max_attempts):
+            async with self._semaphore:
+                await self._throttle()
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=self._timeout_s,
+                )
+            if resp.status_code == 429 and attempt < len(self._retry_backoffs):
+                delay = self._parse_retry_after(resp, self._retry_backoffs[attempt])
+                logger.warning(
+                    "Groq classifier HTTP 429 on model={} plati_id={}; retrying in {:.2f}s (attempt {}/{})",
+                    model_name,
+                    listing_id,
+                    delay,
+                    attempt + 1,
+                    len(self._retry_backoffs),
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+            break
+
+        assert resp is not None
+        if resp.status_code != 200:
+            return None, resp.status_code, (resp.text or "")[:300]
+
+        data = resp.json()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            return None, 200, "missing_choices"
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            return None, 200, "empty_content"
+
+        try:
+            parsed_json = _extract_json_object(content)
+            return LLMClassificationResult.model_validate(parsed_json), 200, ""
+        except (ValueError, ValidationError, TypeError) as exc:
+            return None, 200, f"json_parse_or_validation_failed: {exc}"
+
     async def classify(
         self,
         *,
@@ -282,8 +567,9 @@ class GroqClassifierClient:
     ) -> Optional[LLMClassificationResult]:
         """
         Ask Groq LLM to classify an ambiguous or price-anomalous listing strictly
-        into ``LLMClassificationResult``. Returns ``None`` on missing key, timeout,
-        HTTP error, or Pydantic/JSON validation failure (Fail-Closed).
+        into ``LLMClassificationResult``. Retries HTTP 429 with backoff, falls back
+        to raw JSON extraction on ``json_validate_failed`` / HTTP 400, and falls
+        back to ``GROQ_CLASSIFIER_FALLBACK_MODEL`` on model errors (Fail-Closed).
         """
         if not self.is_configured:
             return None
@@ -293,8 +579,8 @@ class GroqClassifierClient:
             if self._base_url.endswith("/chat/completions")
             else f"{self._base_url}/chat/completions"
         )
-        desc_snippet = _strip_html(listing.description)[:700]
-        opt_snippet = (listing.options_text or "")[:300]
+        desc_snippet = _strip_html(listing.description)[:500]
+        opt_snippet = (listing.options_text or "")[:250]
 
         system_prompt = (
             "You are a strict digital marketplace compliance and SKU classifier for Xbox games on Plati.market. "
@@ -328,60 +614,88 @@ class GroqClassifierClient:
             f"Options Text: {opt_snippet or 'None'}\n"
             f"Description Excerpt: {desc_snippet or 'None'}"
         )
-
-        payload = {
-            "model": self._model,
-            "temperature": 0,
-            "max_tokens": 350,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
 
+        models_to_try = [self._model]
+        if self._fallback_model and self._fallback_model != self._model:
+            models_to_try.append(self._fallback_model)
+
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(follow_redirects=True)
         try:
-            async with self._semaphore:
-                await self._throttle()
-                resp = await client.post(
-                    endpoint,
-                    headers=headers,
-                    json=payload,
-                    timeout=self._timeout_s,
-                )
-            if resp.status_code != 200:
-                logger.warning(
-                    "Groq classifier HTTP {} for plati_id={}: {}",
-                    resp.status_code,
-                    listing.product_id,
-                    resp.text[:200],
-                )
-                return None
+            for model_idx, model_name in enumerate(models_to_try):
+                try:
+                    res, status_code, err_text = await self._send_model_request(
+                        client,
+                        endpoint=endpoint,
+                        headers=headers,
+                        model_name=model_name,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        listing_id=listing.product_id,
+                        use_response_format=True,
+                    )
+                    if res is not None:
+                        return res
 
-            data = resp.json()
-            choices = data.get("choices") if isinstance(data, dict) else None
-            if not isinstance(choices, list) or not choices:
-                return None
-            msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if not isinstance(content, str) or not content.strip():
-                return None
+                    err_low = err_text.lower()
+                    should_retry_raw_json = (
+                        status_code == 400
+                        and (
+                            "json_validate_failed" in err_low
+                            or "response_format" in err_low
+                            or "json" in err_low
+                        )
+                    ) or (status_code == 200 and "json_parse_or_validation_failed" in err_low)
+                    if should_retry_raw_json:
+                        logger.warning(
+                            "Groq strict JSON failed on model={} plati_id={} (HTTP {}); retrying without response_format.",
+                            model_name,
+                            listing.product_id,
+                            status_code,
+                        )
+                        res_raw, status_raw, err_raw = await self._send_model_request(
+                            client,
+                            endpoint=endpoint,
+                            headers=headers,
+                            model_name=model_name,
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt + "\nReturn ONLY raw JSON without markdown fences.",
+                            listing_id=listing.product_id,
+                            use_response_format=False,
+                        )
+                        if res_raw is not None:
+                            return res_raw
+                        status_code, err_text = status_raw, err_raw
 
-            parsed_json = json.loads(_strip_json_fences(content))
-            return LLMClassificationResult.model_validate(parsed_json)
-        except (httpx.HTTPError, ValueError, ValidationError, TypeError) as exc:
-            logger.warning(
-                "Groq classifier failed closed for plati_id={}: {}",
-                listing.product_id,
-                exc,
-            )
+                    logger.warning(
+                        "Groq classifier HTTP {} on model={} plati_id={}: {}",
+                        status_code,
+                        model_name,
+                        listing.product_id,
+                        err_text[:200],
+                    )
+                    if model_idx + 1 < len(models_to_try):
+                        logger.warning(
+                            "Falling back Groq classifier model from {} to {} for plati_id={}",
+                            model_name,
+                            models_to_try[model_idx + 1],
+                            listing.product_id,
+                        )
+                        continue
+                except (httpx.HTTPError, ValueError, ValidationError, TypeError) as exc:
+                    logger.warning(
+                        "Groq classifier error on model={} plati_id={}: {}",
+                        model_name,
+                        listing.product_id,
+                        exc,
+                    )
+                    if model_idx + 1 < len(models_to_try):
+                        continue
             return None
         finally:
             if owns_client:
@@ -400,6 +714,7 @@ class FourLayerClassifier:
         use_llm: bool = True,
         max_llm_calls_per_candidate: int = 3,
         confidence_threshold: Optional[float] = None,
+        classification_cache: Optional[dict[str, dict[str, Any]]] = None,
     ) -> None:
         self._llm = llm_client
         self._use_llm = bool(use_llm)
@@ -409,6 +724,7 @@ class FourLayerClassifier:
             if confidence_threshold is not None
             else float(settings.WINNER_LLM_CONFIDENCE_THRESHOLD)
         )
+        self._classification_cache = classification_cache
 
     @staticmethod
     def compute_peer_median_price(
@@ -514,6 +830,22 @@ class FourLayerClassifier:
                     "rejected_options_credentials",
                     False,
                 )
+            if _OPTION_EXTRA_TRAP_RE.search(opt_text):
+                if re.search(r"\b2fa\b|резервн\w*\s+код|почт\w*|парол\w*", opt_text, re.IGNORECASE):
+                    return (
+                        False,
+                        "account",
+                        "layer3_delivery_type",
+                        "rejected_options_credentials",
+                        False,
+                    )
+                return (
+                    False,
+                    "activation",
+                    "layer3_delivery_type",
+                    "rejected_options_account",
+                    False,
+                )
             if _OPTION_ACCOUNT_ACTIVATION_RE.search(opt_text):
                 return (
                     False,
@@ -523,7 +855,10 @@ class FourLayerClassifier:
                     False,
                 )
 
-        if opt_text and _OPTION_ACCOUNT_ACTIVATION_RE.search(opt_text):
+        if opt_text and (
+            _OPTION_ACCOUNT_ACTIVATION_RE.search(opt_text)
+            or _OPTION_EXTRA_TRAP_RE.search(opt_text)
+        ):
             return False, "activation", "layer3_delivery_type", "rejected_options_account", False
 
         # Title & sanitized description account vs activation detection
@@ -534,7 +869,7 @@ class FourLayerClassifier:
             return False, delivery, "layer3_delivery_type", f"rejected_title_{delivery}", False
 
         desc_sanitized = _SAFE_DESC_NEGATIONS_RE.sub(" ", desc_norm) if desc_norm else ""
-        if desc_sanitized and _DIGITAL_KEY_SIGNAL_RE.search(combined_title_desc):
+        if desc_sanitized and _has_digital_key_signal(combined_title_desc):
             desc_sanitized = _BENIGN_HOME_FEATURE_RE.sub(" ", desc_sanitized)
 
         if _ACTIVATION_PHRASE_RE.search(title_norm) or (
@@ -542,7 +877,7 @@ class FourLayerClassifier:
         ):
             return False, "activation", "layer3_delivery_type", "account_activation_delivery", False
 
-        if re.search(r"\bactivation\b|активац\w*", title_norm, re.IGNORECASE) and not _DIGITAL_KEY_SIGNAL_RE.search(
+        if re.search(r"\bactivation\b|активац\w*", title_norm, re.IGNORECASE) and not _has_digital_key_signal(
             title_norm
         ):
             return False, "activation", "layer3_delivery_type", "activation_without_key_signal", False
@@ -604,12 +939,91 @@ class FourLayerClassifier:
             return False, "unknown", "layer2_identity_edition", "description_edition_conflict", False
 
         # ---- Layer 3 Confirmation of 25-digit Key Signal ----
-        has_key_signal = bool(_DIGITAL_KEY_SIGNAL_RE.search(combined_title_desc))
+        has_key_signal = _has_digital_key_signal(combined_title_desc)
         if has_key_signal or listing.from_xbox_code_facet:
             return True, "key_25digit", None, None, False
 
         # Platform & game match, no disqualifier found, but delivery type isn't explicitly proven -> ambiguous!
         return False, "unknown", None, "ambiguous_delivery_type", True
+
+    @staticmethod
+    def _lookup_cached_verdict(
+        cache: Optional[dict[str, dict[str, Any]]],
+        *,
+        cache_key: str,
+        listing: PlatiRawListing,
+        default_delivery: DeliveryType,
+        is_ambiguous: bool,
+        is_price_anomaly: bool,
+        anomaly_reasons: list[str],
+        ref_now: datetime,
+    ) -> Optional[ClassificationVerdict]:
+        if not cache:
+            return None
+        entry = cache.get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        dt = _parse_utc_iso(entry.get("ts"))
+        cutoff = ref_now - timedelta(days=CLASSIFICATION_CACHE_TTL_DAYS)
+        if dt is None or dt < cutoff:
+            return None
+        verdict_val = entry.get("verdict")
+        if verdict_val not in ("pass", "fail"):
+            return None
+
+        raw_delivery = entry.get("delivery_type")
+        valid_deliveries = {
+            "key_25digit",
+            "account",
+            "activation",
+            "dlc",
+            "service_or_bot",
+            "unknown",
+        }
+        delivery: DeliveryType = (
+            raw_delivery
+            if isinstance(raw_delivery, str) and raw_delivery in valid_deliveries
+            else ("key_25digit" if verdict_val == "pass" else default_delivery)
+        )
+        conf_raw = entry.get("confidence", 0.95 if verdict_val == "pass" else 0.0)
+        try:
+            confidence = float(conf_raw)
+        except (TypeError, ValueError):
+            confidence = 0.95 if verdict_val == "pass" else 0.0
+
+        if verdict_val == "pass":
+            return ClassificationVerdict(
+                product_id=listing.product_id,
+                title=listing.title,
+                seller_name=listing.seller_name,
+                seller_id=listing.seller_id,
+                price_usd=listing.price_usd,
+                passed=True,
+                delivery_type=delivery,
+                is_ambiguous=is_ambiguous,
+                is_price_anomaly=is_price_anomaly,
+                anomaly_reasons=anomaly_reasons,
+                llm_invoked=False,
+                confidence=confidence,
+            )
+
+        reason = str(entry.get("reason") or "cached_llm_reject")
+        return ClassificationVerdict(
+            product_id=listing.product_id,
+            title=listing.title,
+            seller_name=listing.seller_name,
+            seller_id=listing.seller_id,
+            price_usd=listing.price_usd,
+            passed=False,
+            delivery_type=delivery,
+            layer_failed="layer4_llm_fail_closed",
+            rejection_reason=reason,
+            is_ambiguous=is_ambiguous,
+            is_price_anomaly=is_price_anomaly,
+            anomaly_reasons=anomaly_reasons,
+            llm_invoked=False,
+            confidence=confidence,
+        )
 
     async def classify_listing(
         self,
@@ -620,8 +1034,14 @@ class FourLayerClassifier:
         listing: PlatiRawListing,
         peers: Sequence[PlatiRawListing] = (),
         llm_budget_remaining: int = 3,
+        classification_cache: Optional[dict[str, dict[str, Any]]] = None,
+        now_utc: Optional[datetime] = None,
     ) -> ClassificationVerdict:
         """Classify a single competitor listing across Layers 1–4."""
+        ref_now = now_utc or datetime.now(tz=timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+
         (
             det_ok,
             det_delivery,
@@ -653,11 +1073,12 @@ class FourLayerClassifier:
             )
 
         # ---- Layer 4: Price Anomaly Signal + Groq Structured JSON Fallback ----
-        anomaly_reasons: list[str] = []
+        us_anomaly_reasons: list[str] = []
+        peer_anomaly_reasons: list[str] = []
         if xbox_us_effective_price > Decimal("0.00"):
             us_cutoff = xbox_us_effective_price * Decimal("0.45")
             if listing.price_usd < us_cutoff:
-                anomaly_reasons.append(
+                us_anomaly_reasons.append(
                     f"price ${listing.price_usd:.2f} < 45% of Xbox US (${xbox_us_effective_price:.2f})"
                 )
             # Placeholder / anti-purchase prices (> 4x effective Xbox US price, e.g. $1,515.65)
@@ -688,10 +1109,42 @@ class FourLayerClassifier:
         if peer_med is not None and peer_med > Decimal("0.00"):
             peer_cutoff = peer_med * Decimal("0.60")
             if listing.price_usd < peer_cutoff:
-                anomaly_reasons.append(
+                peer_anomaly_reasons.append(
                     f"price ${listing.price_usd:.2f} < 60% of median peer (${peer_med:.2f})"
                 )
 
+        # Regional keys (e.g. Argentina/Turkey) explicitly stating 25-digit Microsoft redeem proof
+        # and consistent with Plati peer pricing settle deterministically without burning a Groq call.
+        combined_text = f"{listing.title} {_strip_html(listing.description)}".strip()
+        explicit_25digit_proof = bool(_EXPLICIT_25DIGIT_PROOF_RE.search(combined_text))
+        xbox_confirmed = bool(
+            listing.from_xbox_code_facet or _XBOX_PLATFORM_RE.search(listing.title)
+        )
+        if (
+            det_ok
+            and not is_ambiguous
+            and us_anomaly_reasons
+            and not peer_anomaly_reasons
+            and listing.price_usd >= Decimal("2.00")
+            and xbox_confirmed
+            and explicit_25digit_proof
+        ):
+            return ClassificationVerdict(
+                product_id=listing.product_id,
+                title=listing.title,
+                seller_name=listing.seller_name,
+                seller_id=listing.seller_id,
+                price_usd=listing.price_usd,
+                passed=True,
+                delivery_type="key_25digit",
+                is_ambiguous=False,
+                is_price_anomaly=False,
+                anomaly_reasons=[],
+                llm_invoked=False,
+                confidence=1.0,
+            )
+
+        anomaly_reasons = [*us_anomaly_reasons, *peer_anomaly_reasons]
         is_price_anomaly = bool(anomaly_reasons)
 
         # Deterministically settled key_25digit without ambiguity or price anomaly -> PASS
@@ -709,6 +1162,30 @@ class FourLayerClassifier:
                 llm_invoked=False,
                 confidence=1.0,
             )
+
+        active_cache = (
+            classification_cache
+            if classification_cache is not None
+            else self._classification_cache
+        )
+        cache_key = compute_classification_cache_key(
+            listing.product_id,
+            listing.title,
+            xbox_title=xbox_title,
+            target_edition=target_edition,
+        )
+        cached_verdict = self._lookup_cached_verdict(
+            active_cache,
+            cache_key=cache_key,
+            listing=listing,
+            default_delivery=det_delivery,
+            is_ambiguous=is_ambiguous,
+            is_price_anomaly=is_price_anomaly,
+            anomaly_reasons=anomaly_reasons,
+            ref_now=ref_now,
+        )
+        if cached_verdict is not None:
+            return cached_verdict
 
         # Ambiguous OR Price-Anomalous -> MUST verify via Groq LLM (Fail-Closed)
         if is_ambiguous and det_reason:
@@ -773,8 +1250,8 @@ class FourLayerClassifier:
             and llm_res.delivery_type == "key_25digit"
             and llm_res.confidence >= self._confidence_threshold
         )
+        fail_parts: list[str] = []
         if not passes_llm:
-            fail_parts: list[str] = []
             if llm_res.delivery_type != "key_25digit":
                 fail_parts.append(f"delivery_type={llm_res.delivery_type}")
             if llm_res.confidence < self._confidence_threshold:
@@ -792,6 +1269,17 @@ class FourLayerClassifier:
             if llm_res.rejection_reason:
                 fail_parts.append(llm_res.rejection_reason)
 
+        if active_cache is not None:
+            active_cache[cache_key] = {
+                "verdict": "pass" if passes_llm else "fail",
+                "delivery_type": llm_res.delivery_type,
+                "edition": target_edition,
+                "confidence": round(float(llm_res.confidence), 4),
+                "reason": "" if passes_llm else "; ".join(fail_parts),
+                "ts": ref_now.isoformat(),
+            }
+
+        if not passes_llm:
             return ClassificationVerdict(
                 product_id=listing.product_id,
                 title=listing.title,
@@ -833,6 +1321,8 @@ class FourLayerClassifier:
         target_edition: str,
         xbox_us_effective_price: Decimal,
         listings: Sequence[PlatiRawListing],
+        classification_cache: Optional[dict[str, dict[str, Any]]] = None,
+        now_utc: Optional[datetime] = None,
     ) -> list[ClassificationVerdict]:
         """Classify all competitor listings for one candidate game, bounding LLM calls."""
         verdicts: list[ClassificationVerdict] = []
@@ -846,6 +1336,8 @@ class FourLayerClassifier:
                 listing=item,
                 peers=ordered,
                 llm_budget_remaining=llm_budget,
+                classification_cache=classification_cache,
+                now_utc=now_utc,
             )
             if verdict.llm_invoked:
                 llm_budget = max(0, llm_budget - 1)

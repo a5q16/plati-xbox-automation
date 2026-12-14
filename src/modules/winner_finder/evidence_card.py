@@ -188,7 +188,7 @@ def format_evidence_card(
         max_conf = max(v.confidence for v in llm_verdicts)
         llm_line = (
             f"Groq LLM Fallback: Invoked ({len(llm_verdicts)} candidate(s), "
-            f"max conf={max_conf:.2f}, model={settings.LLM_MODEL})"
+            f"max conf={max_conf:.2f}, model={settings.GROQ_CLASSIFIER_MODEL})"
         )
     else:
         llm_line = "Groq LLM Fallback: Not needed (deterministic Layers 1–3 settled)"

@@ -63,28 +63,48 @@ _ROMAN_TO_DIGIT = {
     "x": "10",
 }
 _SELLER_BRACKET_NOISE_RE = re.compile(
-    r"[\(\[]\s*(?:xbox[^\]\)]*|series\s*x[^\]\)]*|x\s*[/|]\s*s|us|usa|global|region\s*free|"
-    r"25[\s\-]*(?:digit|char|знач|символ)[^\]\)]*|key|keys|ключ[^\]\)]*|сша|автовыдача)\s*[\)\]]",
+    r"[\(\[]\s*(?:xbox[^\]\)]*|series\s*x[^\]\)]*|x\s*[/|&\s]*s|xs|win\s*10|windows|pc|eu|us|usa|"
+    r"global|any\s+region|region\s*free|25[\s\-]*(?:digit|char|знач|символ)[^\]\)]*|"
+    r"gift|code|codes|key|keys|ключ[^\]\)]*|сша|автовыдача)\s*[\)\]]",
     re.IGNORECASE,
 )
 _SELLER_PHRASE_NOISE_RE = re.compile(
     r"(?:"
-    r"\bxbox\s+series\s+x\s*[/|&]?\s*s\b|"
+    r"\bxbox\s+series\s+x\s*[/|&\s]*s\b|"
     r"\bxbox\s+series\s+[xs]\b|"
     r"\bxbox\s+one\b|"
-    r"\bseries\s+x\s*[/|&]?\s*s\b|"
+    r"\bxbox\s+[xs]\b|"
+    r"\bseries\s+x\s*[/|&\s]*s\b|"
     r"\bseries\s+xs\b|"
-    r"\bx\s*[/|]\s*s\b|"
-    r"\bxsx\b|\bxss\b|\bxbox\b|"
+    r"\bseries\s+[xs]\b|"
+    r"\bx\s*[/|&]\s*s\b|"
+    r"\bx\s+s\b|"
+    r"\bxsx\b|\bxss\b|\bxs\b|"
+    r"\bseries\b|"
+    r"\bxbox\b|"
+    r"\bwin\s*10\b|\bwindows\b|\bpc\b(?!\s+building\b)|"
     r"\b25[\s\-]*(?:digit\w*|char\w*|знач\w*|знак\w*|символ\w*)\b|"
     r"\bdigital\s+keys?\b|\bkey\s+now\b|\bkeys?\b|"
-    r"(?:digital|xbox|redeem|activation|gift)\s+codes?|\bredeem\b|"
-    r"\binstant\s+delivery\b|\bauto\s+delivery\b|\bregion\s+free\b|\bglobal\b|\busa\b|"
+    r"(?:digital|xbox|redeem|activation|gift)\s+codes?|\bgifts?\b|\bcodes?\b(?!\s*(?:vein|veronica|:|\-))|\bredeem\b|"
+    r"\binstant\s+delivery\b|\bauto\s+delivery\b|\bany\s+region\b|\bregion\s+free\b|\bglobal\b|\busa\b|"
+    r"(?<!\bof )(?<!\bamong )\b(?:eu|us)\b|"
     r"ключ\w*|цифров\w*|активац\w*|иксбокс|хбокс|сша|глобал|моментальн\w*|автовыдача|подарок|лицензион\w*|"
     r"\bкод\b|\bдля\b|\bиздани\w*\b"
     r")",
     re.IGNORECASE,
 )
+_POSSESSIVE_SPACE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bassassin\s+s\b", re.IGNORECASE), "Assassin's"),
+    (re.compile(r"\btom\s+clancy\s+s\b", re.IGNORECASE), "Tom Clancy's"),
+)
+
+
+def normalize_plati_apostrophes(title: str) -> str:
+    """Normalize smart apostrophes and split Plati possessives like ``Assassin s``."""
+    text = (title or "").replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
+    for pat, repl in _POSSESSIVE_SPACE_RULES:
+        text = pat.sub(repl, text)
+    return text
 _RUSSIAN_EDITION_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"\bультимативн\w*(?:\s+издани\w*)?\b|\bультимейт(?:\s+издани\w*)?\b", re.IGNORECASE),
@@ -197,7 +217,41 @@ _CURRENCY_OR_NON_GAME_TITLE_RE = re.compile(
 _EXCLUDED_PRODUCT_TYPES = frozenset(
     {"consumable", "unmanagedconsumable", "durable", "application", "pass", "movie", "tvseries"}
 )
-_EXCLUDED_CATEGORIES = frozenset({"consumables", "virtual currency", "currency"})
+_EXCLUDED_PRODUCT_FAMILIES = frozenset(
+    {"addon", "add-on", "dlc", "gamecontent", "consumable", "pass", "demo"}
+)
+_EXCLUDED_CATEGORIES = frozenset(
+    {"consumables", "virtual currency", "currency", "add-ons", "addons", "dlc", "demos"}
+)
+_DLC_UPGRADE_TITLE_RE = re.compile(
+    r"(?:"
+    r"\b(?:edition|deluxe|ultimate|premium|gold|complete|legacy|vault|collector'?s?|digital|next[\s\-]*gen)\s+upgrade\b|"
+    r"\bupgrade\s+(?:pack|bundle|pass|edition)\b|"
+    r"(?::|\u2013|\u2014|-)\s*upgrade\b|"
+    r"\bupgrade\s*$|"
+    r"\badd[\s\-]?ons?(?:\s+(?:bundle|pack|pass))?\b|"
+    r"\bdlc(?:\s+(?:pack|bundle|pass))?\b|"
+    r"\b(?:season|expansion|annual|battle|character|fighterz?|year\s*\d+)\s+pass(?:\s+(?:bundle|upgrade))?\b|"
+    r"\b(?:expansion|story|mission|map|weapon|car|cosmetic|starter|skin|music|character|currency|coin|vc|point)\s+pack\b|"
+    r"\bexpansion\s+(?:bundle|pass|pack)\b|"
+    r"\boriginal\s+soundtrack\b|\bsoundtrack\b|\bartbook\b|\bdigital\s+artbook\b|"
+    r"\b(?:free\s+)?demo\b|\b(?:free\s+)?trial\b|\b(?:open|closed)\s+beta\b|\bbeta\s+access\b|\bfriend'?s?\s+pass\b"
+    r")",
+    re.IGNORECASE,
+)
+_DESC_UPGRADE_RE = re.compile(
+    r"(?:"
+    r"\bdoes\s+not\s+include\s+(?:the\s+)?(?:base|full|main)\s+game\b|"
+    r"\bbase\s+game\s+(?:is\s+)?required\b|"
+    r"\brequires\s+(?:the\s+)?(?:base|full|main)\s+game\b|"
+    r"\bbase\s+game\s+sold\s+separately\b"
+    r")",
+    re.IGNORECASE,
+)
+_COLLECTION_TITLE_WORDS_RE = re.compile(
+    r"\b(?:collection|trilogy|saga|anthology|edition|all[\s\-]*in[\s\-]*one|complete|franchise|duo|double|games)\b",
+    re.IGNORECASE,
+)
 _IMAGE_PURPOSE_PRIORITY = ("BoxArt", "Poster", "BrandedKeyArt", "TitledHeroArt", "SuperHeroArt")
 _FRACTIONAL_Z_RE = re.compile(r"\.(\d{6})\d+([Z+-]|$)")
 _TWO_DP = Decimal("0.01")
@@ -284,26 +338,129 @@ def _extract_cover_image(product: dict[str, Any]) -> Optional[str]:
     return fallback_uri
 
 
-def _is_non_game_or_currency(product: dict[str, Any], title: str) -> bool:
-    """Return True if product is a virtual currency pack, consumable, DLC, or non-game."""
+def is_dlc_or_upgrade_title(title: str) -> bool:
+    """Return True if a title clearly identifies a DLC, upgrade add-on, pass, demo, or currency pack."""
+    clean = normalize_plati_apostrophes(title or "").strip()
+    if not clean:
+        return False
+    return bool(_DLC_UPGRADE_TITLE_RE.search(clean) or _CURRENCY_OR_NON_GAME_TITLE_RE.search(clean))
+
+
+def is_dlc_or_upgrade_product(product: dict[str, Any], title: Optional[str] = None) -> bool:
+    """
+    Deterministic Microsoft DisplayCatalog guard rejecting DLCs, upgrade add-ons,
+    demos/trials, season passes, currency packs, and non-base-game expansion bundles
+    while keeping genuine full-game editions and bundles (with primary game SKUs).
+    """
     product_type = (product.get("ProductType") or "").strip().lower()
     product_kind = (product.get("ProductKind") or "").strip().lower()
+    product_family = (product.get("ProductFamily") or "").strip().lower()
+
     if product_type in _EXCLUDED_PRODUCT_TYPES:
         return True
+    if product_type and product_type not in ("game", "bundle"):
+        return True
     if product_kind in _EXCLUDED_PRODUCT_TYPES or product_kind == "gamecontent":
+        return True
+    if product_kind and product_kind not in ("game", "bundle"):
+        return True
+    if product_family in _EXCLUDED_PRODUCT_FAMILIES:
         return True
 
     props = product.get("Properties") or {}
     if isinstance(props, dict):
+        if props.get("IsDemo") is True or props.get("IsTrial") is True:
+            return True
         category = str(props.get("Category") or "").strip().lower()
         categories = [str(c).strip().lower() for c in (props.get("Categories") or [])]
         if category in _EXCLUDED_CATEGORIES or any(c in _EXCLUDED_CATEGORIES for c in categories):
             return True
 
-    if _CURRENCY_OR_NON_GAME_TITLE_RE.search(title):
+    candidate_titles: list[str] = []
+    if title and title.strip():
+        candidate_titles.append(title.strip())
+    extracted = _extract_title(product)
+    if extracted:
+        candidate_titles.append(extracted)
+    for raw_key in ("DisplayTitle", "ProductTitle"):
+        val = product.get(raw_key)
+        if isinstance(val, str) and val.strip():
+            candidate_titles.append(val.strip())
+
+    desc_chunks: list[str] = []
+    for prop in product.get("LocalizedProperties") or []:
+        if not isinstance(prop, dict):
+            continue
+        for k in ("ProductTitle", "ShortTitle", "DisplayTitle"):
+            v = prop.get(k)
+            if isinstance(v, str) and v.strip():
+                candidate_titles.append(v.strip())
+        for dk in ("ShortDescription", "ProductDescription", "Description"):
+            dv = prop.get(dk)
+            if isinstance(dv, str) and dv.strip():
+                desc_chunks.append(dv.strip())
+
+    bundled_entries: list[dict[str, Any]] = []
+    top_bundled = product.get("BundledSkus")
+    if isinstance(top_bundled, list):
+        bundled_entries.extend(b for b in top_bundled if isinstance(b, dict))
+
+    for dsku in product.get("DisplaySkuAvailabilities") or []:
+        if not isinstance(dsku, dict):
+            continue
+        if isinstance(dsku.get("BundledSkus"), list):
+            bundled_entries.extend(b for b in dsku["BundledSkus"] if isinstance(b, dict))
+        sku = dsku.get("Sku")
+        if not isinstance(sku, dict):
+            continue
+        sku_type = str(sku.get("SkuType") or "").strip().lower()
+        if sku_type == "trial":
+            return True
+        sku_props = sku.get("Properties") or {}
+        if isinstance(sku_props, dict):
+            if sku_props.get("IsDemo") is True or sku_props.get("IsTrial") is True:
+                return True
+            if isinstance(sku_props.get("BundledSkus"), list):
+                bundled_entries.extend(b for b in sku_props["BundledSkus"] if isinstance(b, dict))
+        if isinstance(sku.get("BundledSkus"), list):
+            bundled_entries.extend(b for b in sku["BundledSkus"] if isinstance(b, dict))
+        for sk_key in ("DisplayTitle", "SkuTitle"):
+            sv = sku.get(sk_key)
+            if isinstance(sv, str) and sv.strip():
+                candidate_titles.append(sv.strip())
+        for slp in sku.get("LocalizedProperties") or []:
+            if not isinstance(slp, dict):
+                continue
+            for lk in ("SkuTitle", "SkuDisplayName", "DisplayTitle", "ProductTitle"):
+                lv = slp.get(lk)
+                if isinstance(lv, str) and lv.strip():
+                    candidate_titles.append(lv.strip())
+            sdv = slp.get("SkuDescription")
+            if isinstance(sdv, str) and sdv.strip():
+                desc_chunks.append(sdv.strip())
+
+    for cand_t in candidate_titles:
+        if is_dlc_or_upgrade_title(cand_t):
+            return True
+
+    if desc_chunks and _DESC_UPGRADE_RE.search(" ".join(desc_chunks)):
         return True
 
+    main_title = candidate_titles[0] if candidate_titles else (title or "")
+    if bundled_entries:
+        has_primary_sku = any(b.get("IsPrimary") is True for b in bundled_entries)
+        if not has_primary_sku:
+            if re.search(r"\b(?:bundle|pack)\b", main_title, re.IGNORECASE) and not _COLLECTION_TITLE_WORDS_RE.search(
+                main_title
+            ):
+                return True
+
     return False
+
+
+def _is_non_game_or_currency(product: dict[str, Any], title: str) -> bool:
+    """Return True if product is a virtual currency pack, consumable, DLC, upgrade, or non-game."""
+    return is_dlc_or_upgrade_product(product, title)
 
 
 def _supports_xbox_console(sku: dict[str, Any], availability: dict[str, Any]) -> bool:
@@ -500,22 +657,30 @@ def parse_displaycatalog_product(product: dict[str, Any]) -> Optional[XboxGameDa
 def _clean_autosuggest_query(title: str) -> str:
     """
     Normalize Russian edition hints (``Стандартное`` -> ``Standard``,
-    ``Ультимативное`` -> ``Ultimate``, ``Делюкс`` -> ``Deluxe``) and strip
+    ``Ультимативное`` -> ``Ultimate``, ``Делюкс`` -> ``Deluxe``), restore
+    possessive apostrophes (``Assassin s`` -> ``Assassin's``), and strip
     Plati/Digiseller platform, key, region, and Cyrillic noise for en-US autosuggest.
     """
-    cleaned = title.replace("™", "").replace("®", "").replace("©", "")
+    cleaned = normalize_plati_apostrophes(title).replace("™", "").replace("®", "").replace("©", "")
     for pat, english_edition in _RUSSIAN_EDITION_HINTS:
         cleaned = pat.sub(f" {english_edition} ", cleaned)
     cleaned = _SELLER_BRACKET_NOISE_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[|•/]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
     cleaned = _SELLER_PHRASE_NOISE_RE.sub(" ", cleaned)
     cleaned = _UPPERCASE_US_NOISE_RE.sub(" ", cleaned)
     # Strip leftover Cyrillic words (typically Russian marketing suffixes)
     cleaned = re.sub(r"[\u0400-\u04FF]+", " ", cleaned)
     cleaned = re.sub(r"\bedition\s+edition\b", "Edition", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\s+&\s+(?=(?:Standard|Deluxe|Ultimate|Gold|Premium|Complete|Legendary|Special|Anniversary)?\s*Edition\b)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     cleaned = re.sub(r"(?:^|\s)&(?=\s|$)", lambda m: " " if m.group(0).startswith(" ") else "", cleaned) if re.search(r"^\s*&|&\s*$", cleaned) else cleaned
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" :-–—|/,&.")
-    return cleaned or re.sub(r"\s+", " ", title).strip()
+    return cleaned or re.sub(r"\s+", " ", normalize_plati_apostrophes(title)).strip()
 
 
 def _extract_reco_public_ids(payload: Any) -> list[str]:
@@ -612,6 +777,8 @@ def _score_xbox_match(
     and common franchise shorthands while enforcing digit & edition alignment.
     """
     if not editions_match(target_edition, candidate.title):
+        return None
+    if is_dlc_or_upgrade_title(candidate.title) and not is_dlc_or_upgrade_title(query_title):
         return None
 
     c_tokens = _normalized_base_tokens(candidate.title)

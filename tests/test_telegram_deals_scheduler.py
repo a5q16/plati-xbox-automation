@@ -1856,3 +1856,91 @@ async def test_consensus_category_majority_vote_and_zero_touch_publish_and_quick
     assert audit_markup is not None
     assert audit_markup.inline_keyboard[0][0].callback_data == "fix_categories_apply"
 
+
+async def test_publish_wires_xbox_cataloguer_filter_attributes(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify Task 3:
+      Both ``cb_confirm_publish`` and ``cb_quick_publish`` resolve Xbox Key cataloguer
+      placement (``cataloguer_category_id`` + ``cataloguer_attributes``) and forward it into
+      ``create_uniquefixed_product`` and post-publish ``update_product_category`` repair.
+    """
+    from src.db.models import DigisellerListing
+    from src.modules.telegram_bot import deal_cards as dc_mod
+    from src.modules.telegram_bot.deal_cards import build_deal_cards_router
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(dc_mod, "DIGISELLER_CREATE_INDEX_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(dc_mod, "DIGISELLER_PRODUCT0_RETRY_WAIT_SECONDS", 0.0)
+
+    opp_confirm = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NHOGCONF01",
+        title="Hogwarts Legacy: Digital Deluxe Edition",
+        edition="Deluxe",
+        list_price=79.99,
+        sale_price=20.00,
+        is_on_sale=True,
+        competitor_price=29.99,
+        suggested_sell=29.89,
+        expected_profit=8.50,
+    )
+    opp_quick = await seed_game_and_opportunity(
+        db_setup,
+        product_id="9NHOGQUICK2",
+        title="Hogwarts Legacy: Digital Deluxe Edition",
+        edition="Deluxe",
+        list_price=79.99,
+        sale_price=20.00,
+        is_on_sale=True,
+        competitor_price=31.50,
+        suggested_sell=31.00,
+        expected_profit=9.20,
+    )
+
+    attrs = [
+        {"attribute_id": 11414, "attribute_value_id": 107783},
+        {"attribute_id": 72627, "attribute_value_id": 141782},
+        {"attribute_id": 3934, "attribute_value_id": 132522},
+    ]
+    created_ids = iter([6581001, 6581002])
+    mock_digi = build_mock_digiseller(product_id=6581001)
+    mock_digi.create_uniquefixed_product = AsyncMock(side_effect=lambda *a, **kw: next(created_ids))
+    mock_digi.resolve_xbox_cataloguer_placement = AsyncMock(return_value=(39950, attrs))
+    # First post-publish check mismatches section_id so update_product_category repair also receives attrs
+    mock_digi.get_product_data = AsyncMock(
+        side_effect=lambda pid: {"product": {"id": int(pid), "section_id": 20884 if int(pid) == 6581001 else 20887}}
+    )
+    mock_digi.update_product_category = AsyncMock(return_value={"retval": 0})
+
+    bot = RecordingBot()
+    dp = Dispatcher()
+    dp.include_router(build_deal_cards_router())
+    dp.workflow_data.update(session_factory=db_setup, digiseller_client=mock_digi)
+
+    await dp.feed_update(bot, make_callback_update(f"preview:{opp_confirm}", update_id=949))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_callback_update(f"confirm_pub:{opp_confirm}", update_id=950))  # type: ignore[arg-type]
+    await dp.feed_update(bot, make_callback_update(f"quick_pub:{opp_quick}", update_id=951))  # type: ignore[arg-type]
+
+    assert mock_digi.create_uniquefixed_product.await_count == 2
+    for call in mock_digi.create_uniquefixed_product.await_args_list:
+        assert call.kwargs["subcategory_id"] == 39950
+        assert call.kwargs["cataloguer_attributes"] == attrs
+
+    mock_digi.update_product_category.assert_awaited_once_with(
+        6581001,
+        20887,
+        subcategory_id=39950,
+        cataloguer_attributes=attrs,
+    )
+
+    async with db_setup() as session:
+        row = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6581002)
+        )
+        assert row is not None and row.subcategory_id == 39950
+
+

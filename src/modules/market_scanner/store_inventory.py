@@ -38,7 +38,10 @@ from src.modules.market_scanner.plati_analyzer import (
     _ROMAN_TO_DIGIT,
     _normalize_match_numbers,
 )
-from src.modules.market_scanner.xbox_catalog import _clean_autosuggest_query
+from src.modules.market_scanner.xbox_catalog import (
+    _clean_autosuggest_query,
+    normalize_plati_apostrophes,
+)
 
 PLATI_SELLER_GOODS_XML_URL = "https://plati.market/xml/seller_goods.asp"
 AUTO_SYNC_IGNORE_PREFIX = "AUTO_SYNC_IGNORED:"
@@ -89,7 +92,8 @@ def normalize_canonical_cluster_key(
                 edition = ed_alt
                 break
 
-    cleaned = _EMOJI_SYMBOL_RE.sub(" ", chosen)
+    cleaned = normalize_plati_apostrophes(chosen)
+    cleaned = _EMOJI_SYMBOL_RE.sub(" ", cleaned)
     cleaned = _PAREN_NUMBER_ONLY_RE.sub(" ", cleaned)
     cleaned = _PRE_CLUSTER_NOISE_PHRASES_RE.sub(" ", cleaned)
     cleaned = _clean_autosuggest_query(cleaned)

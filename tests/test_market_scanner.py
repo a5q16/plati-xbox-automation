@@ -4913,3 +4913,114 @@ async def test_xbox_catalog_fetch_expanded_catalog_feeds():
         xc2 = XboxCatalogClient(client2, min_delay_s=0.0)
         fallback_games = await xc2.fetch_expanded_catalog(max_items=20)
     assert [g.product_id for g in fallback_games] == ["9NPREORDER02"]
+
+
+def test_xbox_dlc_upgrade_demo_guard_preserves_full_game_bundles():
+    """
+    Verify Task 4:
+      - Rejects Edition Upgrades, Add-Ons Bundles, Expansion-only Bundles without a primary
+        base game SKU, Demos (Properties.IsDemo=True), and 'requires the base game' items.
+      - Preserves genuine full-game editions/bundles (e.g. FF VII REBIRTH Digital Deluxe Edition
+        with BundledSkus IsPrimary=True, and RDR2 Ultimate Edition).
+    """
+    from src.core.schemas import XboxGameData
+    from src.modules.market_scanner.xbox_catalog import (
+        _score_xbox_match,
+        is_dlc_or_upgrade_product,
+        parse_displaycatalog_product,
+    )
+
+    # 1. Valid full-game bundle (9P83GXG3SMZM pattern): BundledSkus contains IsPrimary=True base game
+    ff7_deluxe = make_dc_product(
+        product_id="9P83GXG3SMZM",
+        title="FINAL FANTASY VII REBIRTH Digital Deluxe Edition",
+        list_price=10.49,
+        msrp=69.99,
+    )
+    ff7_deluxe["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["BundledSkus"] = [
+        {"BigId": "9NP9F7WWKRP1", "IsPrimary": True},
+        {"BigId": "9P9EXTRA0001", "IsPrimary": False},
+    ]
+    assert is_dlc_or_upgrade_product(ff7_deluxe) is False
+    parsed_ff7 = parse_displaycatalog_product(ff7_deluxe)
+    assert parsed_ff7 is not None and parsed_ff7.product_id == "9P83GXG3SMZM"
+
+    # 2. Valid RDR2 Ultimate Edition pattern: IsBundle with Edition suffix (not Upgrade/Bundle)
+    rdr2_ult = make_dc_product(
+        product_id="9PH339L3Z99C",
+        title="Red Dead Redemption 2: Ultimate Edition",
+        list_price=99.99,
+        msrp=99.99,
+    )
+    rdr2_ult["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["IsBundle"] = True
+    rdr2_ult["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["BundledSkus"] = [
+        {"BigId": "9NBASE0001", "IsPrimary": False},
+        {"BigId": "9NDLC00002", "IsPrimary": False},
+    ]
+    assert is_dlc_or_upgrade_product(rdr2_ult) is False
+    assert parse_displaycatalog_product(rdr2_ult) is not None
+
+    # 3. Digital Deluxe Edition Upgrade -> REJECTED
+    ff7_upgrade = make_dc_product(
+        product_id="9P2M3CQV8ZHZ",
+        title="FINAL FANTASY VII REBIRTH Digital Deluxe Edition Upgrade",
+        list_price=3.00,
+        msrp=20.00,
+    )
+    assert is_dlc_or_upgrade_product(ff7_upgrade) is True
+    assert parse_displaycatalog_product(ff7_upgrade) is None
+
+    # 4. Premium Add-Ons Bundle -> REJECTED
+    fh5_addons = make_dc_product(
+        product_id="9MZ0SR207MG8",
+        title="Forza Horizon 5 Premium Add-Ons Bundle",
+        list_price=49.99,
+        msrp=49.99,
+    )
+    assert is_dlc_or_upgrade_product(fh5_addons) is True
+    assert parse_displaycatalog_product(fh5_addons) is None
+
+    # 5. Expansion Bundle without IsPrimary base game -> REJECTED
+    elden_exp_bundle = make_dc_product(
+        product_id="9MXH6KHTJQX8",
+        title="ELDEN RING Shadow of the Erdtree Premium Bundle",
+        list_price=49.99,
+        msrp=49.99,
+    )
+    elden_exp_bundle["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["IsBundle"] = True
+    elden_exp_bundle["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["BundledSkus"] = [
+        {"BigId": "9NEXP001", "IsPrimary": False},
+        {"BigId": "9NART002", "IsPrimary": False},
+    ]
+    assert is_dlc_or_upgrade_product(elden_exp_bundle) is True
+    assert parse_displaycatalog_product(elden_exp_bundle) is None
+
+    # 6. Demo (Properties.IsDemo=True) + GameContent + description 'requires the base game' -> REJECTED
+    demo_prod = make_dc_product(
+        product_id="9PJD7T6MS6K7",
+        title="FINAL FANTASY VII REBIRTH Trial",
+        list_price=0.00,
+        msrp=0.00,
+    )
+    demo_prod["Properties"] = {"IsDemo": True}
+    assert is_dlc_or_upgrade_product(demo_prod) is True
+
+    req_base = make_dc_product(
+        product_id="9NREQBASE001",
+        title="Cyberpunk 2077: Phantom Liberty",
+        list_price=29.99,
+        msrp=29.99,
+    )
+    req_base["LocalizedProperties"][0]["ShortDescription"] = "Requires the base game Cyberpunk 2077 to play."
+    assert is_dlc_or_upgrade_product(req_base) is True
+
+    # 7. _score_xbox_match rejects Upgrade SKU against full game query
+    upgrade_data = XboxGameData(
+        product_id="9NNS5CDB6CVM",
+        title="Starfield Premium Edition Upgrade",
+        edition="Premium",
+        us_list_price_usd=Decimal("10.49"),
+        is_giftable=True,
+    )
+    assert _score_xbox_match("Starfield Premium Edition", "Premium", upgrade_data) is None
+
