@@ -47,6 +47,7 @@ ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand(command="check", description="Instant check 1 game on Xbox US vs Plati.market"),
     BotCommand(command="listings", description="Show active listings, floors & net profits"),
     BotCommand(command="unpause", description="Re-verify Xbox price, balance & breakeven and re-enable a listing"),
+    BotCommand(command="unpause_all", description="Re-evaluate and reactivate all eligible auto-paused listings"),
     BotCommand(command="set_floor", description="Set custom hard floor USD for a listing (or 'auto')"),
     BotCommand(command="set_stock", description="Set stocked key lot & unit cost (or 'on_demand')"),
     BotCommand(command="pin_comp", description="Pin trusted competitor IDs for a listing (or 'clear')"),

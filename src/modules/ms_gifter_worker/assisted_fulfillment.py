@@ -96,6 +96,9 @@ ADMIN_MANUAL_CODE_PREFIX = "ADMIN_MANUAL_CODE:"
 _ADMIN_DRAFT_EDIT_PREFIX = "ADMIN_DRAFT_EDIT:"
 _ADMIN_CHAT_REPLY_PREFIX = "ADMIN_CHAT_REPLY:"
 MANUAL_CODE_TTL_SECONDS = 3600
+MANUAL_DELIVERED_IN_CHAT = "MANUAL_DELIVERED_IN_CHAT"
+AUDIT_DELIVERIES_KEY = "AUDIT_DELIVERIES"
+AUDIT_DELIVERIES_MAX = 100
 
 _ACTIVE_PULL_ORDERS: set[int] = set()
 _REAL_XBOX_ID_RE = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9]{12}$")
@@ -298,6 +301,14 @@ def build_fulfillment_keyboard(
             ),
         ]
     )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✅ تم التسليم يدوياً (بدون إرسال رسالة)",
+                callback_data=f"manual_done:{order_id}",
+            )
+        ]
+    )
 
     if auth_type is not None:
         show_oauth = auth_type == "outlook_oauth2"
@@ -399,21 +410,30 @@ def format_digiseller_delivery_message(
     *,
     game_title: Optional[str] = None,
 ) -> str:
-    """Build bilingual RU/EN order-chat message containing the Xbox key, redemption guide & honest-review invite."""
-    title_line = f" ({game_title})" if game_title else ""
+    """Build clean separated EN + RU order-chat message containing the Xbox key, redemption guide & honest-review invite."""
+    resolved_title = (game_title or "").strip() or "Xbox Digital Game (US)"
     return (
-        f"🎮 Ваш цифровой ключ Xbox US{title_line} / Your Xbox US Digital Key{title_line}:\n"
-        f"🔑 {xbox_key}\n\n"
-        "📌 Инструкция по активации / Activation Guide:\n"
-        "• Откройте https://redeem.microsoft.com, войдите в свой аккаунт Microsoft "
-        "(при необходимости используйте регион/VPN US) и активируйте ключ.\n"
-        "• Open https://redeem.microsoft.com, sign in to your Microsoft account "
-        "(use US region/VPN if required), and redeem the 25-character key.\n\n"
-        "⭐ Будем благодарны за ваш честный отзыв! / We would appreciate your honest review!\n"
-        "• Перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв — "
-        "это очень помогает нашему магазину!\n"
-        "• Open your order page and switch to the Feedback tab to leave an honest review — "
-        "it really helps our store!"
+        "🇬🇧 ENGLISH VERSION\n"
+        f"🎮 Game: {resolved_title}\n"
+        "🔑 Your 25-Digit Xbox US Key:\n"
+        f"{xbox_key}\n\n"
+        "📌 How to Activate:\n\n"
+        "Open https://redeem.microsoft.com and sign in to your Microsoft / Xbox account.\n\n"
+        "Enable a US VPN during activation (required only while redeeming the code).\n\n"
+        "Enter the 25-character key and confirm — the game stays in your library permanently.\n\n"
+        "⭐ Feedback:\n"
+        "If everything worked smoothly, please open your order page and switch to the Feedback tab to leave an honest review — it really helps our store!\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🇷🇺 RUSSIAN VERSION\n"
+        f"🎮 Игра: {resolved_title}\n"
+        "🔑 Ваш цифровой ключ Xbox US (25 символов):\n"
+        f"{xbox_key}\n\n"
+        "📌 Инструкция по активации:\n\n"
+        "Откройте https://redeem.microsoft.com и войдите в свой аккаунт Microsoft / Xbox.\n\n"
+        "Включите US VPN на момент активации (нужен только для погашения кода).\n\n"
+        "Введите 25-значный ключ и подтвердите — игра навсегда закрепится за вашим аккаунтом.\n\n"
+        "⭐ Отзыв:\n"
+        "Если всё прошло успешно, перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв — это очень помогает нашему магазину!"
     )
 
 
@@ -723,33 +743,59 @@ async def switch_order_account(
     return order, game, next_account, xbox_price, decrypted_password
 
 
-async def complete_order_delivery(
+async def _record_delivery_audit(
+    session: AsyncSession,
+    *,
+    order: Order,
+    account: Optional[MSAccount],
+    stocked_lot: Optional[InventoryLot],
+    xbox_cost: Decimal,
+    delivery_mode: str,
+    delivered_at: datetime,
+) -> None:
+    """Append a bounded delivery accounting entry into SystemSetting('AUDIT_DELIVERIES')."""
+    entry = {
+        "order_id": int(order.id),
+        "invoice_id": str(order.invoice_id),
+        "xbox_product_id": str(order.xbox_product_id),
+        "xbox_cost_usd": float(xbox_cost),
+        "ms_account_id": int(account.id) if account is not None else None,
+        "ms_balance_after_usd": float(account.balance_usd) if account is not None else None,
+        "inventory_lot_id": int(stocked_lot.id) if stocked_lot is not None else None,
+        "delivery_mode": delivery_mode,
+        "delivered_at": delivered_at.isoformat(),
+    }
+    row = await session.get(SystemSetting, AUDIT_DELIVERIES_KEY)
+    entries: list[dict[str, Any]] = []
+    if row is not None and row.value:
+        try:
+            loaded = json.loads(row.value)
+            if isinstance(loaded, list):
+                entries = [item for item in loaded if isinstance(item, dict)]
+        except ValueError:
+            entries = []
+    entries.append(entry)
+    if len(entries) > AUDIT_DELIVERIES_MAX:
+        entries = entries[-AUDIT_DELIVERIES_MAX:]
+    serialized = json.dumps(entries, separators=(",", ":"))
+    if row is None:
+        session.add(SystemSetting(key=AUDIT_DELIVERIES_KEY, value=serialized))
+    else:
+        row.value = serialized
+
+
+async def _apply_delivery_accounting(
     session: AsyncSession,
     order_id: int,
-    xbox_key: str,
-    digiseller_client: Optional[DigisellerClient],
-    bot: Any,
     *,
-    chat_id: Optional[int] = None,
-) -> bool:
+    delivered_key_value: str,
+    delivery_mode: str,
+) -> Optional[tuple[Order, str, Optional[InventoryLot], Optional[DigisellerListing], Optional[MSAccount]]]:
     """
-    Atomically finalize delivery for ``order_id`` with strict idempotency:
-      1. Validate 25-char Xbox key format.
-      2. Lock ``Order`` (``FOR UPDATE``); return ``False`` immediately if already
-         ``delivered`` (never double-deduct or double-deliver).
-      3. Lock assigned ``MSAccount`` (``FOR UPDATE``), deduct Xbox US price from
-         ``balance_usd``, increment ``gifts_sent_24h`` / ``gifts_sent_14d``,
-         and update ``last_gift_at``.
-      4. Set ``Order.delivered_xbox_key`` and ``Order.status = 'delivered'``.
-      5. Post key + bilingual RU/EN bonus gift / honest-review invite to Digiseller
-         order chat via ``digiseller_client.reply_to_chat(invoice_id, ...)``.
-      6. Confirm delivery to admin on Telegram.
-
-    Returns:
-        ``True`` if delivered by this call, ``False`` if already ``delivered``.
+    Lock ``Order`` (``FOR UPDATE``), enforce idempotency, apply stocked-lot or
+    ``MSAccount`` balance & 24h/14d quota accounting, persist ``delivered`` state,
+    and record the audit trail. Returns ``None`` if already ``delivered``.
     """
-    normalized_key = normalize_and_validate_xbox_key(xbox_key)
-
     order = await session.scalar(
         select(Order).where(Order.id == order_id).with_for_update()
     )
@@ -758,10 +804,11 @@ async def complete_order_delivery(
 
     if order.status == OrderStatus.delivered.value:
         logger.info(
-            "complete_order_delivery: Order #{} already delivered; idempotent no-op.",
+            "{}: Order #{} already delivered; idempotent no-op.",
+            delivery_mode,
             order_id,
         )
-        return False
+        return None
 
     if order.status == OrderStatus.refunded.value:
         raise OrderAlreadyProcessedError(
@@ -799,6 +846,7 @@ async def complete_order_delivery(
                 0, int(stocked_lot.quantity_remaining) - 1
             )
 
+    now_utc = datetime.now(tz=timezone.utc)
     account: Optional[MSAccount] = None
     if order.assigned_ms_account_id is not None:
         account = await session.scalar(
@@ -821,7 +869,7 @@ async def complete_order_delivery(
             account.balance_usd = float(new_balance)
             account.gifts_sent_24h += 1
             account.gifts_sent_14d += 1
-            account.last_gift_at = datetime.now(tz=timezone.utc)
+            account.last_gift_at = now_utc
             if new_balance < Decimal("1.00"):
                 account.status = MSAccountStatus.disabled.value
                 account.notes = "retired_zeroed"
@@ -832,74 +880,72 @@ async def complete_order_delivery(
                     new_balance,
                 )
 
-    order.delivered_xbox_key = normalized_key
+    order.delivered_xbox_key = delivered_key_value
     order.status = OrderStatus.delivered.value
     order.error_log = None
+    order.updated_at = now_utc
+    if hasattr(type(order), "delivered_at"):
+        setattr(order, "delivered_at", now_utc)
+
+    await _record_delivery_audit(
+        session,
+        order=order,
+        account=account,
+        stocked_lot=stocked_lot,
+        xbox_cost=xbox_price,
+        delivery_mode=delivery_mode,
+        delivered_at=now_utc,
+    )
     await session.flush()
 
     game_title = game.title if game is not None else order.xbox_product_id
-    chat_message = format_digiseller_delivery_message(
-        normalized_key,
-        game_title=game_title,
-    )
+    return order, game_title, stocked_lot, listing, account
 
-    chat_delivery_ok = True
-    chat_error: Optional[str] = None
-    has_real_unique_code = is_real_digiseller_unique_code(order.unique_code)
-    unique_code_confirmed: Optional[bool] = None
-    unique_code_confirm_error: Optional[str] = None
 
-    async def _run_digiseller_post_delivery(client: DigisellerClient) -> None:
-        nonlocal chat_delivery_ok, chat_error, unique_code_confirmed, unique_code_confirm_error
-        try:
-            await client.reply_to_chat(order.invoice_id, chat_message)
-        except Exception as exc:
-            chat_delivery_ok = False
-            chat_error = str(exc)
-            order.error_log = f"Digiseller chat post failed: {chat_error}"
-            await session.flush()
-            logger.error(
-                "complete_order_delivery: Digiseller reply_to_chat failed for Order #{} (invoice={}): {}",
-                order.id,
-                order.invoice_id,
-                exc,
-            )
+async def _confirm_unique_code_on_digiseller(
+    client: Any,
+    order: Order,
+) -> tuple[bool, Optional[bool], Optional[str]]:
+    """Confirm Digiseller unique_code delivery when ``order.unique_code`` is a real 16-char hex code."""
+    has_real = is_real_digiseller_unique_code(order.unique_code)
+    if not has_real:
+        return False, None, None
+    real_code = (order.unique_code or "").strip().upper()
+    confirm_fn = getattr(client, "confirm_unique_code_delivery", None)
+    if not callable(confirm_fn):
+        return True, None, None
+    try:
+        res = confirm_fn(real_code)
+        confirmed = bool(await res if inspect.isawaitable(res) else res)
+        if confirmed:
+            return True, True, None
+        err_attr = getattr(client, "last_confirm_error", None)
+        err_msg = (
+            err_attr.strip()
+            if isinstance(err_attr, str) and err_attr.strip()
+            else "Digiseller returned unconfirmed/error status"
+        )
+        return True, False, err_msg
+    except Exception as exc:
+        logger.warning(
+            "confirm_unique_code_delivery failed for Order #{} (code={}***): {}",
+            order.id,
+            real_code[:6],
+            exc,
+        )
+        return True, False, str(exc)
 
-        if has_real_unique_code:
-            real_code = (order.unique_code or "").strip().upper()
-            confirm_fn = getattr(client, "confirm_unique_code_delivery", None)
-            if callable(confirm_fn):
-                try:
-                    res = confirm_fn(real_code)
-                    unique_code_confirmed = bool(
-                        await res if inspect.isawaitable(res) else res
-                    )
-                    if not unique_code_confirmed:
-                        err_attr = getattr(client, "last_confirm_error", None)
-                        unique_code_confirm_error = (
-                            err_attr.strip()
-                            if isinstance(err_attr, str) and err_attr.strip()
-                            else "Digiseller returned unconfirmed/error status"
-                        )
-                except Exception as exc:
-                    unique_code_confirmed = False
-                    unique_code_confirm_error = str(exc)
-                    logger.warning(
-                        "complete_order_delivery: confirm_unique_code_delivery failed for Order #{} (code={}***): {}",
-                        order.id,
-                        real_code[:6],
-                        exc,
-                    )
 
-    if digiseller_client is not None:
-        await _run_digiseller_post_delivery(digiseller_client)
-    else:
-        from src.db.session import get_session
-
-        async with resolve_digiseller_client(None, get_session) as managed_client:
-            await _run_digiseller_post_delivery(managed_client)
-
-    target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
+def _format_delivery_status_blocks(
+    account: Optional[MSAccount],
+    stocked_lot: Optional[InventoryLot],
+    listing: Optional[DigisellerListing],
+    order: Order,
+    has_real_unique_code: bool,
+    unique_code_confirmed: Optional[bool],
+    unique_code_confirm_error: Optional[str],
+) -> tuple[str, str, str]:
+    """Build shared MS account, stocked lot, and Digiseller unique-code summary fragments."""
     retire_notice = ""
     if account is not None and account.notes == "retired_zeroed":
         retire_notice = (
@@ -935,7 +981,6 @@ async def complete_order_delivery(
                 f"Inventory Lot #{stocked_lot.id} for listing #{lot_digi_pid} has reached <b>0</b> keys. "
                 f"Switch back via <code>/set_stock {lot_digi_pid} on_demand</code> or restock."
             )
-    dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
     if has_real_unique_code:
         if unique_code_confirmed is True:
             uc_status_line = (
@@ -956,9 +1001,101 @@ async def complete_order_delivery(
         uc_status_line = (
             "\n• <b>Digiseller Unique Code:</b> ⚠️ Placeholder only — not yet confirmed on Digiseller"
         )
+    return acc_summary, stock_notice, uc_status_line
+
+
+async def complete_order_delivery(
+    session: AsyncSession,
+    order_id: int,
+    xbox_key: str,
+    digiseller_client: Optional[DigisellerClient],
+    bot: Any,
+    *,
+    chat_id: Optional[int] = None,
+) -> bool:
+    """
+    Atomically finalize delivery for ``order_id`` with strict idempotency:
+      1. Validate 25-char Xbox key format.
+      2. Lock ``Order`` (``FOR UPDATE``); return ``False`` immediately if already
+         ``delivered`` (never double-deduct or double-deliver).
+      3. Lock assigned ``MSAccount`` (``FOR UPDATE``), deduct Xbox US price from
+         ``balance_usd``, increment ``gifts_sent_24h`` / ``gifts_sent_14d``,
+         and update ``last_gift_at``.
+      4. Set ``Order.delivered_xbox_key`` and ``Order.status = 'delivered'``.
+      5. Post key + clean EN/RU activation guide & honest-review invite to Digiseller
+         order chat via ``digiseller_client.reply_to_chat(invoice_id, ...)``.
+      6. Confirm delivery to admin on Telegram.
+
+    Returns:
+        ``True`` if delivered by this call, ``False`` if already ``delivered``.
+    """
+    normalized_key = normalize_and_validate_xbox_key(xbox_key)
+
+    accounting_res = await _apply_delivery_accounting(
+        session,
+        order_id,
+        delivered_key_value=normalized_key,
+        delivery_mode="complete_order_delivery",
+    )
+    if accounting_res is None:
+        return False
+
+    order, game_title, stocked_lot, listing, account = accounting_res
+    chat_message = format_digiseller_delivery_message(
+        normalized_key,
+        game_title=game_title,
+    )
+
+    chat_delivery_ok = True
+    chat_error: Optional[str] = None
+    has_real_unique_code = is_real_digiseller_unique_code(order.unique_code)
+    unique_code_confirmed: Optional[bool] = None
+    unique_code_confirm_error: Optional[str] = None
+
+    async def _run_digiseller_post_delivery(client: DigisellerClient) -> None:
+        nonlocal chat_delivery_ok, chat_error, has_real_unique_code, unique_code_confirmed, unique_code_confirm_error
+        try:
+            await client.reply_to_chat(order.invoice_id, chat_message)
+        except Exception as exc:
+            chat_delivery_ok = False
+            chat_error = str(exc)
+            order.error_log = f"Digiseller chat post failed: {chat_error}"
+            await session.flush()
+            logger.error(
+                "complete_order_delivery: Digiseller reply_to_chat failed for Order #{} (invoice={}): {}",
+                order.id,
+                order.invoice_id,
+                exc,
+            )
+
+        (
+            has_real_unique_code,
+            unique_code_confirmed,
+            unique_code_confirm_error,
+        ) = await _confirm_unique_code_on_digiseller(client, order)
+
+    if digiseller_client is not None:
+        await _run_digiseller_post_delivery(digiseller_client)
+    else:
+        from src.db.session import get_session
+
+        async with resolve_digiseller_client(None, get_session) as managed_client:
+            await _run_digiseller_post_delivery(managed_client)
+
+    target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
+    acc_summary, stock_notice, uc_status_line = _format_delivery_status_blocks(
+        account,
+        stocked_lot,
+        listing,
+        order,
+        has_real_unique_code,
+        unique_code_confirmed,
+        unique_code_confirm_error,
+    )
+    dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
 
     if chat_delivery_ok:
-        chat_note = "Key + RU/EN guide & honest review invite posted 💬"
+        chat_note = "Key + EN/RU guide & honest review invite posted 💬"
         confirm_text = (
             f"✅ <b>Order #{order.id} Delivered{dry_note} | تم تسليم الطلب بنجاح</b>\n\n"
             f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
@@ -979,6 +1116,85 @@ async def complete_order_delivery(
             f"{uc_status_line}"
         )
 
+    await _send_html_message(
+        bot,
+        target_chat_id,
+        confirm_text,
+        reply_markup=build_order_chat_keyboard(order.invoice_id),
+    )
+    return True
+
+
+async def complete_manual_order_without_chat(
+    session: AsyncSession,
+    order_id: int,
+    digiseller_client: Optional[DigisellerClient],
+    bot: Any,
+    *,
+    chat_id: Optional[int] = None,
+) -> bool:
+    """
+    Finalize a 100% manual delivery completed directly in Digiseller chat:
+      1. Idempotent check: returns ``False`` immediately if already ``delivered``.
+      2. Sets ``status = 'delivered'`` and sentinel ``delivered_xbox_key = 'MANUAL_DELIVERED_IN_CHAT'``.
+      3. Runs the exact same accounting algorithm as ``complete_order_delivery()``
+         (MSAccount balance/quota/auto-retire, stocked InventoryLot decrement, audit trail).
+      4. NEVER sends any message to Digiseller order chat.
+      5. If ``order.unique_code`` is a real 16-char uppercase hex Digiseller code,
+         calls ``confirm_unique_code_delivery`` (respecting ``DRY_RUN``).
+      6. Sends concise Telegram confirmation summarizing balance, quota, and Digiseller status.
+    """
+    accounting_res = await _apply_delivery_accounting(
+        session,
+        order_id,
+        delivered_key_value=MANUAL_DELIVERED_IN_CHAT,
+        delivery_mode="complete_manual_order_without_chat",
+    )
+    if accounting_res is None:
+        return False
+
+    order, game_title, stocked_lot, listing, account = accounting_res
+    has_real_unique_code = is_real_digiseller_unique_code(order.unique_code)
+    unique_code_confirmed: Optional[bool] = None
+    unique_code_confirm_error: Optional[str] = None
+
+    if has_real_unique_code:
+        if digiseller_client is not None:
+            (
+                has_real_unique_code,
+                unique_code_confirmed,
+                unique_code_confirm_error,
+            ) = await _confirm_unique_code_on_digiseller(digiseller_client, order)
+        else:
+            from src.db.session import get_session
+
+            async with resolve_digiseller_client(None, get_session) as managed_client:
+                (
+                    has_real_unique_code,
+                    unique_code_confirmed,
+                    unique_code_confirm_error,
+                ) = await _confirm_unique_code_on_digiseller(managed_client, order)
+
+    target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
+    acc_summary, stock_notice, uc_status_line = _format_delivery_status_blocks(
+        account,
+        stocked_lot,
+        listing,
+        order,
+        has_real_unique_code,
+        unique_code_confirmed,
+        unique_code_confirm_error,
+    )
+    dry_note = " [DRY_RUN]" if settings.DRY_RUN else ""
+    confirm_text = (
+        f"✅ <b>Order #{order.id} Marked Delivered (Manual — No Chat Sent){dry_note}</b>\n"
+        f"تم تسجيل التسليم اليدوي بنجاح (بدون إرسال رسالة شات)\n\n"
+        f"• <b>Invoice ID:</b> <code>{html.escape(order.invoice_id)}</code>\n"
+        f"• <b>Game:</b> {html.escape(game_title)}\n"
+        f"• <b>Delivery Mode:</b> Manual in Digiseller Chat (no message sent)\n"
+        f"{acc_summary}{stock_notice}"
+        f"{uc_status_line}"
+    )
     await _send_html_message(
         bot,
         target_chat_id,

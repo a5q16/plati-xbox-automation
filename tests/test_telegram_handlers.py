@@ -1712,3 +1712,205 @@ async def test_listings_shows_paused_block_and_unpause_command_and_callback(
         )
         assert l2_after is not None and l2_after.is_active is True
         assert await session.get(SystemSetting, listing_pause_reason_key(710002)) is None
+
+
+@pytest.mark.asyncio
+async def test_unpause_all_command_evaluates_paces_and_summarizes(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify /unpause_all:
+      1. Registered in ADMIN_COMMANDS.
+      2. Re-evaluates all automatically paused on_demand listings (skipping manually
+         paused, AUTO_SYNC_IGNORED, and stocked listings).
+      3. Paces Digiseller set_product_active calls (0.5s) when >5 listings qualify.
+      4. Prints compact summary: Reactivated: X | Still paused: Y (reasons).
+    """
+    from src.modules.market_scanner import scanner_service as scanner_mod
+    from src.modules.market_scanner.scanner_service import (
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+    from src.modules.telegram_bot.bot import ADMIN_COMMANDS
+
+    assert any(c.command == "unpause_all" for c in ADMIN_COMMANDS)
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.70)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(scanner_mod.asyncio, "sleep", fake_sleep)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="unpauseall@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://unpauseall@outlook.com",
+                balance_usd=45.00,
+                funding_rate=0.70,
+                gifts_sent_24h=0,
+                gifts_sent_14d=0,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+        games = []
+        listings = []
+        live_map: dict[str, XboxGameData] = {}
+        # 6 eligible auto-paused on_demand listings (triggers >5 pacing!)
+        for idx in range(1, 7):
+            xid = f"9NELIGIBLE0{idx}"
+            pid = 820000 + idx
+            games.append(
+                XboxGame(
+                    product_id=xid,
+                    title=f"Eligible Game {idx}",
+                    edition="Standard",
+                    us_list_price_usd=39.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                )
+            )
+            listings.append(
+                DigisellerListing(
+                    digiseller_product_id=pid,
+                    xbox_product_id=xid,
+                    current_price_usd=25.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                )
+            )
+            live_map[xid] = XboxGameData(
+                product_id=xid,
+                title=f"Eligible Game {idx}",
+                edition="Standard",
+                us_list_price_usd=Decimal("39.99"),
+                us_sale_price_usd=Decimal("20.00"),
+                is_on_sale=True,
+                sale_end_at=datetime.now(tz=timezone.utc) + timedelta(days=3),
+                is_giftable=True,
+            )
+
+        # 1 low_balance + 1 below_breakeven + 1 manual pause (no LISTING_PAUSE_REASON)
+        games.extend(
+            [
+                XboxGame(
+                    product_id="9NTOOCOSTLY1",
+                    title="Too Costly Game",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=60.00,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NBELOWEVEN1",
+                    title="Below Breakeven Game",
+                    edition="Standard",
+                    us_list_price_usd=40.00,
+                    is_on_sale=False,
+                ),
+                XboxGame(
+                    product_id="9NMANPAUSE01",
+                    title="Manual Paused Game",
+                    edition="Standard",
+                    us_list_price_usd=20.00,
+                    is_on_sale=False,
+                ),
+            ]
+        )
+        listings.extend(
+            [
+                DigisellerListing(
+                    digiseller_product_id=820101,
+                    xbox_product_id="9NTOOCOSTLY1",
+                    current_price_usd=55.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=820102,
+                    xbox_product_id="9NBELOWEVEN1",
+                    current_price_usd=25.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=820103,
+                    xbox_product_id="9NMANPAUSE01",
+                    current_price_usd=25.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        live_map["9NTOOCOSTLY1"] = XboxGameData(
+            product_id="9NTOOCOSTLY1",
+            title="Too Costly Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("69.99"),
+            us_sale_price_usd=Decimal("60.00"),
+            is_on_sale=True,
+            is_giftable=True,
+        )
+        live_map["9NBELOWEVEN1"] = XboxGameData(
+            product_id="9NBELOWEVEN1",
+            title="Below Breakeven Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("40.00"),
+            is_on_sale=False,
+            is_giftable=True,
+        )
+
+        session.add_all(games)
+        session.add_all(listings)
+        await session.flush()
+
+        for idx in range(1, 7):
+            await save_listing_pause_reason(
+                session, 820000 + idx, reason="quota_exhausted", xbox_product_id=f"9NELIGIBLE0{idx}"
+            )
+        await save_listing_pause_reason(
+            session, 820101, reason="low_balance", xbox_product_id="9NTOOCOSTLY1"
+        )
+        await save_listing_pause_reason(
+            session, 820102, reason="negative_margin", xbox_product_id="9NBELOWEVEN1"
+        )
+        await session.commit()
+
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda p: live_map.get(p))
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+
+    bot, dp = build_test_app(db_setup, digiseller_client=mock_digi, xbox_catalog=mock_xbox)
+    await dp.feed_update(bot, make_message_update("/unpause_all", user_id=ADMIN_ID, update_id=301))  # type: ignore[arg-type]
+
+    reply = bot.sent_messages[-1]
+    assert "Reactivated: 6 | Still paused: 2" in reply
+    assert "low_balance: 1" in reply
+    assert "below_breakeven: 1" in reply
+    assert mock_digi.set_product_active.await_count == 6
+    assert sleeps == [0.5, 0.5, 0.5, 0.5, 0.5]
+
+    async with db_setup() as session:
+        for idx in range(1, 7):
+            pid = 820000 + idx
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is True
+            assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+
+        # Manual pause & failed ones remain inactive
+        for pid in (820101, 820102, 820103):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is False

@@ -64,7 +64,10 @@ from src.modules.market_scanner.repricer import (
     listing_floor_key,
     parse_competitor_id_list,
 )
-from src.modules.market_scanner.scanner_service import save_listing_pause_reason
+from src.modules.market_scanner.scanner_service import (
+    pace_bulk_status_call,
+    save_listing_pause_reason,
+)
 from src.modules.telegram_bot._helpers import (
     SessionFactory,
     ensure_utc,
@@ -2292,8 +2295,10 @@ async def pause_listings_from_alerts(
     paused_pids: list[int] = []
     failed: list[tuple[int, str]] = []
 
+    total_alerts = len(alerts)
     async with resolve_digiseller_client(digiseller_client, session_factory) as client:
-        for alert in alerts:
+        for idx, alert in enumerate(alerts):
+            await pace_bulk_status_call(idx, total_alerts)
             pid = alert.digiseller_product_id
             try:
                 await client.set_product_active(pid, False)

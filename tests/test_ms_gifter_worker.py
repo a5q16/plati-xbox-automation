@@ -56,9 +56,13 @@ from src.modules.ms_gifter_worker.account_parser import (
     parse_bulk_accounts,
 )
 from src.modules.ms_gifter_worker.assisted_fulfillment import (
+    AUDIT_DELIVERIES_KEY,
+    MANUAL_DELIVERED_IN_CHAT,
     cb_pull_code,
+    complete_manual_order_without_chat,
     complete_order_delivery,
     dispatch_assisted_order,
+    format_digiseller_delivery_message,
     poll_and_deliver_xbox_code,
 )
 from src.modules.ms_gifter_worker.outlook_oauth import (
@@ -705,6 +709,7 @@ async def test_dispatch_assisted_order_selection_and_card(
     assert cb_data == [
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
+        f"manual_done:{order_id}",
         f"pull_code:{order_id}",
         f"get_otp:{acc2.id}",
         f"order_chat:{order.invoice_id}",
@@ -1279,6 +1284,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
     assert cb_data == [
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
+        f"manual_done:{order_id}",
         f"order_chat:{order.invoice_id}",
     ]
     assert all(not c.startswith("pull_code:") for c in cb_data)
@@ -1312,6 +1318,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
     assert switched_cbs == [
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
+        f"manual_done:{order_id}",
         f"pull_code:{order_id}",
         f"get_otp:{oauth_acc.id}",
         f"order_chat:{order.invoice_id}",
@@ -1329,6 +1336,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
     assert switched_back_cbs == [
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
+        f"manual_done:{order_id}",
         f"order_chat:{order.invoice_id}",
     ]
 
@@ -1677,3 +1685,136 @@ async def test_fulfillment_card_unique_code_badges_and_delivery_confirmation(
     assert digiseller.confirm_unique_code_delivery.await_count == 2
     assert "Confirmation failed" in bot.sent_messages[-1]
     assert "HTTP 400 - Invalid unique_code state" in bot.sent_messages[-1]
+
+
+def test_format_digiseller_delivery_message_separated_en_ru_layout():
+    msg = format_digiseller_delivery_message(
+        "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+        game_title="Elden Ring",
+    )
+    en_idx = msg.index("🇬🇧 ENGLISH VERSION")
+    div_idx = msg.index("━━━━━━━━━━━━━━━━━━━━")
+    ru_idx = msg.index("🇷🇺 RUSSIAN VERSION")
+    assert en_idx < div_idx < ru_idx
+    assert "🎮 Game: Elden Ring" in msg[:div_idx]
+    assert "🔑 Your 25-Digit Xbox US Key:\nAAAAA-BBBBB-CCCCC-DDDDD-EEEEE" in msg[:div_idx]
+    assert "📌 How to Activate:" in msg[:div_idx]
+    assert "⭐ Feedback:" in msg[:div_idx]
+    assert "🎮 Игра: Elden Ring" in msg[ru_idx:]
+    assert "🔑 Ваш цифровой ключ Xbox US (25 символов):\nAAAAA-BBBBB-CCCCC-DDDDD-EEEEE" in msg[ru_idx:]
+    assert "📌 Инструкция по активации:" in msg[ru_idx:]
+    assert "⭐ Отзыв:" in msg[ru_idx:]
+    assert "honest review" in msg[:div_idx]
+    assert "честный отзыв" in msg[ru_idx:]
+
+
+async def test_manual_done_callback_completes_accounting_without_sending_chat(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    fernet_key = configured_settings
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.reply_to_chat = AsyncMock()
+    digiseller.reply_to_order_chat = AsyncMock()
+    digiseller.confirm_unique_code_delivery = AsyncMock(return_value=True)
+
+    async with db_setup() as session:
+        acc = _make_manual_account(
+            acc_id=1,
+            email="manualdone@hotmail.com",
+            password="ManualPass!1",
+            balance_usd=100.00,
+            fernet_key=fernet_key,
+        )
+        acc.gifts_sent_24h = 1
+        acc.gifts_sent_14d = 3
+        game = XboxGame(
+            product_id="9NMANUDONE01",
+            title="Cyberpunk 2077",
+            us_list_price_usd=59.99,
+            us_sale_price_usd=29.99,
+            is_on_sale=True,
+        )
+        session.add_all([acc, game])
+        await session.flush()
+
+        order_real = Order(
+            invoice_id="INV-MD-1",
+            unique_code="A1B2C3D4E5F60718",
+            digiseller_product_id=777101,
+            xbox_product_id="9NMANUDONE01",
+            sell_price_usd=39.99,
+            status=OrderStatus.new.value,
+        )
+        session.add(order_real)
+        await session.flush()
+        order_id = order_real.id
+        acc_id = acc.id
+
+        await dispatch_assisted_order(session, order_id, bot)
+
+    # Fulfillment card must expose [✅ تم التسليم يدوياً (بدون إرسال رسالة)]
+    card_markup: InlineKeyboardMarkup = bot.sent_payloads[0]["reply_markup"]
+    card_buttons = [btn for row in card_markup.inline_keyboard for btn in row]
+    assert any(
+        btn.callback_data == f"manual_done:{order_id}"
+        and "✅ تم التسليم يدوياً (بدون إرسال رسالة)" == btn.text
+        for btn in card_buttons
+    )
+
+    _, dp = create_bot_and_dispatcher(
+        bot=bot,  # type: ignore[arg-type]
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        enable_scheduler=False,
+    )
+
+    # First click marks delivered, runs accounting, confirms unique_code, sends ZERO chat messages
+    await dp.feed_update(bot, make_callback_update(f"manual_done:{order_id}", update_id=201))  # type: ignore[arg-type]
+
+    digiseller.reply_to_chat.assert_not_awaited()
+    digiseller.reply_to_order_chat.assert_not_awaited()
+    digiseller.confirm_unique_code_delivery.assert_awaited_once_with("A1B2C3D4E5F60718")
+
+    confirm_msg = bot.sent_messages[-1]
+    assert f"Order #{order_id} Marked Delivered (Manual — No Chat Sent)" in confirm_msg
+    assert "$70.01" in confirm_msg  # 100.00 - 29.99
+    assert "gifts_24h/14d: 2/4" in confirm_msg
+    assert "Digiseller Delivery Confirmed" in confirm_msg
+
+    async with db_setup() as session:
+        db_order = await session.get(Order, order_id)
+        db_acc = await session.get(MSAccount, acc_id)
+        audit_row = await session.get(SystemSetting, AUDIT_DELIVERIES_KEY)
+        assert db_order is not None
+        assert db_order.status == OrderStatus.delivered.value
+        assert db_order.delivered_xbox_key == MANUAL_DELIVERED_IN_CHAT
+        assert db_acc is not None
+        assert db_acc.balance_usd == pytest.approx(70.01)
+        assert db_acc.gifts_sent_24h == 2
+        assert db_acc.gifts_sent_14d == 4
+        assert db_acc.last_gift_at is not None
+        assert audit_row is not None
+        audit_entries = json.loads(audit_row.value)
+        assert audit_entries[-1]["order_id"] == order_id
+        assert audit_entries[-1]["delivery_mode"] == "complete_manual_order_without_chat"
+
+    # Second click (and direct helper call) must be strictly idempotent
+    await dp.feed_update(bot, make_callback_update(f"manual_done:{order_id}", update_id=202))  # type: ignore[arg-type]
+    assert "already delivered; no duplicate changes made" in bot.sent_messages[-1]
+    async with db_setup() as session:
+        assert (
+            await complete_manual_order_without_chat(
+                session, order_id, digiseller, bot
+            )
+            is False
+        )
+        db_acc_after = await session.get(MSAccount, acc_id)
+        assert db_acc_after is not None
+        assert db_acc_after.balance_usd == pytest.approx(70.01)
+        assert db_acc_after.gifts_sent_24h == 2
+        assert db_acc_after.gifts_sent_14d == 4
+
+    digiseller.reply_to_chat.assert_not_awaited()
+    digiseller.confirm_unique_code_delivery.assert_awaited_once()

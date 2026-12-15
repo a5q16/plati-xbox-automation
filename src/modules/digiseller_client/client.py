@@ -10,6 +10,7 @@ emergency listing pauses always execute.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,18 @@ _CONFIRMED_OR_DELIVERED_UNIQUE_CODE_STATES = frozenset({2, 3})
 CATALOGUER_GAMES_ROOT_ID = 33177
 DEFAULT_XBOX_PLATFORM_ATTR = (37799, 80935)
 DEFAULT_KEYS_TYPE_ATTR = (37800, 80939)
+_QUEUE_LIMIT_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 4.0, 6.0)
+
+
+def _is_digiseller_queue_limit_error(exc: Exception) -> bool:
+    """Return True when Digiseller returns HTTP 400 async task queue saturation."""
+    if not isinstance(exc, DigisellerAPIError) or exc.code != 400:
+        return False
+    msg = str(exc or "").lower()
+    return (
+        "limit of tasks in the queue" in msg
+        or "maximum number of tasks in the queue" in msg
+    )
 
 
 def _localized_names(raw_name: Any) -> list[tuple[str, str]]:
@@ -1165,13 +1178,33 @@ class DigisellerClient:
         if self._is_dry_run("set_product_active", payload):
             return None
 
-        await self._request(
-            "POST",
-            "/api/product/edit/V2/status",
-            json_body=payload,
-            context="set_product_active",
-            allow_non_json_ok=True,
-        )
+        for attempt in range(len(_QUEUE_LIMIT_BACKOFF_SECONDS) + 1):
+            try:
+                await self._request(
+                    "POST",
+                    "/api/product/edit/V2/status",
+                    json_body=payload,
+                    context="set_product_active",
+                    allow_non_json_ok=True,
+                )
+                return None
+            except DigisellerAPIError as exc:
+                if (
+                    attempt >= len(_QUEUE_LIMIT_BACKOFF_SECONDS)
+                    or not _is_digiseller_queue_limit_error(exc)
+                ):
+                    raise
+                delay = _QUEUE_LIMIT_BACKOFF_SECONDS[attempt]
+                logger.warning(
+                    "Digiseller task queue limit hit on set_product_active({}, {}); "
+                    "retrying ({}/{}) after {:.1f}s...",
+                    product_id,
+                    is_active,
+                    attempt + 1,
+                    len(_QUEUE_LIMIT_BACKOFF_SECONDS),
+                    delay,
+                )
+                await asyncio.sleep(delay)
 
     async def update_prices_bulk(self, prices_by_product: dict[int, Decimal]) -> None:
         """

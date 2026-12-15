@@ -3063,12 +3063,13 @@ async def test_phase4_pin_exclude_commands_inline_callbacks_listings_and_audit_r
     )
     from src.modules.telegram_bot.bot import ADMIN_COMMANDS
 
-    assert len(ADMIN_COMMANDS) == 32
+    assert len(ADMIN_COMMANDS) == 33
     cmd_names = {c.command for c in ADMIN_COMMANDS}
     assert "link" in cmd_names
     assert "fix_categories" in cmd_names
     assert "chat" in cmd_names
     assert "unpause" in cmd_names
+    assert "unpause_all" in cmd_names
     assert "pin_comp" in cmd_names
     assert "exclude_comp" in cmd_names
     assert "reprice_off" in cmd_names

@@ -5024,3 +5024,210 @@ def test_xbox_dlc_upgrade_demo_guard_preserves_full_game_bundles():
     )
     assert _score_xbox_match("Starfield Premium Edition", "Premium", upgrade_data) is None
 
+
+@pytest.mark.asyncio
+async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, monkeypatch):
+    """
+    Verify:
+      1. When Account #1 has sufficient balance ($98.07) but hit 24h gift cap (4/3)
+         and Account #2 only has $5.00, diagnose_account_coverage returns
+         'quota_exhausted' (NOT 'low_balance').
+      2. BotScheduler.run_quota_reset_and_low_balance_guard pauses affected listings
+         with reason='quota_exhausted' and sends ONE single grouped GIFT QUOTA GUARD
+         Telegram alert (never N separate LOW-BALANCE GUARD spam messages).
+      3. check_and_reactivate_paused_listings automatically reactivates those
+         'quota_exhausted' listings as soon as the 24h window rolls over or
+         another account is topped up.
+    """
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.schemas import XboxGameData
+    from src.db.models import MSAccountStatus
+    from src.modules.market_scanner.scanner_service import (
+        check_and_reactivate_paused_listings,
+        diagnose_account_coverage,
+        listing_pause_reason_key,
+        parse_listing_pause_reason,
+    )
+    from src.modules.telegram_bot.scheduler import BotScheduler
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
+
+    now = datetime(2026, 12, 15, 10, 0, 0, tzinfo=timezone.utc)
+
+    @asynccontextmanager
+    async def session_ctx():
+        async with db() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    async with session_ctx() as session:
+        acc1 = MSAccount(
+            id=1,
+            email="richquota@outlook.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="direct://richquota@outlook.com",
+            balance_usd=98.07,
+            funding_rate=0.85,
+            gifts_sent_24h=4,
+            gifts_sent_14d=4,
+            last_gift_at=now - timedelta(hours=2),
+            status=MSAccountStatus.active.value,
+        )
+        acc2 = MSAccount(
+            id=2,
+            email="lowbal@outlook.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="direct://lowbal@outlook.com",
+            balance_usd=5.00,
+            funding_rate=0.85,
+            gifts_sent_24h=0,
+            gifts_sent_14d=0,
+            status=MSAccountStatus.active.value,
+        )
+        session.add_all([acc1, acc2])
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NQGAME00001",
+                    title="Quota Blocked Game 1",
+                    edition="Standard",
+                    us_list_price_usd=49.99,
+                    us_sale_price_usd=29.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                ),
+                XboxGame(
+                    product_id="9NQGAME00002",
+                    title="Quota Blocked Game 2",
+                    edition="Deluxe",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=35.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=810001,
+                    xbox_product_id="9NQGAME00001",
+                    current_price_usd=39.99,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=810002,
+                    xbox_product_id="9NQGAME00002",
+                    current_price_usd=44.99,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+
+    async with session_ctx() as session:
+        accs = list((await session.scalars(select(MSAccount).order_by(MSAccount.id.asc()))).all())
+        diag_quota = diagnose_account_coverage(accs, Decimal("29.99"), now=now)
+        assert diag_quota.eligible_account is None
+        assert diag_quota.failure_reason == "quota_exhausted"
+
+        diag_low = diagnose_account_coverage(accs, Decimal("120.00"), now=now)
+        assert diag_low.eligible_account is None
+        assert diag_low.failure_reason == "low_balance"
+
+    sent_texts: list[str] = []
+    mock_bot = MagicMock()
+
+    async def _send_msg(chat_id: int, text: str, **_: Any) -> None:
+        sent_texts.append(text)
+
+    mock_bot.send_message = AsyncMock(side_effect=_send_msg)
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+
+    sched = BotScheduler(
+        mock_bot,
+        session_factory=session_ctx,
+        digiseller_client=mock_digi,
+        admin_id=987654321,
+    )
+    summary = await sched.run_quota_reset_and_low_balance_guard(now=now)
+    assert summary["paused_product_ids"] == [810001, 810002]
+    assert summary["quota_paused_product_ids"] == [810001, 810002]
+    assert summary["low_balance_paused_product_ids"] == []
+    assert len(sent_texts) == 1
+    alert = sent_texts[0]
+    assert "GIFT QUOTA GUARD" in alert
+    assert "Paused 2 listings" in alert
+    assert "Account #1 has $98.07 but hit 24h/14d gift limit (4/3)" in alert
+    assert "Account #2 has $5.00" in alert
+    assert "LOW-BALANCE GUARD" not in alert
+
+    async with session_ctx() as session:
+        for pid in (810001, 810002):
+            row = await session.get(SystemSetting, listing_pause_reason_key(pid))
+            parsed = parse_listing_pause_reason(row.value if row else None)
+            assert parsed is not None
+            assert parsed["reason"] == "quota_exhausted"
+
+    # Once 24h window rolls over (25h after last_gift_at), check_and_reactivate_paused_listings
+    # automatically reactivates both 'quota_exhausted' listings!
+    live_map = {
+        "9NQGAME00001": XboxGameData(
+            product_id="9NQGAME00001",
+            title="Quota Blocked Game 1",
+            edition="Standard",
+            us_list_price_usd=Decimal("49.99"),
+            us_sale_price_usd=Decimal("29.99"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=5),
+            is_giftable=True,
+        ),
+        "9NQGAME00002": XboxGameData(
+            product_id="9NQGAME00002",
+            title="Quota Blocked Game 2",
+            edition="Deluxe",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("35.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=5),
+            is_giftable=True,
+        ),
+    }
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda p: live_map.get(p))
+    mock_digi.set_product_active.reset_mock()
+
+    later = now + timedelta(hours=23)  # 25h after last_gift_at
+    async with session_ctx() as session:
+        react_summary = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=later,
+        )
+    assert react_summary["reactivated_product_ids"] == [810001, 810002]
+    mock_digi.set_product_active.assert_any_await(810001, True)
+    mock_digi.set_product_active.assert_any_await(810002, True)
+
+    async with session_ctx() as session:
+        for pid in (810001, 810002):
+            lst = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert lst is not None and lst.is_active is True
+            assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+

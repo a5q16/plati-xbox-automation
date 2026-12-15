@@ -1415,3 +1415,92 @@ async def test_fix_categories_fix_attributes_and_dead_listing_audit(monkeypatch,
     await eng.dispose()
 
 
+@pytest.mark.asyncio
+async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
+    """
+    Verify DigisellerClient.set_product_active() detects HTTP 400 async task queue
+    limit errors, retries up to 3 times with (2.0s, 4.0s, 6.0s) backoff, and
+    raises immediately on non-queue-limit errors.
+    """
+    from src.modules.digiseller_client import client as client_mod
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(client_mod.asyncio, "sleep", fake_sleep)
+
+    queue_err_body = (
+        "The limit of tasks in the queue has been exceeded "
+        "(Maximum number of tasks in the queue: 10)"
+    )
+
+    # 1. Fails 3 times with HTTP 400 queue limit, succeeds on 4th attempt
+    attempts = {"count": 0}
+
+    def handler_eventual_ok(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "tok-q-retry"})
+        if path == "/api/product/edit/V2/status":
+            attempts["count"] += 1
+            if attempts["count"] <= 3:
+                return httpx.Response(400, text=queue_err_body)
+            return httpx.Response(200, json={"retval": 0})
+        raise AssertionError(f"Unexpected path: {path}")
+
+    auth = DigisellerAuth(seller_id=123456, api_key="api_key")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_eventual_ok)) as http:
+        client = DigisellerClient(auth, http)
+        await client.set_product_active(6500001, False)
+
+    assert attempts["count"] == 4
+    assert sleeps == [2.0, 4.0, 6.0]
+
+    # 2. Fails all 4 attempts -> raises DigisellerAPIError(400) after 3 retries
+    sleeps.clear()
+    attempts["count"] = 0
+
+    def handler_always_queue_full(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "tok-q-fail"})
+        if path == "/api/product/edit/V2/status":
+            attempts["count"] += 1
+            return httpx.Response(400, text=queue_err_body)
+        raise AssertionError(f"Unexpected path: {path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_always_queue_full)) as http:
+        client = DigisellerClient(auth, http)
+        with pytest.raises(DigisellerAPIError) as exc_info:
+            await client.set_product_active(6500002, True)
+
+    assert exc_info.value.code == 400
+    assert attempts["count"] == 4
+    assert sleeps == [2.0, 4.0, 6.0]
+
+    # 3. Other HTTP 400 errors (not queue limit) do NOT sleep/retry
+    sleeps.clear()
+    other_attempts = {"count": 0}
+
+    def handler_other_400(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "tok-other-400"})
+        if path == "/api/product/edit/V2/status":
+            other_attempts["count"] += 1
+            return httpx.Response(400, text="Invalid product ID")
+        raise AssertionError(f"Unexpected path: {path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_other_400)) as http:
+        client = DigisellerClient(auth, http)
+        with pytest.raises(DigisellerAPIError) as exc_info2:
+            await client.set_product_active(6500003, False)
+
+    assert exc_info2.value.code == 400
+    assert other_attempts["count"] == 1
+    assert sleeps == []
+
+

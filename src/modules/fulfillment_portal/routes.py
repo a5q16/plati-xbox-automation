@@ -75,7 +75,10 @@ from src.modules.market_scanner.scanner_service import (
     release_scan_lease,
 )
 from src.modules.market_scanner.xbox_catalog import XboxCatalogClient
-from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
+from src.modules.ms_gifter_worker.assisted_fulfillment import (
+    MANUAL_DELIVERED_IN_CHAT,
+    dispatch_assisted_order,
+)
 from src.modules.ms_gifter_worker.outlook_oauth import DRY_RUN_XBOX_GIFT_CODE
 from src.modules.telegram_bot._helpers import send_telegram_text
 from src.modules.telegram_bot.bot import create_bot_and_dispatcher
@@ -317,17 +320,25 @@ async def _build_order_status_payload(
             if bonus_row is not None:
                 bonus_key_val = bonus_row.key_value
 
-        return {
+        delivered_in_chat = (
+            (order.delivered_xbox_key or "").strip() == MANUAL_DELIVERED_IN_CHAT
+        )
+        payload: dict[str, Any] = {
             "status": "delivered",
             "order_id": order.id,
             "invoice_id": order.invoice_id,
             "digiseller_order_url": order_url,
             "game_title": game_title,
-            "xbox_key": order.delivered_xbox_key,
+            "xbox_key": None if delivered_in_chat else order.delivered_xbox_key,
             "bonus_claimed": order.bonus_steam_key_id is not None,
             "bonus_key": bonus_key_val,
             "dry_run": bool(settings.DRY_RUN),
         }
+        if delivered_in_chat:
+            payload["delivered_in_chat"] = True
+            payload["message_ru"] = "Ваш ключ отправлен напрямую в чат заказа на Digiseller"
+            payload["message_en"] = "Your key was delivered directly in Digiseller Order Chat"
+        return payload
 
     if order.status in (
         OrderStatus.new.value,
@@ -597,6 +608,7 @@ async def redeem_page(
     sf = _get_session_factory(request)
     invoice_id: Optional[str] = None
     digiseller_order_url: Optional[str] = None
+    delivered_in_chat = False
 
     if clean_code and (
         getattr(request.app.state, "digiseller_client", None) is not None
@@ -607,11 +619,14 @@ async def redeem_page(
             _, synced_payload = await _sync_order_status_for_unique_code(
                 request, sf, clean_code
             )
-            if isinstance(synced_payload, dict) and synced_payload.get("invoice_id"):
-                invoice_id = str(synced_payload["invoice_id"])
-                digiseller_order_url = synced_payload.get(
-                    "digiseller_order_url"
-                ) or _build_digiseller_order_url(invoice_id)
+            if isinstance(synced_payload, dict):
+                if synced_payload.get("invoice_id"):
+                    invoice_id = str(synced_payload["invoice_id"])
+                    digiseller_order_url = synced_payload.get(
+                        "digiseller_order_url"
+                    ) or _build_digiseller_order_url(invoice_id)
+                if synced_payload.get("delivered_in_chat"):
+                    delivered_in_chat = True
         except Exception as exc:
             logger.warning(
                 "Non-fatal pre-sync on /redeem failed for code={}***: {}",
@@ -619,7 +634,7 @@ async def redeem_page(
                 exc,
             )
 
-    if clean_code and not invoice_id:
+    if clean_code and (not invoice_id or not delivered_in_chat):
         try:
             await _ensure_db_ready(request)
             async with sf() as session:
@@ -627,8 +642,15 @@ async def redeem_page(
                     select(Order).where(Order.unique_code == clean_code)
                 )
                 if order_row is not None:
-                    invoice_id = order_row.invoice_id
-                    digiseller_order_url = _build_digiseller_order_url(invoice_id)
+                    if not invoice_id:
+                        invoice_id = order_row.invoice_id
+                        digiseller_order_url = _build_digiseller_order_url(invoice_id)
+                    if (
+                        order_row.status == OrderStatus.delivered.value
+                        and (order_row.delivered_xbox_key or "").strip()
+                        == MANUAL_DELIVERED_IN_CHAT
+                    ):
+                        delivered_in_chat = True
         except Exception as exc:
             logger.debug("Non-fatal /redeem DB invoice lookup skipped: {}", exc)
 
@@ -640,6 +662,7 @@ async def redeem_page(
             "uniquecode": clean_code,
             "invoice_id": invoice_id,
             "digiseller_order_url": digiseller_order_url,
+            "delivered_in_chat": delivered_in_chat,
         },
     )
 

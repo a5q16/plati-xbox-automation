@@ -41,7 +41,10 @@ from src.modules.ms_gifter_worker.account_parser import (
     encrypt_account_credentials,
     parse_account_line,
 )
-from src.modules.ms_gifter_worker.assisted_fulfillment import complete_order_delivery
+from src.modules.ms_gifter_worker.assisted_fulfillment import (
+    MANUAL_DELIVERED_IN_CHAT,
+    complete_order_delivery,
+)
 from src.modules.ms_gifter_worker.outlook_oauth import DRY_RUN_XBOX_GIFT_CODE
 from src.modules.telegram_bot.bot import create_bot_and_dispatcher
 from src.modules.telegram_bot.scheduler import BotScheduler
@@ -1635,3 +1638,46 @@ async def test_scheduler_late_unique_code_capture_on_already_delivered_order_con
         o2 = await session.scalar(select(Order).where(Order.invoice_id == "55667799"))
         assert o1 is not None and o1.unique_code == "DEADBEEFCAFEBABE"
         assert o2 is not None and o2.unique_code == "1234567890ABCDEF"
+
+
+async def test_redeem_and_order_status_hide_manual_chat_sentinel_and_show_bilingual_notice(
+    db_setup, configured_settings: bytes
+):
+    await _seed_catalog_and_account(db_setup, configured_settings)
+    async with db_setup() as session:
+        session.add(
+            Order(
+                invoice_id="66112233",
+                unique_code="AAAABBBBCCCC9999",
+                digiseller_product_id=777001,
+                xbox_product_id="9NBLGGH537BL",
+                sell_price_usd=39.99,
+                delivered_xbox_key=MANUAL_DELIVERED_IN_CHAT,
+                status=OrderStatus.delivered.value,
+            )
+        )
+
+    app = create_app(session_factory=db_setup)
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        api_resp = await client.get("/api/order-status?uniquecode=AAAABBBBCCCC9999")
+        assert api_resp.status_code == 200
+        payload = api_resp.json()
+        assert payload["status"] == "delivered"
+        assert payload["xbox_key"] is None
+        assert payload["delivered_in_chat"] is True
+        assert payload["message_en"] == "Your key was delivered directly in Digiseller Order Chat"
+        assert payload["message_ru"] == "Ваш ключ отправлен напрямую в чат заказа на Digiseller"
+        assert payload["digiseller_order_url"] == "https://digiseller.me/info/buy.asp?id_i=66112233"
+
+        html_resp = await client.get("/redeem?uniquecode=AAAABBBBCCCC9999")
+        assert html_resp.status_code == 200
+        body = html_resp.text
+        assert MANUAL_DELIVERED_IN_CHAT not in body
+        assert "Your key was delivered directly in Digiseller Order Chat" in body
+        assert "Ваш ключ отправлен напрямую в чат заказа на Digiseller" in body
+        assert "https://digiseller.me/info/buy.asp?id_i=66112233" in body
+        assert "btn-order-chat" in body
+        assert "btn-leave-feedback" in body
+        assert 'id="xbox-key-box" class="key-box hidden"' in body

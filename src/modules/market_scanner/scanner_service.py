@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from types import SimpleNamespace
 from typing import Any, Callable, Literal, Optional, Sequence
 
 import httpx
@@ -75,7 +76,11 @@ SCAN_LOCK_BUSY_MESSAGE = "⏳ فحص السوق قيد التشغيل حاليا
 CATALOG_REFRESHED_AT_KEY = "XBOX_CATALOG_REFRESHED_AT"
 LISTING_PAUSE_REASON_PREFIX = "LISTING_PAUSE_REASON:"
 LAST_REACTIVATION_CHECK_KEY = "LAST_REACTIVATION_CHECK"
-AUTO_REACTIVATE_REASONS = frozenset({"sale_expiring_soon", "sale_expired", "low_balance"})
+AUTO_REACTIVATE_REASONS = frozenset(
+    {"sale_expiring_soon", "sale_expired", "low_balance", "quota_exhausted"}
+)
+BULK_STATUS_PACE_THRESHOLD = 5
+BULK_STATUS_PACE_DELAY_SECONDS = 0.5
 REACTIVATION_CHECK_INTERVAL_MINUTES = 30
 REACTIVATION_MIN_RUNWAY_HOURS = 6
 REACTIVATION_MIN_NET_PROFIT_USD = Decimal("1.50")
@@ -384,6 +389,187 @@ def compute_effective_funding_rate(
     return max(Decimal(str(acc.funding_rate)) for acc in eligible)
 
 
+@dataclass(frozen=True)
+class AccountCoverageDiagnosis:
+    """Result of evaluating MS account coverage and the exact blocking cause."""
+
+    eligible_account: Optional[Any]
+    failure_reason: Optional[Literal["quota_exhausted", "low_balance"]]
+
+
+def accounts_with_rolled_over_24h_quota(
+    accounts: Sequence[MSAccount],
+    *,
+    now: Optional[datetime] = None,
+) -> list[Any]:
+    """
+    Build a read-only effective account view where rolled-over 24h windows
+    (``last_gift_at < now - 24h``) and ``cooldown_until`` vs ``now`` are
+    evaluated accurately without mutating SQLAlchemy ORM instances.
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    cutoff_24h = now_utc - timedelta(hours=24)
+    effective: list[Any] = []
+    for acc in accounts:
+        last_gift = _ensure_utc(getattr(acc, "last_gift_at", None))
+        cd = _ensure_utc(getattr(acc, "cooldown_until", None))
+        rolled_24h = (
+            last_gift is not None
+            and last_gift < cutoff_24h
+            and int(getattr(acc, "gifts_sent_24h", 0)) > 0
+        )
+        cd_expired = cd is not None and cd <= now_utc
+        cd_active = cd is not None and cd > now_utc
+        if rolled_24h or cd_expired or cd_active:
+            effective.append(
+                SimpleNamespace(
+                    id=getattr(acc, "id", None),
+                    status=acc.status,
+                    cooldown_until=(
+                        None
+                        if cd_expired
+                        else (
+                            datetime.now(tz=timezone.utc) + timedelta(days=3650)
+                            if cd_active
+                            else acc.cooldown_until
+                        )
+                    ),
+                    balance_usd=acc.balance_usd,
+                    gifts_sent_24h=0 if rolled_24h else acc.gifts_sent_24h,
+                    gifts_sent_14d=acc.gifts_sent_14d,
+                    funding_rate=acc.funding_rate,
+                )
+            )
+        else:
+            effective.append(acc)
+    return effective
+
+
+def diagnose_account_coverage(
+    accounts: Sequence[Any],
+    required_amount_usd: Decimal,
+    *,
+    now: Optional[datetime] = None,
+    max_gifts_24h: Optional[int] = None,
+    max_gifts_14d: Optional[int] = None,
+    max_balance_usd: Optional[float] = None,
+) -> AccountCoverageDiagnosis:
+    """
+    Determine whether an active MSAccount can fulfill ``required_amount_usd``.
+
+    When none is eligible, distinguishes:
+      - ``"quota_exhausted"``: at least one active account has sufficient
+        ``balance_usd >= required_amount_usd`` (<= ``max_balance_usd``),
+        but all such accounts are blocked by 24h/14d gift limits or cooldown.
+      - ``"low_balance"``: no active account can cover ``required_amount_usd``.
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    cap_24h = max_gifts_24h if max_gifts_24h is not None else settings.MAX_GIFTS_PER_ACCOUNT_24H
+    cap_14d = max_gifts_14d if max_gifts_14d is not None else settings.MAX_GIFTS_PER_ACCOUNT_14D
+    cap_balance = max_balance_usd if max_balance_usd is not None else settings.MAX_ACCOUNT_BALANCE_USD
+
+    eval_accounts = accounts_with_rolled_over_24h_quota(accounts, now=now_utc)
+    eligible = select_best_ms_account(
+        eval_accounts,
+        required_amount_usd=required_amount_usd,
+        max_gifts_24h=cap_24h,
+        max_gifts_14d=cap_14d,
+        max_balance_usd=cap_balance,
+    )
+    if eligible is not None:
+        return AccountCoverageDiagnosis(eligible_account=eligible, failure_reason=None)
+
+    for acc in eval_accounts:
+        if getattr(acc, "status", None) != MSAccountStatus.active.value:
+            continue
+        bal = Decimal(str(getattr(acc, "balance_usd", 0.0)))
+        if bal < required_amount_usd or float(bal) > cap_balance:
+            continue
+        cd = _ensure_utc(getattr(acc, "cooldown_until", None))
+        if (
+            int(getattr(acc, "gifts_sent_24h", 0)) >= cap_24h
+            or int(getattr(acc, "gifts_sent_14d", 0)) >= cap_14d
+            or (cd is not None and cd > now_utc)
+        ):
+            return AccountCoverageDiagnosis(
+                eligible_account=None,
+                failure_reason="quota_exhausted",
+            )
+
+    return AccountCoverageDiagnosis(
+        eligible_account=None,
+        failure_reason="low_balance",
+    )
+
+
+def format_quota_guard_alert(
+    paused_count: int,
+    accounts: Sequence[MSAccount],
+    *,
+    now: Optional[datetime] = None,
+    max_gifts_24h: Optional[int] = None,
+    max_gifts_14d: Optional[int] = None,
+    dry_run: bool = False,
+) -> str:
+    """Format one concise grouped Telegram alert for gift-quota / cooldown pauses."""
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    cap_24h = max_gifts_24h if max_gifts_24h is not None else settings.MAX_GIFTS_PER_ACCOUNT_24H
+    cap_14d = max_gifts_14d if max_gifts_14d is not None else settings.MAX_GIFTS_PER_ACCOUNT_14D
+
+    active_accounts = sorted(
+        (acc for acc in accounts if acc.status == MSAccountStatus.active.value),
+        key=lambda a: int(getattr(a, "id", 0) or 0),
+    )
+    acc_parts: list[str] = []
+    low_bal_ids: list[int] = []
+    for acc in active_accounts:
+        acc_id = int(getattr(acc, "id", 0) or 0)
+        cd = _ensure_utc(getattr(acc, "cooldown_until", None))
+        hit_24h = int(acc.gifts_sent_24h) >= cap_24h
+        hit_14d = int(acc.gifts_sent_14d) >= cap_14d
+        on_cd = cd is not None and cd > now_utc
+        if hit_24h or hit_14d or on_cd:
+            limits: list[str] = []
+            if hit_24h:
+                limits.append(f"24h/14d gift limit ({acc.gifts_sent_24h}/{cap_24h})")
+            elif hit_14d:
+                limits.append(f"14d gift limit ({acc.gifts_sent_14d}/{cap_14d})")
+            if on_cd and cd is not None:
+                limits.append(f"cooldown until {cd.strftime('%H:%M UTC')}")
+            acc_parts.append(
+                f"Account #{acc_id} has ${acc.balance_usd:.2f} but hit {' & '.join(limits)}"
+            )
+        else:
+            acc_parts.append(f"Account #{acc_id} has ${acc.balance_usd:.2f}")
+            low_bal_ids.append(acc_id)
+
+    accounts_summary = "; ".join(acc_parts) if acc_parts else "No active MS accounts available"
+    if low_bal_ids:
+        targets = ", ".join(f"#{aid}" for aid in low_bal_ids)
+        action_hint = f"Top up {targets} or wait for 24h window reset."
+    else:
+        action_hint = "Add/top up another account or wait for 24h window reset."
+
+    noun = "listing" if paused_count == 1 else "listings"
+    dry_tag = " [DRY_RUN]" if dry_run else ""
+    return (
+        f"⏸️ GIFT QUOTA GUARD{dry_tag}: Paused {paused_count} {noun} — "
+        f"{accounts_summary}. {action_hint}"
+    )
+
+
+async def pace_bulk_status_call(
+    index: int,
+    total: int,
+    *,
+    threshold: int = BULK_STATUS_PACE_THRESHOLD,
+    delay_seconds: float = BULK_STATUS_PACE_DELAY_SECONDS,
+) -> None:
+    """Add a short pacing delay between Digiseller status calls when batch size > 5."""
+    if total > threshold and index > 0 and not settings.DRY_RUN:
+        await asyncio.sleep(delay_seconds)
+
+
 def resolve_listing_cost_and_rate(
     listing: DigisellerListing,
     game: XboxGame,
@@ -678,7 +864,13 @@ def listing_pause_reason_key(digiseller_product_id: int) -> str:
 def normalize_auto_pause_reason(raw_reason: str) -> str:
     """Map alert reasons onto canonical LISTING_PAUSE_REASON values."""
     cleaned = (raw_reason or "").strip().lower()
-    if cleaned in ("sale_expiring_soon", "sale_expired", "low_balance", "negative_margin"):
+    if cleaned in (
+        "sale_expiring_soon",
+        "sale_expired",
+        "low_balance",
+        "quota_exhausted",
+        "negative_margin",
+    ):
         return cleaned
     if cleaned == "profit_below_minimum":
         return "negative_margin"
@@ -750,14 +942,14 @@ async def check_and_reactivate_paused_listings(
 ) -> dict[str, Any]:
     """
     Re-evaluate inactive ``on_demand`` listings paused automatically for
-    ``sale_expiring_soon``, ``sale_expired``, or ``low_balance`` (rate-limited
-    to once every 30 minutes via ``SystemSetting('LAST_REACTIVATION_CHECK')``).
+    ``sale_expiring_soon``, ``sale_expired``, ``low_balance``, or ``quota_exhausted``
+    (rate-limited to once every 30 minutes via ``SystemSetting('LAST_REACTIVATION_CHECK')``).
 
     Reactivates a listing ONLY when ALL 3 safety gates pass:
       1. Sale Runway Gate: either not on a temporary sale (``is_on_sale=False``)
          OR ``sale_end_at`` is strictly > 6 hours in the future.
       2. Account Coverage Gate: at least one active eligible ``MSAccount`` covers
-         the live Xbox US price via ``select_best_ms_account``.
+         the live Xbox US price via ``diagnose_account_coverage``.
       3. Profitability Gate: current listing price >= breakeven AND yields
          ``net_profit >= $1.50`` via locked ``src/core/pricing.py``.
     """
@@ -838,9 +1030,11 @@ async def check_and_reactivate_paused_listings(
             select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
         )
     ).all()
+    effective_accounts = accounts_with_rolled_over_24h_quota(accounts, now=now_utc)
 
     target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
     runway_cutoff = now_utc + timedelta(hours=REACTIVATION_MIN_RUNWAY_HOURS)
+    eligible_to_activate: list[tuple[DigisellerListing, Optional[SystemSetting], int, XboxGameData, Optional[datetime], Decimal, Decimal]] = []
 
     for listing, game in on_demand_rows:
         digi_pid = int(listing.digiseller_product_id)
@@ -915,20 +1109,23 @@ async def check_and_reactivate_paused_listings(
                 continue
 
         # Gate 2: Account Coverage Gate
-        eligible_acc = select_best_ms_account(
-            accounts,
-            required_amount_usd=live_cost,
+        coverage = diagnose_account_coverage(
+            effective_accounts,
+            live_cost,
+            now=now_utc,
             max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
             max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
             max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
         )
-        if eligible_acc is None:
-            result["skipped_reasons"][digi_pid] = "no_account_coverage"
+        if coverage.eligible_account is None:
+            result["skipped_reasons"][digi_pid] = (
+                coverage.failure_reason or "no_account_coverage"
+            )
             continue
 
         # Gate 3: Profitability Gate via locked src/core/pricing.py
         eff_rate = compute_effective_funding_rate(
-            accounts,
+            effective_accounts,
             live_cost,
             now=now_utc,
             default_rate=default_rate,
@@ -952,7 +1149,22 @@ async def check_and_reactivate_paused_listings(
             )
             continue
 
-        # All 3 safety gates passed -> re-enable listing on Digiseller & DB
+        eligible_to_activate.append(
+            (listing, reason_row, digi_pid, live_game, sale_end_utc, live_cost, net_profit)
+        )
+
+    # All 3 safety gates passed -> re-enable eligible listings with queue-safe pacing
+    total_to_activate = len(eligible_to_activate)
+    for idx, (
+        listing,
+        reason_row,
+        digi_pid,
+        live_game,
+        sale_end_utc,
+        live_cost,
+        net_profit,
+    ) in enumerate(eligible_to_activate):
+        await pace_bulk_status_call(idx, total_to_activate)
         try:
             await digiseller_client.set_product_active(digi_pid, True)
         except Exception as exc:

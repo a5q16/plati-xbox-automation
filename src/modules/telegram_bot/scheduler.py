@@ -42,8 +42,12 @@ from src.modules.digiseller_client.client import (
 from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepriceRunResult, RepricerService
 from src.modules.market_scanner.scanner_service import (
+    LAST_REACTIVATION_CHECK_KEY,
     ScanResult,
     ScannerService,
+    diagnose_account_coverage,
+    format_quota_guard_alert,
+    pace_bulk_status_call,
     save_listing_pause_reason,
 )
 from src.modules.ms_gifter_worker.assisted_fulfillment import dispatch_assisted_order
@@ -514,7 +518,8 @@ class BotScheduler:
         now_utc = ensure_utc(now) or datetime.now(tz=timezone.utc)
         cutoff = now_utc - timedelta(hours=24)
 
-        uncovered: list[tuple[int, int, str, str, Decimal]] = []
+        uncovered: list[tuple[int, int, str, str, Decimal, str]] = []
+        accounts: list[MSAccount] = []
 
         async with self._session_factory() as session:
             reset_res = await session.execute(
@@ -527,9 +532,13 @@ class BotScheduler:
                 .values(gifts_sent_24h=0)
             )
             reset_count = int(reset_res.rowcount or 0)
+            if reset_count > 0:
+                last_react = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
+                if last_react is not None:
+                    await session.delete(last_react)
             await session.flush()
 
-            accounts = (await session.scalars(select(MSAccount))).all()
+            accounts = list((await session.scalars(select(MSAccount))).all())
             active_rows = (
                 await session.execute(
                     select(DigisellerListing, XboxGame)
@@ -557,14 +566,15 @@ class BotScheduler:
                 ):
                     continue
                 xbox_us_price = _resolve_xbox_price(game)
-                eligible = select_best_ms_account(
+                coverage = diagnose_account_coverage(
                     accounts,
-                    required_amount_usd=xbox_us_price,
+                    xbox_us_price,
+                    now=now_utc,
                     max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
                     max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
                     max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
                 )
-                if eligible is None:
+                if coverage.eligible_account is None:
                     uncovered.append(
                         (
                             listing.id,
@@ -572,33 +582,50 @@ class BotScheduler:
                             game.product_id,
                             game.title,
                             xbox_us_price,
+                            coverage.failure_reason or "low_balance",
                         )
                     )
 
         paused_pids: list[int] = []
+        quota_paused: list[tuple[int, str, str, Decimal]] = []
+        low_balance_paused: list[tuple[int, str, str, Decimal]] = []
         failed_pids: list[int] = []
         target_admin = self._target_admin_id()
 
         if uncovered:
+            total_uncovered = len(uncovered)
             async with resolve_digiseller_client(
                 self._digiseller_client, self._session_factory
             ) as client:
-                for listing_id, digi_pid, xbox_pid, title, xbox_us_price in uncovered:
+                for idx, (
+                    listing_id,
+                    digi_pid,
+                    xbox_pid,
+                    title,
+                    xbox_us_price,
+                    pause_reason,
+                ) in enumerate(uncovered):
+                    await pace_bulk_status_call(idx, total_uncovered)
                     try:
                         await client.set_product_active(digi_pid, False)
                     except Exception as exc:
                         logger.error(
-                            "Low-Balance Guard failed to pause Digiseller product_id={}: {}",
+                            "Coverage Guard ({}) failed to pause Digiseller product_id={}: {}",
+                            pause_reason,
                             digi_pid,
                             exc,
                         )
                         failed_pids.append(digi_pid)
                         if self._bot is not None and target_admin > 0:
+                            prefix = (
+                                "🚨 GIFT QUOTA GUARD ERROR"
+                                if pause_reason == "quota_exhausted"
+                                else "🚨 LOW-BALANCE GUARD ERROR"
+                            )
                             await send_telegram_text(
                                 self._bot,
                                 target_admin,
-                                f"🚨 LOW-BALANCE GUARD ERROR: Failed to pause listing #{digi_pid} "
-                                f"({title}): {exc}",
+                                f"{prefix}: Failed to pause listing #{digi_pid} ({title}): {exc}",
                             )
                         continue
 
@@ -613,43 +640,87 @@ class BotScheduler:
                             await save_listing_pause_reason(
                                 session,
                                 digi_pid,
-                                reason="low_balance",
+                                reason=pause_reason,
                                 xbox_product_id=xbox_pid,
                                 paused_at=now_utc,
                             )
 
                     paused_pids.append(digi_pid)
+                    item_info = (digi_pid, xbox_pid, title, xbox_us_price)
+                    if pause_reason == "quota_exhausted":
+                        quota_paused.append(item_info)
+                    else:
+                        low_balance_paused.append(item_info)
+
+            if self._bot is not None and target_admin > 0:
+                if quota_paused:
+                    quota_alert = format_quota_guard_alert(
+                        len(quota_paused),
+                        accounts,
+                        now=now_utc,
+                        max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+                        max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+                        dry_run=settings.DRY_RUN,
+                    )
+                    await send_telegram_text(self._bot, target_admin, quota_alert)
+
+                if len(low_balance_paused) == 1:
+                    digi_pid, xbox_pid, title, xbox_us_price = low_balance_paused[0]
                     mode_note = (
                         "\n• Mode: DRY_RUN=True (API pause simulated; DB marked inactive)"
                         if settings.DRY_RUN
                         else ""
                     )
-                    if self._bot is not None and target_admin > 0:
-                        await send_telegram_text(
-                            self._bot,
-                            target_admin,
-                            f"⚠️ LOW-BALANCE GUARD: Listing Paused | إيقاف عرض بسبب نقص الرصيد\n\n"
-                            f"• Game: {title} ({xbox_pid})\n"
-                            f"• Digiseller Product ID: {digi_pid}\n"
-                            f"• Required Xbox US Price: ${xbox_us_price:.2f}\n"
-                            f"• Highest Active Account Balance: ${max_active_balance:.2f}\n"
-                            f"• Reason: No eligible active MS account can cover ${xbox_us_price:.2f} "
-                            f"(balance/quota/cooldown/cap check).\n"
-                            f"👉 Top up an account or run /update_balance then /scan.{mode_note}",
-                        )
+                    await send_telegram_text(
+                        self._bot,
+                        target_admin,
+                        f"⚠️ LOW-BALANCE GUARD: Listing Paused | إيقاف عرض بسبب نقص الرصيد\n\n"
+                        f"• Game: {title} ({xbox_pid})\n"
+                        f"• Digiseller Product ID: {digi_pid}\n"
+                        f"• Required Xbox US Price: ${xbox_us_price:.2f}\n"
+                        f"• Highest Active Account Balance: ${max_active_balance:.2f}\n"
+                        f"• Reason: No active MS account has balance >= ${xbox_us_price:.2f}.\n"
+                        f"👉 Top up an account or run /update_balance then /unpause_all.{mode_note}",
+                    )
+                elif len(low_balance_paused) > 1:
+                    preview_lines = "\n".join(
+                        f"• #{pid} | {t} ({xid}) — ${price:.2f}"
+                        for pid, xid, t, price in low_balance_paused[:15]
+                    )
+                    extra_note = (
+                        f"\n• ... and {len(low_balance_paused) - 15} more"
+                        if len(low_balance_paused) > 15
+                        else ""
+                    )
+                    mode_note = (
+                        "\n• Mode: DRY_RUN=True (API pause simulated; DB marked inactive)"
+                        if settings.DRY_RUN
+                        else ""
+                    )
+                    await send_telegram_text(
+                        self._bot,
+                        target_admin,
+                        f"⚠️ LOW-BALANCE GUARD: Paused {len(low_balance_paused)} listings | إيقاف عروض بسبب نقص الرصيد\n\n"
+                        f"{preview_lines}{extra_note}\n\n"
+                        f"• Highest Active Account Balance: ${max_active_balance:.2f}\n"
+                        f"👉 Top up an account or run /update_balance then /unpause_all.{mode_note}",
+                    )
 
         logger.info(
             "Hourly maintenance complete: quotas_reset={}, active_checked={}, "
-            "low_balance_paused={}, pause_failed={}",
+            "quota_paused={}, low_balance_paused={}, pause_failed={}",
             reset_count,
             len(active_rows),
-            len(paused_pids),
+            len(quota_paused),
+            len(low_balance_paused),
             len(failed_pids),
         )
         return {
             "reset_count": reset_count,
             "checked_listings": len(active_rows),
             "paused_product_ids": paused_pids,
+            "quota_paused_product_ids": [item[0] for item in quota_paused],
+            "low_balance_paused_product_ids": [item[0] for item in low_balance_paused],
             "failed_product_ids": failed_pids,
         }
 

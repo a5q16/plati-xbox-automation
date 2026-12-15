@@ -307,21 +307,24 @@
       </div>
 
       <div id="status-area" class="{% if not uniquecode %}hidden{% endif %}">
-        <div id="status-banner" class="status-box status-processing">
+        <div id="status-banner" class="status-box {% if delivered_in_chat %}status-delivered{% else %}status-processing{% endif %}">
           <div class="spinner-row">
-            <div id="status-spinner" class="spinner"></div>
-            <span id="status-heading">Проверка оплаты и статуса заказа...</span>
+            <div id="status-spinner" class="spinner {% if delivered_in_chat %}hidden{% endif %}"></div>
+            <span id="status-heading">{% if delivered_in_chat %}Заказ выполнен! Ваш ключ Xbox готов / Order delivered!{% else %}Проверка оплаты и статуса заказа...{% endif %}</span>
           </div>
           <p id="status-message" class="small-note" style="margin-bottom:0;"></p>
         </div>
 
-        <div id="delivered-panel" class="status-box status-delivered hidden">
+        <div id="delivered-panel" class="status-box status-delivered {% if not delivered_in_chat %}hidden{% endif %}">
           <div><strong id="delivered-game-title"></strong></div>
-          <div class="key-box">
+          <div id="xbox-key-box" class="key-box {% if delivered_in_chat %}hidden{% endif %}">
             <code id="xbox-key-value" class="key-value"></code>
             <button id="btn-copy-xbox" class="btn btn-secondary" type="button" onclick="copyText('xbox-key-value', this)">
               Копировать / Copy
             </button>
+          </div>
+          <div id="manual-chat-delivered-note" class="status-box status-delivered {% if not delivered_in_chat %}hidden{% endif %}" style="margin: 14px 0;">
+            {% if delivered_in_chat %}💬 Ваш ключ отправлен напрямую в чат заказа на Digiseller / Your key was delivered directly in Digiseller Order Chat{% endif %}
           </div>
           <h3 id="guide-title" style="margin: 10px 0 4px; font-size: 1rem;">Инструкция по активации</h3>
           <ol id="guide-steps" class="guide-list"></ol>
@@ -344,7 +347,7 @@
       </div>
     </section>
 
-    <section id="feedback-card" class="card feedback-card hidden">
+    <section id="feedback-card" class="card feedback-card {% if not (delivered_in_chat and digiseller_order_url) %}hidden{% endif %}">
       <h2 id="feedback-title" style="margin: 0 0 8px; font-size: 1.18rem;">⭐ Оставить отзыв на Digiseller</h2>
       <p id="feedback-desc" class="subtitle" style="margin-bottom: 14px;">
         Спасибо за покупку! Перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв.
@@ -365,6 +368,7 @@
     const INITIAL_CODE = {{ uniquecode | tojson }};
     const INITIAL_INVOICE_ID = {{ (invoice_id or none) | tojson }};
     const INITIAL_ORDER_URL = {{ (digiseller_order_url or none) | tojson }};
+    const INITIAL_DELIVERED_IN_CHAT = {{ (delivered_in_chat | default(false)) | tojson }};
     let currentLang = "ru";
     let pollTimer = null;
     let lastPayload = null;
@@ -388,6 +392,7 @@
         ],
         copy: "Копировать",
         copied: "Скопировано!",
+        manualChatDeliveredMsg: "Ваш ключ отправлен напрямую в чат заказа на Digiseller",
         chatBtn: "💬 Открыть чат с продавцом (Digiseller)",
         chatNote: "Вы можете закрыть эту страницу — ваш ключ также будет автоматически отправлен прямо в чат заказа на Digiseller.",
         feedbackTitle: "⭐ Оставить отзыв на Digiseller",
@@ -411,6 +416,7 @@
         ],
         copy: "Copy",
         copied: "Copied!",
+        manualChatDeliveredMsg: "Your key was delivered directly in Digiseller Order Chat",
         chatBtn: "💬 Open Order Chat on Digiseller",
         chatNote: "You can safely close this page — your key is also sent directly to your Digiseller order chat.",
         feedbackTitle: "⭐ Leave Feedback on Digiseller",
@@ -444,6 +450,9 @@
         renderStatus(lastPayload);
       } else if (lastError) {
         renderError(lastError);
+      } else if (INITIAL_DELIVERED_IN_CHAT) {
+        document.getElementById("status-heading").textContent = t.deliveredTitle;
+        document.getElementById("manual-chat-delivered-note").textContent = `💬 ${t.manualChatDeliveredMsg}`;
       } else {
         document.getElementById("status-heading").textContent = t.checkingTitle;
       }
@@ -511,7 +520,21 @@
         document.getElementById("status-message").textContent = "";
 
         document.getElementById("delivered-game-title").textContent = data.game_title || "Xbox Digital Key (US)";
-        document.getElementById("xbox-key-value").textContent = data.xbox_key || "";
+        const isManualChat = Boolean(data.delivered_in_chat) || !data.xbox_key;
+        const keyBoxEl = document.getElementById("xbox-key-box");
+        const manualNoteEl = document.getElementById("manual-chat-delivered-note");
+        if (isManualChat) {
+          keyBoxEl.classList.add("hidden");
+          document.getElementById("xbox-key-value").textContent = "";
+          manualNoteEl.textContent = currentLang === "ru"
+            ? `💬 ${data.message_ru || t.manualChatDeliveredMsg}`
+            : `💬 ${data.message_en || t.manualChatDeliveredMsg}`;
+          manualNoteEl.classList.remove("hidden");
+        } else {
+          manualNoteEl.classList.add("hidden");
+          document.getElementById("xbox-key-value").textContent = data.xbox_key || "";
+          keyBoxEl.classList.remove("hidden");
+        }
         deliveredPanel.classList.remove("hidden");
         if (orderUrl) {
           feedbackCard.classList.remove("hidden");
