@@ -57,7 +57,10 @@ from src.core.exceptions import (
     OrderNotFoundError,
     PanicStopError,
 )
-from src.core.pricing import select_best_ms_account
+from src.modules.ms_gifter_worker.account_selector import (
+    is_account_over_soft_quota,
+    select_eligible_ms_account,
+)
 from src.db.models import (
     DigisellerListing,
     InventoryLot,
@@ -309,6 +312,14 @@ def build_fulfillment_keyboard(
             )
         ]
     )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="👨👩👧 إرسال عرض Family للعميل",
+                callback_data=f"send_family_offer:{order_id}",
+            )
+        ]
+    )
 
     if auth_type is not None:
         show_oauth = auth_type == "outlook_oauth2"
@@ -378,6 +389,20 @@ def format_fulfillment_card(
         )
     if is_direct_proxy_url(account.proxy_url):
         extra_account_lines.append("🌐 <b>Proxy:</b> Direct / Manual (بدون بروكسي)")
+    if is_account_over_soft_quota(account):
+        extra_account_lines.append(
+            f"⚠️ Soft Gift Quota Reached ({account.gifts_sent_24h}/{account.gifts_sent_14d}) — "
+            "Try normal Gift first; if MS blocks it, click the Family Delivery button below."
+        )
+    elif getattr(account, "cooldown_until", None) is not None:
+        cd = account.cooldown_until
+        if cd.tzinfo is None:
+            cd = cd.replace(tzinfo=timezone.utc)
+        if cd > datetime.now(tz=timezone.utc):
+            extra_account_lines.append(
+                f"⚠️ Soft Cooldown Active (until {cd.strftime('%H:%M UTC')}) — "
+                "Try normal Gift first; if MS blocks it, click the Family Delivery button below."
+            )
     extra_block = (
         ("\n" + "\n".join(extra_account_lines)) if extra_account_lines else ""
     )
@@ -434,6 +459,45 @@ def format_digiseller_delivery_message(
         "Введите 25-значный ключ и подтвердите — игра навсегда закрепится за вашим аккаунтом.\n\n"
         "⭐ Отзыв:\n"
         "Если всё прошло успешно, перейдите на страницу заказа и откройте вкладку «Отзыв», чтобы оставить честный отзыв — это очень помогает нашему магазину!"
+    )
+
+
+def format_family_delivery_offer_message(xbox_url: str) -> str:
+    """Build the separated EN/RU Microsoft Family delivery offer message."""
+    return (
+        "🇬🇧 ENGLISH VERSION\n"
+        "Hello! Thank you for your order.\n"
+        "We are experiencing a temporary Microsoft Store issue issuing 25-digit gift codes for this title, so we can deliver your game immediately via official Microsoft Family — 100% safe and directly onto your own personal Xbox account.\n\n"
+        "✅ Why this is completely safe:\n"
+        "• NO password or account access needed (we only need your email address).\n"
+        "• We pay using our own payment method — the game is added permanently to your personal Microsoft / Xbox library with a full, comprehensive guarantee against any error.\n"
+        "• We will send you the official Microsoft Order Number and remove your account from the family group right after activation.\n\n"
+        "📌 Quick Delivery Steps (please follow in exact order):\n"
+        "1. Reply here with your Microsoft / Xbox email address (email ONLY, never your password).\n"
+        "2. Accept the Microsoft Family invitation sent to your email and let us know in chat.\n"
+        '3. IMPORTANT: Please WAIT for our message saying "You can open the Xbox link" before opening the link below (so we can enable the purchase request setting first).\n'
+        f"4. Once we confirm, open this official Xbox link: {xbox_url}\n"
+        '   Sign in to your account → click "Buy" → click "Ask now".\n'
+        '   💡 Note: If clicking "Buy" asks you to enter a bank card instead of showing "Ask now", simply sign out of your account, open the Xbox link again in an Incognito / Private browser window, and sign back in — the "Ask now" button will appear.\n'
+        '5. Once you click "Ask now", we will approve your purchase request as the Family Organizer and pay with our own payment method immediately!\n'
+        "(Note: The purchase receipt stays in our order history, so we will send you the official Order Number here in chat.)\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🇷🇺 RUSSIAN VERSION\n"
+        "Здравствуйте! Спасибо за ваш заказ.\n"
+        "Сейчас со стороны серверов Microsoft наблюдаются временные проблемы с выпуском 25-значных подарочных кодов для этой игры, поэтому мы готовы выдать игру моментально через официальную функцию Microsoft Family — полностью безопасно и напрямую на ваш личный аккаунт Xbox.\n\n"
+        "✅ Почему это абсолютно безопасно:\n"
+        "• Пароль и доступ к вашему аккаунту НЕ требуются (нужна только почта).\n"
+        "• Мы оплачиваем покупку нашим собственным способом оплаты — игра навсегда добавляется в вашу личную библиотеку Microsoft / Xbox с полной и комплексной гарантией от любых ошибок.\n"
+        "• Мы отправим вам официальный номер заказа Microsoft и сразу удалим ваш аккаунт из семейной группы после получения игры.\n\n"
+        "📌 Инструкция по получению (строго по порядку):\n"
+        "1. Напишите в этот чат только email вашего аккаунта Microsoft / Xbox (без пароля).\n"
+        "2. Примите приглашение в Microsoft Family, которое придёт вам на почту, и сообщите нам в чат.\n"
+        "3. ВАЖНО: Пожалуйста, ДОЖДИТЕСЬ нашего сообщения «You can open the Xbox link» («Можете открывать ссылку Xbox») перед тем, как переходить по ссылке ниже (нам нужно сначала активировать запрос на покупку).\n"
+        f"4. После нашего подтверждения откройте официальную страницу игры: {xbox_url}\n"
+        "   Войдите в свой аккаунт → нажмите «Купить» (Buy) → нажмите «Запросить» (Ask now).\n"
+        "   💡 Важно: Если после нажатия «Купить» сайт просит ввести данные банковской карты вместо кнопки «Ask now», просто выйдите из аккаунта, откройте эту ссылку заново в окне Инкогнито (приватном режиме браузера) и снова войдите в свой аккаунт — кнопка «Ask now» сразу появится.\n"
+        "5. Как только вы нажмёте «Ask now», мы одобрим ваш запрос на покупку как организатор семьи и сразу оплатим игру нашим способом оплаты!\n"
+        "(Примечание: чек покупки отображается в нашей истории заказов, поэтому официальный номер заказа мы сразу продублируем вам в этом чате.)"
     )
 
 
@@ -618,7 +682,7 @@ async def dispatch_assisted_order(
     else:
         candidates = list(accounts)
 
-    best_account = select_best_ms_account(
+    best_account = select_eligible_ms_account(
         candidates,
         required_amount_usd=xbox_price,
         max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
@@ -722,7 +786,7 @@ async def switch_order_account(
     ).all()
     candidates = [acc for acc in accounts if acc.id != excluded_id]
 
-    next_account = select_best_ms_account(
+    next_account = select_eligible_ms_account(
         candidates,
         required_amount_usd=xbox_price,
         max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
@@ -731,7 +795,7 @@ async def switch_order_account(
     )
     if next_account is None:
         raise ValueError(
-            "No other eligible MS account available (balance/quota/status limits)."
+            "No other eligible MS account available (insufficient active account balance)."
         )
 
     decrypted_password = decrypt_account_password(next_account, key=encryption_key)
@@ -1200,6 +1264,66 @@ async def complete_manual_order_without_chat(
         target_chat_id,
         confirm_text,
         reply_markup=build_order_chat_keyboard(order.invoice_id),
+    )
+    return True
+
+
+async def send_family_delivery_offer(
+    session: AsyncSession,
+    order_id: int,
+    digiseller_client: Optional[DigisellerClient],
+    bot: Any,
+    *,
+    chat_id: Optional[int] = None,
+) -> bool:
+    """
+    Send the separated EN/RU Microsoft Family delivery offer directly to the
+    buyer's Digiseller order chat and confirm to the admin on Telegram.
+    """
+    order = await session.get(Order, order_id)
+    if order is None:
+        raise OrderNotFoundError(f"Order #{order_id} not found.")
+    if order.status in (OrderStatus.delivered.value, OrderStatus.refunded.value):
+        raise OrderAlreadyProcessedError(
+            f"Order #{order_id} is already '{order.status}' and cannot receive a Family offer."
+        )
+    if await is_panic_stopped(session):
+        raise PanicStopError("PANIC_STOP is active; Family delivery offer blocked.")
+
+    game = await session.get(XboxGame, order.xbox_product_id)
+    product_id = game.product_id if game is not None else order.xbox_product_id
+    game_title = game.title if game is not None else None
+    xbox_url = build_xbox_store_url(product_id, game_title=game_title)
+    offer_message = format_family_delivery_offer_message(xbox_url)
+
+    invoice_id = getattr(order, "digiseller_invoice_id", None) or order.invoice_id
+    if digiseller_client is not None:
+        await digiseller_client.reply_to_chat(invoice_id, offer_message)
+    else:
+        from src.db.session import get_session
+
+        async with resolve_digiseller_client(None, get_session) as managed_client:
+            await managed_client.reply_to_chat(invoice_id, offer_message)
+
+    target_chat_id = chat_id if chat_id is not None else settings.TELEGRAM_ADMIN_ID
+    dry_note = "\n• Mode: DRY_RUN=True (simulated)" if settings.DRY_RUN else ""
+    confirm_text = (
+        f"✅ Family Delivery offer sent to buyer in Digiseller Chat for Order #{order.id}. "
+        f'Remember to tell the buyer "You can open the Xbox link" after enabling Ask-to-buy, '
+        f"then click [✅ تم التسليم يدوياً] once approved."
+        f"{dry_note}"
+    )
+    await _send_html_message(
+        bot,
+        target_chat_id,
+        confirm_text,
+        reply_markup=build_order_chat_keyboard(invoice_id),
+    )
+    logger.info(
+        "Sent Microsoft Family delivery offer for Order #{} (invoice={}, DRY_RUN={}).",
+        order.id,
+        invoice_id,
+        settings.DRY_RUN,
     )
     return True
 

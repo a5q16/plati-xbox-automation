@@ -1914,3 +1914,255 @@ async def test_unpause_all_command_evaluates_paces_and_summarizes(
                 select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
             )
             assert row is not None and row.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_unpause_all_reactivates_quota_exhausted_when_account_over_soft_cap(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Active MSAccount #1 ($98.07) with gifts_24h=4 (over soft cap 3) MUST still allow
+    /unpause_all to reactivate listings previously paused with 'quota_exhausted'.
+    """
+    from src.modules.market_scanner.scanner_service import (
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.70)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                id=1,
+                email="overquota98@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://overquota98@outlook.com",
+                balance_usd=98.07,
+                funding_rate=0.70,
+                gifts_sent_24h=4,
+                gifts_sent_14d=7,
+                last_gift_at=datetime.now(tz=timezone.utc) - timedelta(hours=1),
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NQUOTAUNP01",
+                    title="Quota Paused Game 1",
+                    edition="Standard",
+                    us_list_price_usd=49.99,
+                    us_sale_price_usd=29.99,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NQUOTAUNP02",
+                    title="Quota Paused Game 2",
+                    edition="Deluxe",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=45.00,
+                    is_on_sale=True,
+                ),
+                XboxGame(
+                    product_id="9NLOWBALUN03",
+                    title="Still Too Expensive",
+                    edition="Standard",
+                    us_list_price_usd=120.00,
+                    is_on_sale=False,
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=830001,
+                    xbox_product_id="9NQUOTAUNP01",
+                    current_price_usd=35.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=830002,
+                    xbox_product_id="9NQUOTAUNP02",
+                    current_price_usd=52.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=830003,
+                    xbox_product_id="9NLOWBALUN03",
+                    current_price_usd=140.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await save_listing_pause_reason(
+            session, 830001, reason="quota_exhausted", xbox_product_id="9NQUOTAUNP01"
+        )
+        await save_listing_pause_reason(
+            session, 830002, reason="quota_exhausted", xbox_product_id="9NQUOTAUNP02"
+        )
+        await save_listing_pause_reason(
+            session, 830003, reason="low_balance", xbox_product_id="9NLOWBALUN03"
+        )
+        await session.commit()
+
+    live_map = {
+        "9NQUOTAUNP01": XboxGameData(
+            product_id="9NQUOTAUNP01",
+            title="Quota Paused Game 1",
+            edition="Standard",
+            us_list_price_usd=Decimal("49.99"),
+            us_sale_price_usd=Decimal("29.99"),
+            is_on_sale=True,
+            sale_end_at=datetime.now(tz=timezone.utc) + timedelta(days=3),
+            is_giftable=True,
+        ),
+        "9NQUOTAUNP02": XboxGameData(
+            product_id="9NQUOTAUNP02",
+            title="Quota Paused Game 2",
+            edition="Deluxe",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("45.00"),
+            is_on_sale=True,
+            sale_end_at=datetime.now(tz=timezone.utc) + timedelta(days=3),
+            is_giftable=True,
+        ),
+        "9NLOWBALUN03": XboxGameData(
+            product_id="9NLOWBALUN03",
+            title="Still Too Expensive",
+            edition="Standard",
+            us_list_price_usd=Decimal("120.00"),
+            is_on_sale=False,
+            is_giftable=True,
+        ),
+    }
+
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda p: live_map.get(p))
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+
+    bot, dp = build_test_app(db_setup, digiseller_client=mock_digi, xbox_catalog=mock_xbox)
+    await dp.feed_update(bot, make_message_update("/unpause_all", user_id=ADMIN_ID, update_id=311))  # type: ignore[arg-type]
+
+    reply = bot.sent_messages[-1]
+    assert "Reactivated: 2 | Still paused: 1" in reply
+    assert "low_balance: 1" in reply
+    assert "quota_exhausted" not in reply
+    mock_digi.set_product_active.assert_any_await(830001, True)
+    mock_digi.set_product_active.assert_any_await(830002, True)
+
+    async with db_setup() as session:
+        for pid in (830001, 830002):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is True
+            assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+
+
+@pytest.mark.asyncio
+async def test_send_family_offer_callback_posts_en_ru_template_to_digiseller_chat(
+    db_setup, configured_settings, monkeypatch
+):
+    from src.core.crypto import encrypt
+    from src.modules.ms_gifter_worker.assisted_fulfillment import (
+        dispatch_assisted_order,
+        format_family_delivery_offer_message,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
+    fernet_key = configured_settings
+
+    async with db_setup() as session:
+        acc = MSAccount(
+            id=1,
+            email="familycb@outlook.com",
+            encrypted_password=encrypt("FamPass!1", fernet_key),
+            encrypted_totp_secret=encrypt(encode_manual_secret(), fernet_key),
+            proxy_url="direct://familycb@outlook.com",
+            balance_usd=98.07,
+            funding_rate=0.70,
+            gifts_sent_24h=4,
+            gifts_sent_14d=7,
+            last_gift_at=datetime.now(tz=timezone.utc) - timedelta(hours=1),
+            status=MSAccountStatus.active.value,
+        )
+        game = XboxGame(
+            product_id="9NFAMILYCB01",
+            title="Red Dead Redemption 2",
+            us_list_price_usd=59.99,
+            us_sale_price_usd=19.79,
+            is_on_sale=True,
+        )
+        session.add_all([acc, game])
+        await session.flush()
+
+        order = Order(
+            invoice_id="INV-FAM-CB-1",
+            unique_code="A1B2C3D4E5F60718",
+            digiseller_product_id=840001,
+            xbox_product_id="9NFAMILYCB01",
+            sell_price_usd=25.99,
+            status=OrderStatus.new.value,
+        )
+        session.add(order)
+        await session.flush()
+        order_id = order.id
+
+    mock_digi = MagicMock()
+    mock_digi.reply_to_chat = AsyncMock(return_value=None)
+    bot, dp = build_test_app(db_setup, digiseller_client=mock_digi)
+
+    async with db_setup() as session:
+        assigned_id = await dispatch_assisted_order(session, order_id, bot)
+        assert assigned_id == 1
+
+    card_text = bot.sent_messages[-1]
+    assert "⚠️ Soft Gift Quota Reached (4/7)" in card_text
+    card_markup = bot.calls[-1].reply_markup
+    assert card_markup is not None
+    assert any(
+        btn.text == "👨👩👧 إرسال عرض Family للعميل"
+        and btn.callback_data == f"send_family_offer:{order_id}"
+        for row in card_markup.inline_keyboard
+        for btn in row
+    )
+
+    # Non-admin user is blocked
+    await dp.feed_update(
+        bot,
+        make_callback_update(f"send_family_offer:{order_id}", user_id=NON_ADMIN_ID, update_id=400),  # type: ignore[arg-type]
+    )
+    mock_digi.reply_to_chat.assert_not_awaited()
+
+    # Admin clicks [👨👩👧 إرسال عرض Family للعميل]
+    await dp.feed_update(
+        bot,
+        make_callback_update(f"send_family_offer:{order_id}", user_id=ADMIN_ID, update_id=401),  # type: ignore[arg-type]
+    )
+
+    expected_url = "https://www.xbox.com/en-US/games/store/-/9NFAMILYCB01"
+    mock_digi.reply_to_chat.assert_awaited_once()
+    sent_inv, sent_msg = mock_digi.reply_to_chat.await_args.args
+    assert sent_inv == "INV-FAM-CB-1"
+    assert sent_msg == format_family_delivery_offer_message(expected_url)
+    assert '"You can open the Xbox link"' in sent_msg
+    assert "Incognito / Private browser window" in sent_msg
+    assert expected_url in sent_msg
+
+    admin_confirm = bot.sent_messages[-1]
+    assert f"Order #{order_id}." in admin_confirm
+    assert '"You can open the Xbox link"' in admin_confirm
+    assert "[✅ تم التسليم يدوياً]" in admin_confirm

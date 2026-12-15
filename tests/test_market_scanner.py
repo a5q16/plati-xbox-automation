@@ -5026,18 +5026,22 @@ def test_xbox_dlc_upgrade_demo_guard_preserves_full_game_bundles():
 
 
 @pytest.mark.asyncio
-async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, monkeypatch):
+async def test_soft_quota_never_pauses_listings_and_reactivates_legacy_quota_exhausted(
+    db, monkeypatch
+):
     """
     Verify:
-      1. When Account #1 has sufficient balance ($98.07) but hit 24h gift cap (4/3)
-         and Account #2 only has $5.00, diagnose_account_coverage returns
-         'quota_exhausted' (NOT 'low_balance').
-      2. BotScheduler.run_quota_reset_and_low_balance_guard pauses affected listings
-         with reason='quota_exhausted' and sends ONE single grouped GIFT QUOTA GUARD
-         Telegram alert (never N separate LOW-BALANCE GUARD spam messages).
-      3. check_and_reactivate_paused_listings automatically reactivates those
-         'quota_exhausted' listings as soon as the 24h window rolls over or
-         another account is topped up.
+      1. When Account #1 has sufficient balance ($98.07) and hit 24h soft cap (4/3)
+         (even with future cooldown_until) while Account #2 only has $5.00:
+         - diagnose_account_coverage returns Account #1 as eligible (failure_reason=None).
+         - compute_effective_funding_rate still resolves Account #1's rate (0.72),
+           and prefers under-quota funded accounts when one is available.
+         - Only prices exceeding $98.07 (e.g. $120.00) fail with 'low_balance'.
+      2. BotScheduler.run_quota_reset_and_low_balance_guard NEVER pauses listings for
+         'quota_exhausted' and only pauses listings exceeding active balances ($120.00).
+      3. check_and_reactivate_paused_listings immediately reactivates legacy listings
+         previously paused with LISTING_PAUSE_REASON='quota_exhausted' while Account #1
+         still has gifts_sent_24h=4.
     """
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, MagicMock
@@ -5047,11 +5051,12 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
         check_and_reactivate_paused_listings,
         diagnose_account_coverage,
         listing_pause_reason_key,
-        parse_listing_pause_reason,
+        save_listing_pause_reason,
     )
     from src.modules.telegram_bot.scheduler import BotScheduler
 
     monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
     monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
     monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
@@ -5076,10 +5081,11 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
             encrypted_totp_secret="enc",
             proxy_url="direct://richquota@outlook.com",
             balance_usd=98.07,
-            funding_rate=0.85,
+            funding_rate=0.72,
             gifts_sent_24h=4,
-            gifts_sent_14d=4,
+            gifts_sent_14d=7,
             last_gift_at=now - timedelta(hours=2),
+            cooldown_until=now + timedelta(hours=4),
             status=MSAccountStatus.active.value,
         )
         acc2 = MSAccount(
@@ -5099,7 +5105,7 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
             [
                 XboxGame(
                     product_id="9NQGAME00001",
-                    title="Quota Blocked Game 1",
+                    title="Soft Quota Eligible Game 1",
                     edition="Standard",
                     us_list_price_usd=49.99,
                     us_sale_price_usd=29.99,
@@ -5108,12 +5114,20 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
                 ),
                 XboxGame(
                     product_id="9NQGAME00002",
-                    title="Quota Blocked Game 2",
+                    title="Soft Quota Eligible Game 2",
                     edition="Deluxe",
                     us_list_price_usd=59.99,
                     us_sale_price_usd=35.00,
                     is_on_sale=True,
                     sale_end_at=now + timedelta(days=5),
+                ),
+                XboxGame(
+                    product_id="9NLOWBAL0003",
+                    title="Too Expensive Game 3",
+                    edition="Standard",
+                    us_list_price_usd=120.00,
+                    us_sale_price_usd=None,
+                    is_on_sale=False,
                 ),
             ]
         )
@@ -5134,14 +5148,41 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
                     is_active=True,
                     fulfillment_mode="on_demand",
                 ),
+                DigisellerListing(
+                    digiseller_product_id=810003,
+                    xbox_product_id="9NLOWBAL0003",
+                    current_price_usd=140.00,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
             ]
         )
 
     async with session_ctx() as session:
         accs = list((await session.scalars(select(MSAccount).order_by(MSAccount.id.asc()))).all())
-        diag_quota = diagnose_account_coverage(accs, Decimal("29.99"), now=now)
-        assert diag_quota.eligible_account is None
-        assert diag_quota.failure_reason == "quota_exhausted"
+        diag_soft = diagnose_account_coverage(accs, Decimal("29.99"), now=now)
+        assert diag_soft.eligible_account is not None
+        assert diag_soft.eligible_account.id == 1
+        assert diag_soft.failure_reason is None
+        assert compute_effective_funding_rate(accs, Decimal("29.99"), now=now) == Decimal("0.72")
+
+        # When an under-quota funded account exists alongside acc1, soft preference chooses it
+        acc_under = MSAccount(
+            id=3,
+            email="underquota@outlook.com",
+            encrypted_password="enc",
+            encrypted_totp_secret="enc",
+            proxy_url="direct://underquota@outlook.com",
+            balance_usd=50.00,
+            funding_rate=0.80,
+            gifts_sent_24h=1,
+            gifts_sent_14d=2,
+            status=MSAccountStatus.active.value,
+        )
+        diag_pref = diagnose_account_coverage([*accs, acc_under], Decimal("29.99"), now=now)
+        assert diag_pref.eligible_account is not None
+        assert diag_pref.eligible_account.id == 3
+        assert compute_effective_funding_rate([*accs, acc_under], Decimal("29.99"), now=now) == Decimal("0.80")
 
         diag_low = diagnose_account_coverage(accs, Decimal("120.00"), now=now)
         assert diag_low.eligible_account is None
@@ -5164,30 +5205,31 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
         admin_id=987654321,
     )
     summary = await sched.run_quota_reset_and_low_balance_guard(now=now)
-    assert summary["paused_product_ids"] == [810001, 810002]
-    assert summary["quota_paused_product_ids"] == [810001, 810002]
-    assert summary["low_balance_paused_product_ids"] == []
+    # 810001 and 810002 MUST NOT be paused for quota_exhausted; only 810003 ($120 > $98.07) pauses!
+    assert summary["paused_product_ids"] == [810003]
+    assert summary["quota_paused_product_ids"] == []
+    assert summary["low_balance_paused_product_ids"] == [810003]
     assert len(sent_texts) == 1
-    alert = sent_texts[0]
-    assert "GIFT QUOTA GUARD" in alert
-    assert "Paused 2 listings" in alert
-    assert "Account #1 has $98.07 but hit 24h/14d gift limit (4/3)" in alert
-    assert "Account #2 has $5.00" in alert
-    assert "LOW-BALANCE GUARD" not in alert
+    assert "LOW-BALANCE GUARD" in sent_texts[0]
+    assert "GIFT QUOTA GUARD" not in sent_texts[0]
 
+    # Seed legacy quota_exhausted pauses on 810001 & 810002 -> check_and_reactivate_paused_listings
+    # MUST reactivate both immediately even while Account #1 still has gifts_sent_24h=4!
     async with session_ctx() as session:
-        for pid in (810001, 810002):
-            row = await session.get(SystemSetting, listing_pause_reason_key(pid))
-            parsed = parse_listing_pause_reason(row.value if row else None)
-            assert parsed is not None
-            assert parsed["reason"] == "quota_exhausted"
+        for pid, xid in ((810001, "9NQGAME00001"), (810002, "9NQGAME00002")):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None
+            row.is_active = False
+            await save_listing_pause_reason(
+                session, pid, reason="quota_exhausted", xbox_product_id=xid, paused_at=now
+            )
 
-    # Once 24h window rolls over (25h after last_gift_at), check_and_reactivate_paused_listings
-    # automatically reactivates both 'quota_exhausted' listings!
     live_map = {
         "9NQGAME00001": XboxGameData(
             product_id="9NQGAME00001",
-            title="Quota Blocked Game 1",
+            title="Soft Quota Eligible Game 1",
             edition="Standard",
             us_list_price_usd=Decimal("49.99"),
             us_sale_price_usd=Decimal("29.99"),
@@ -5197,7 +5239,7 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
         ),
         "9NQGAME00002": XboxGameData(
             product_id="9NQGAME00002",
-            title="Quota Blocked Game 2",
+            title="Soft Quota Eligible Game 2",
             edition="Deluxe",
             us_list_price_usd=Decimal("59.99"),
             us_sale_price_usd=Decimal("35.00"),
@@ -5205,21 +5247,31 @@ async def test_quota_exhausted_guard_grouped_alert_and_auto_reactivation(db, mon
             sale_end_at=now + timedelta(days=5),
             is_giftable=True,
         ),
+        "9NLOWBAL0003": XboxGameData(
+            product_id="9NLOWBAL0003",
+            title="Too Expensive Game 3",
+            edition="Standard",
+            us_list_price_usd=Decimal("120.00"),
+            us_sale_price_usd=None,
+            is_on_sale=False,
+            is_giftable=True,
+        ),
     }
     mock_xbox = MagicMock()
     mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda p: live_map.get(p))
     mock_digi.set_product_active.reset_mock()
 
-    later = now + timedelta(hours=23)  # 25h after last_gift_at
     async with session_ctx() as session:
         react_summary = await check_and_reactivate_paused_listings(
             session,
             digiseller_client=mock_digi,
             xbox_client=mock_xbox,
             bot=mock_bot,
-            now=later,
+            now=now + timedelta(minutes=5),
+            force=True,
         )
     assert react_summary["reactivated_product_ids"] == [810001, 810002]
+    assert react_summary["skipped_reasons"].get(810003) == "low_balance"
     mock_digi.set_product_active.assert_any_await(810001, True)
     mock_digi.set_product_active.assert_any_await(810002, True)
 

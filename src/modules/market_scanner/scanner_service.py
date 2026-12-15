@@ -41,7 +41,10 @@ from src.core.config import settings
 from src.core.pricing import (
     calculate_min_sell_price,
     calculate_net_profit,
-    select_best_ms_account,
+)
+from src.modules.ms_gifter_worker.account_selector import (
+    partition_funded_accounts,
+    select_eligible_ms_account,
 )
 from src.core.schemas import (
     CompetitorListing,
@@ -350,28 +353,22 @@ def compute_effective_funding_rate(
     Determine the effective funding rate across active MSAccounts capable of
     covering ``required_amount_usd``.
 
-    Falls back to ``settings.default_funding_rate_decimal`` if no active account
-    satisfies balance and quota constraints.
+    Prefers active funded accounts currently below soft gift/cooldown limits,
+    falling back to all active funded accounts (``balance_usd >= required_amount_usd``)
+    when soft limits are reached, and to ``settings.default_funding_rate_decimal``
+    only if no active account covers ``required_amount_usd``.
     """
     now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
     fallback = default_rate if default_rate is not None else settings.default_funding_rate_decimal
-    cap_24h = max_gifts_24h if max_gifts_24h is not None else settings.MAX_GIFTS_PER_ACCOUNT_24H
-    cap_14d = max_gifts_14d if max_gifts_14d is not None else settings.MAX_GIFTS_PER_ACCOUNT_14D
-    cap_balance = max_balance_usd if max_balance_usd is not None else settings.MAX_ACCOUNT_BALANCE_USD
-
-    eligible: list[MSAccount] = []
-    for acc in accounts:
-        if acc.status != MSAccountStatus.active.value:
-            continue
-        cd = _ensure_utc(acc.cooldown_until)
-        if cd is not None and cd > now_utc:
-            continue
-        bal = Decimal(str(acc.balance_usd))
-        if bal < required_amount_usd or acc.balance_usd > cap_balance:
-            continue
-        if acc.gifts_sent_24h >= cap_24h or acc.gifts_sent_14d >= cap_14d:
-            continue
-        eligible.append(acc)
+    under_soft_quota, funded = partition_funded_accounts(
+        accounts,
+        required_amount_usd,
+        max_gifts_24h=max_gifts_24h,
+        max_gifts_14d=max_gifts_14d,
+        max_balance_usd=max_balance_usd,
+        now=now_utc,
+    )
+    eligible = under_soft_quota if under_soft_quota else funded
 
     if not eligible:
         return fallback
@@ -457,44 +454,25 @@ def diagnose_account_coverage(
     """
     Determine whether an active MSAccount can fulfill ``required_amount_usd``.
 
-    When none is eligible, distinguishes:
-      - ``"quota_exhausted"``: at least one active account has sufficient
-        ``balance_usd >= required_amount_usd`` (<= ``max_balance_usd``),
-        but all such accounts are blocked by 24h/14d gift limits or cooldown.
-      - ``"low_balance"``: no active account can cover ``required_amount_usd``.
+    Balance-only hard gate: any ``status == "active"`` account with
+    ``balance_usd >= required_amount_usd`` is eligible (gift quotas and
+    cooldown are soft preferences only — never hard blockers).
     """
     now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
     cap_24h = max_gifts_24h if max_gifts_24h is not None else settings.MAX_GIFTS_PER_ACCOUNT_24H
     cap_14d = max_gifts_14d if max_gifts_14d is not None else settings.MAX_GIFTS_PER_ACCOUNT_14D
     cap_balance = max_balance_usd if max_balance_usd is not None else settings.MAX_ACCOUNT_BALANCE_USD
 
-    eval_accounts = accounts_with_rolled_over_24h_quota(accounts, now=now_utc)
-    eligible = select_best_ms_account(
-        eval_accounts,
+    eligible = select_eligible_ms_account(
+        accounts,
         required_amount_usd=required_amount_usd,
         max_gifts_24h=cap_24h,
         max_gifts_14d=cap_14d,
         max_balance_usd=cap_balance,
+        now=now_utc,
     )
     if eligible is not None:
         return AccountCoverageDiagnosis(eligible_account=eligible, failure_reason=None)
-
-    for acc in eval_accounts:
-        if getattr(acc, "status", None) != MSAccountStatus.active.value:
-            continue
-        bal = Decimal(str(getattr(acc, "balance_usd", 0.0)))
-        if bal < required_amount_usd or float(bal) > cap_balance:
-            continue
-        cd = _ensure_utc(getattr(acc, "cooldown_until", None))
-        if (
-            int(getattr(acc, "gifts_sent_24h", 0)) >= cap_24h
-            or int(getattr(acc, "gifts_sent_14d", 0)) >= cap_14d
-            or (cd is not None and cd > now_utc)
-        ):
-            return AccountCoverageDiagnosis(
-                eligible_account=None,
-                failure_reason="quota_exhausted",
-            )
 
     return AccountCoverageDiagnosis(
         eligible_account=None,
@@ -1030,7 +1008,6 @@ async def check_and_reactivate_paused_listings(
             select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
         )
     ).all()
-    effective_accounts = accounts_with_rolled_over_24h_quota(accounts, now=now_utc)
 
     target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
     runway_cutoff = now_utc + timedelta(hours=REACTIVATION_MIN_RUNWAY_HOURS)
@@ -1110,7 +1087,7 @@ async def check_and_reactivate_paused_listings(
 
         # Gate 2: Account Coverage Gate
         coverage = diagnose_account_coverage(
-            effective_accounts,
+            accounts,
             live_cost,
             now=now_utc,
             max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
@@ -1125,7 +1102,7 @@ async def check_and_reactivate_paused_listings(
 
         # Gate 3: Profitability Gate via locked src/core/pricing.py
         eff_rate = compute_effective_funding_rate(
-            effective_accounts,
+            accounts,
             live_cost,
             now=now_utc,
             default_rate=default_rate,

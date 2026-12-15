@@ -24,7 +24,6 @@ from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
 from src.core.exceptions import DigisellerAPIError, DigisellerPaymentUnverifiedError
-from src.core.pricing import select_best_ms_account
 from src.db.models import (
     DigisellerListing,
     MSAccount,

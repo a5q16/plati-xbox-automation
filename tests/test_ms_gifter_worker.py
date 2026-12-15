@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from email.message import EmailMessage
 from typing import Any, AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock
@@ -55,6 +56,7 @@ from src.modules.ms_gifter_worker.account_parser import (
     parse_account_line,
     parse_bulk_accounts,
 )
+from src.modules.ms_gifter_worker.account_selector import select_eligible_ms_account
 from src.modules.ms_gifter_worker.assisted_fulfillment import (
     AUDIT_DELIVERIES_KEY,
     MANUAL_DELIVERED_IN_CHAT,
@@ -63,7 +65,9 @@ from src.modules.ms_gifter_worker.assisted_fulfillment import (
     complete_order_delivery,
     dispatch_assisted_order,
     format_digiseller_delivery_message,
+    format_family_delivery_offer_message,
     poll_and_deliver_xbox_code,
+    send_family_delivery_offer,
 )
 from src.modules.ms_gifter_worker.outlook_oauth import (
     DRY_RUN_SECURITY_OTP,
@@ -710,10 +714,16 @@ async def test_dispatch_assisted_order_selection_and_card(
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
         f"manual_done:{order_id}",
+        f"send_family_offer:{order_id}",
         f"pull_code:{order_id}",
         f"get_otp:{acc2.id}",
         f"order_chat:{order.invoice_id}",
     ]
+    assert any(
+        btn.text == "👨👩👧 إرسال عرض Family للعميل"
+        and btn.callback_data == f"send_family_offer:{order_id}"
+        for btn in flat_buttons
+    )
     assert "اشترِ الهدية لإيميل نفس الحساب" in card
     assert "Order History" in card
 
@@ -1285,6 +1295,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
         f"manual_done:{order_id}",
+        f"send_family_offer:{order_id}",
         f"order_chat:{order.invoice_id}",
     ]
     assert all(not c.startswith("pull_code:") for c in cb_data)
@@ -1319,6 +1330,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
         f"manual_done:{order_id}",
+        f"send_family_offer:{order_id}",
         f"pull_code:{order_id}",
         f"get_otp:{oauth_acc.id}",
         f"order_chat:{order.invoice_id}",
@@ -1337,6 +1349,7 @@ async def test_manual_account_fulfillment_card_prioritizes_manual_entry_and_hand
         f"manual_code:{order_id}",
         f"switch_acc:{order_id}",
         f"manual_done:{order_id}",
+        f"send_family_offer:{order_id}",
         f"order_chat:{order.invoice_id}",
     ]
 
@@ -1818,3 +1831,211 @@ async def test_manual_done_callback_completes_accounting_without_sending_chat(
 
     digiseller.reply_to_chat.assert_not_awaited()
     digiseller.confirm_unique_code_delivery.assert_awaited_once()
+
+
+async def test_soft_quota_account_selection_fallback_and_fulfillment_card_hint(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_24H", 3)
+    monkeypatch.setattr(settings, "MAX_GIFTS_PER_ACCOUNT_14D", 8)
+    fernet_key = configured_settings
+    bot = RecordingBot()
+
+    async with db_setup() as session:
+        acc_rich_over = _make_manual_account(
+            acc_id=1,
+            email="acc1.rich@hotmail.com",
+            password="RichPass!1",
+            balance_usd=98.07,
+            fernet_key=fernet_key,
+        )
+        acc_rich_over.gifts_sent_24h = 4  # over soft cap 3
+        acc_rich_over.gifts_sent_14d = 7
+        acc_rich_over.last_gift_at = datetime.now(tz=timezone.utc) - timedelta(hours=1)
+
+        acc_mid_over = _make_manual_account(
+            acc_id=2,
+            email="acc2.mid@hotmail.com",
+            password="MidPass!2",
+            balance_usd=60.00,
+            fernet_key=fernet_key,
+        )
+        acc_mid_over.gifts_sent_24h = 5
+        acc_mid_over.gifts_sent_14d = 6
+        acc_mid_over.last_gift_at = datetime.now(tz=timezone.utc) - timedelta(hours=1)
+
+        acc_under_quota = _make_manual_account(
+            acc_id=3,
+            email="acc3.under@hotmail.com",
+            password="UnderPass!3",
+            balance_usd=45.00,
+            fernet_key=fernet_key,
+        )
+        acc_under_quota.gifts_sent_24h = 1
+        acc_under_quota.gifts_sent_14d = 2
+
+        acc_disabled = _make_manual_account(
+            acc_id=4,
+            email="acc4.disabled@hotmail.com",
+            password="DisPass!4",
+            balance_usd=500.00,
+            fernet_key=fernet_key,
+        )
+        acc_disabled.status = MSAccountStatus.disabled.value
+
+        # 1. When under-quota funded account exists, prefer it over over-quota accounts
+        chosen_pref = select_eligible_ms_account(
+            [acc_rich_over, acc_mid_over, acc_under_quota, acc_disabled],
+            Decimal("29.99"),
+            max_gifts_24h=3,
+            max_gifts_14d=8,
+        )
+        assert chosen_pref is acc_under_quota
+
+        # 2. When all funded active accounts are over soft quota, fall back to highest-balance active account
+        chosen_fallback = select_eligible_ms_account(
+            [acc_mid_over, acc_rich_over, acc_disabled],
+            Decimal("29.99"),
+            max_gifts_24h=3,
+            max_gifts_14d=8,
+        )
+        assert chosen_fallback is acc_rich_over
+
+        # 3. Dispatch order with only over-quota acc_rich_over -> dispatches Card with soft hint + Family button
+        game = XboxGame(
+            product_id="9NFAMILYHINT",
+            title="Grand Theft Auto V",
+            us_list_price_usd=29.99,
+            is_on_sale=False,
+        )
+        session.add_all([acc_rich_over, game])
+        await session.flush()
+
+        order = Order(
+            invoice_id="INV-SOFT-QUOTA-1",
+            unique_code="UC-SOFT-QUOTA-1",
+            digiseller_product_id=777201,
+            xbox_product_id="9NFAMILYHINT",
+            sell_price_usd=39.99,
+            status=OrderStatus.new.value,
+        )
+        session.add(order)
+        await session.flush()
+        order_id = order.id
+
+        assigned_id = await dispatch_assisted_order(session, order_id, bot)
+        assert assigned_id == acc_rich_over.id
+
+    assert len(bot.sent_payloads) == 1
+    card_text = bot.sent_payloads[0]["text"]
+    assert (
+        "⚠️ Soft Gift Quota Reached (4/7) — "
+        "Try normal Gift first; if MS blocks it, click the Family Delivery button below."
+    ) in card_text
+
+    markup: InlineKeyboardMarkup = bot.sent_payloads[0]["reply_markup"]
+    flat_buttons = [btn for row in markup.inline_keyboard for btn in row]
+    assert any(
+        btn.text == "👨👩👧 إرسال عرض Family للعميل"
+        and btn.callback_data == f"send_family_offer:{order_id}"
+        for btn in flat_buttons
+    )
+
+
+async def test_send_family_delivery_offer_template_and_manual_fallback(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    from src.modules.digiseller_client.auth import DigisellerAuth
+    from src.modules.digiseller_client.client import DigisellerClient
+
+    bot = RecordingBot()
+    digiseller = MagicMock()
+    digiseller.reply_to_chat = AsyncMock(return_value=None)
+
+    async with db_setup() as session:
+        game_real = XboxGame(
+            product_id="9NFAMILY0001",
+            title="Cyberpunk 2077",
+            us_list_price_usd=59.99,
+            us_sale_price_usd=29.99,
+            is_on_sale=True,
+        )
+        game_manual = XboxGame(
+            product_id="MANUAL000001",
+            title="Manual Custom Title",
+            us_list_price_usd=25.00,
+            is_on_sale=False,
+        )
+        session.add_all([game_real, game_manual])
+        await session.flush()
+
+        o_real = Order(
+            invoice_id="INV-FAM-REAL-1",
+            unique_code="UC-FAM-REAL-1",
+            digiseller_product_id=777301,
+            xbox_product_id="9NFAMILY0001",
+            sell_price_usd=39.99,
+            status=OrderStatus.processing.value,
+        )
+        o_manual = Order(
+            invoice_id="INV-FAM-MAN-2",
+            unique_code="UC-FAM-MAN-2",
+            digiseller_product_id=777302,
+            xbox_product_id="MANUAL000001",
+            sell_price_usd=34.99,
+            status=OrderStatus.processing.value,
+        )
+        session.add_all([o_real, o_manual])
+        await session.flush()
+        o_real_id, o_manual_id = o_real.id, o_manual.id
+
+    expected_real_url = "https://www.xbox.com/en-US/games/store/-/9NFAMILY0001"
+    async with db_setup() as session:
+        ok1 = await send_family_delivery_offer(session, o_real_id, digiseller, bot)
+        assert ok1 is True
+
+    digiseller.reply_to_chat.assert_awaited_once()
+    sent_inv, sent_msg = digiseller.reply_to_chat.await_args.args
+    assert sent_inv == "INV-FAM-REAL-1"
+    assert sent_msg == format_family_delivery_offer_message(expected_real_url)
+    assert "🇬🇧 ENGLISH VERSION" in sent_msg
+    assert "━━━━━━━━━━━━━━━━━━━━" in sent_msg
+    assert "🇷🇺 RUSSIAN VERSION" in sent_msg
+    assert '"You can open the Xbox link"' in sent_msg
+    assert "Incognito / Private browser window" in sent_msg
+    assert "Инкогнито (приватном режиме браузера)" in sent_msg
+    assert expected_real_url in sent_msg
+
+    confirm_text = bot.sent_messages[-1]
+    assert f"Order #{o_real_id}." in confirm_text
+    assert '"You can open the Xbox link"' in confirm_text
+    assert "[✅ تم التسليم يدوياً]" in confirm_text
+
+    # Manual placeholder game uses Xbox Store search fallback URL
+    digiseller.reply_to_chat.reset_mock()
+    async with db_setup() as session:
+        ok2 = await send_family_delivery_offer(session, o_manual_id, digiseller, bot)
+        assert ok2 is True
+    sent_inv2, sent_msg2 = digiseller.reply_to_chat.await_args.args
+    assert sent_inv2 == "INV-FAM-MAN-2"
+    assert "https://www.xbox.com/en-US/games/search?q=Manual%20Custom%20Title" in sent_msg2
+
+    # Real DigisellerClient respects DRY_RUN=True (zero outbound HTTP requests)
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        return httpx.Response(200, json={"retval": 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        real_client = DigisellerClient(
+            DigisellerAuth(12345, "secret-key"),
+            http,
+        )
+        async with db_setup() as session:
+            assert (
+                await send_family_delivery_offer(session, o_real_id, real_client, bot)
+                is True
+            )
+    assert http_calls == []

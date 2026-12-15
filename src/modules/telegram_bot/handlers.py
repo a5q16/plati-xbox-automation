@@ -44,11 +44,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
 from src.core.crypto import encrypt, get_encryption_key
-from src.core.exceptions import OrderAlreadyProcessedError, OrderNotFoundError
+from src.core.exceptions import OrderAlreadyProcessedError, OrderNotFoundError, PanicStopError
 from src.core.pricing import (
     calculate_min_sell_price,
     calculate_net_profit,
-    select_best_ms_account,
 )
 from src.core.schemas import CompetitorListing, XboxGameData
 from src.db.models import (
@@ -107,6 +106,7 @@ from src.modules.market_scanner.scanner_service import (
 )
 from src.modules.ms_gifter_worker.assisted_fulfillment import (
     complete_manual_order_without_chat,
+    send_family_delivery_offer,
 )
 from src.modules.market_scanner.xbox_catalog import (
     XboxCatalogClient,
@@ -5586,16 +5586,11 @@ async def _evaluate_listing_for_unpause(
             )
             if coverage.eligible_account is None:
                 cause = coverage.failure_reason or "low_balance"
-                cause_hint = (
-                    "24h/14d gift limit or cooldown reached"
-                    if cause == "quota_exhausted"
-                    else "check balance / 24h & 14d gift quotas"
-                )
                 return (
                     False,
                     cause,
                     f"❌ Cannot unpause #{digi_pid} ({game.title}): no active eligible MS account can cover "
-                    f"live Xbox US cost ${xbox_cost:.2f} ({cause_hint}).",
+                    f"live Xbox US cost ${xbox_cost:.2f} (check active account balances).",
                     None,
                 )
 
@@ -6512,6 +6507,53 @@ async def cb_manual_done(
         )
 
 
+async def cb_send_family_offer(
+    callback: CallbackQuery,
+    state: Optional[FSMContext] = None,
+    bot: Any = None,
+    session_factory: Optional[SessionFactory] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+) -> None:
+    """Handle [👨👩👧 إرسال عرض Family للعميل] (send_family_offer:{order_id})."""
+    bot_obj, target_msg, target_chat = _callback_context(callback, bot=bot)
+    raw = (
+        (callback.data or "").split(":", 1)[1].strip()
+        if callback.data and ":" in callback.data
+        else ""
+    )
+    if not raw.isdigit() or int(raw) <= 0:
+        await _answer_callback_safe(callback, bot_obj, "Invalid order ID.", show_alert=True)
+        return
+
+    order_id = int(raw)
+    if state is not None:
+        await state.clear()
+
+    sf = _resolve_session_factory(session_factory)
+    try:
+        async with sf() as session:
+            async with _resolve_digiseller_client(digiseller_client, sf) as client:
+                await send_family_delivery_offer(
+                    session,
+                    order_id,
+                    client,
+                    bot_obj,
+                    chat_id=target_chat,
+                )
+    except (OrderNotFoundError, OrderAlreadyProcessedError, PanicStopError, Exception) as exc:
+        logger.error("send_family_offer failed for Order #{}: {}", order_id, exc)
+        await _answer_callback_safe(callback, bot_obj, str(exc)[:180], show_alert=True)
+        await _send_wizard_message(
+            target_msg,
+            f"❌ Failed to send Family delivery offer for Order #{order_id}: {exc}",
+            bot=bot_obj,
+            chat_id=target_chat,
+        )
+        return
+
+    await _answer_callback_safe(callback, bot_obj, f"✅ Family offer sent (#{order_id})")
+
+
 async def cb_order_chat(
     callback: CallbackQuery,
     state: Optional[FSMContext] = None,
@@ -6762,6 +6804,9 @@ def build_admin_router(admin_id: Optional[int] = None) -> Router:
     router.callback_query.register(cb_autosync_review, F.data.startswith("autosync_review:"))
     router.callback_query.register(cb_order_chat, F.data.startswith("order_chat:"))
     router.callback_query.register(cb_manual_done, F.data.startswith("manual_done:"))
+    router.callback_query.register(
+        cb_send_family_offer, F.data.startswith("send_family_offer:")
+    )
     router.callback_query.register(cb_fix_categories_apply, F.data == "fix_categories_apply")
 
     return router
