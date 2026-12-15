@@ -4561,11 +4561,11 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
     Verify:
       1. Automatic pause persists LISTING_PAUSE_REASON:{pid} JSON.
       2. check_and_reactivate_paused_listings reactivates only when ALL 3 safety gates
-         pass (Runway > 6h, Account Coverage, Profit >= $1.50 & >= breakeven), clears
+         pass (Runway > 6h, Account Coverage, Tiered Profit & >= breakeven), clears
          the pause reason, sets listing active, and sends Telegram alert.
-      3. Listings failing runway (<=6h), balance coverage, margin (<$1.50), or having
+      3. Listings failing runway (<=6h), balance coverage, margin (<$1.25 for $20-$50), or having
          reason='negative_margin' / manual pause stay inactive.
-      4. LAST_REACTIVATION_CHECK enforces a 30-minute cooldown unless bypassed by expiry.
+      4. LAST_REACTIVATION_CHECK enforces a 10-minute idle cooldown unless bypassed.
     """
     from unittest.mock import AsyncMock, MagicMock
     from src.core.schemas import XboxGameData
@@ -4827,13 +4827,13 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
         assert (await _get_listing(6496215)).is_active is False
         assert await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY) is not None
 
-        # Step 3: Calling again within 30 minutes is rate-limited
+        # Step 3: Calling again within 10 minutes (when remaining_paused == 0) is rate-limited
         rate_limited = await check_and_reactivate_paused_listings(
             session,
             digiseller_client=mock_digi,
             xbox_client=mock_xbox,
             bot=mock_bot,
-            now=now + timedelta(minutes=15),
+            now=now + timedelta(minutes=10),
         )
         assert rate_limited["skipped_rate_limited"] is True
 
@@ -5282,4 +5282,507 @@ async def test_soft_quota_never_pauses_listings_and_reactivates_legacy_quota_exh
             )
             assert lst is not None and lst.is_active is True
             assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+
+
+@pytest.mark.asyncio
+async def test_auto_reactivation_commit_before_telegram_batch_cap_4_and_no_spam(
+    db, monkeypatch
+):
+    """
+    Verify serverless-safe zero-spam auto-reactivation:
+      1. LAST_REACTIVATION_CHECK is persisted and committed BEFORE external API calls.
+      2. Each cron invocation is capped at <= 4 paused listings (with 25s budget guard).
+      3. Each reactivated listing is committed immediately BEFORE Telegram notification.
+      4. ONE grouped summary message is sent at the end of the batch (never 1 per item).
+      5. Cooldown is 2 minutes while remaining_paused > 0, then 10 minutes once drained,
+         and already-committed listings are NEVER re-notified on subsequent ticks.
+      6. Live already-ON Digiseller products skip set_product_active writes.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.schemas import DigisellerProduct, XboxGameData
+    from src.db.models import MSAccountStatus
+    from src.modules.market_scanner import scanner_service as scanner_mod
+    from src.modules.market_scanner.scanner_service import (
+        LAST_REACTIVATION_CHECK_KEY,
+        check_and_reactivate_paused_listings,
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
+
+    now = datetime(2026, 12, 15, 12, 46, 0, tzinfo=timezone.utc)
+    pids = [6496506, 6512411, 6512416, 6512428, 6512430, 6512435]
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="batchcap@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://batchcap@outlook.com",
+                balance_usd=80.00,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        for idx, pid in enumerate(pids, start=1):
+            xid = f"9NBATCHCAP0{idx}"
+            session.add(
+                XboxGame(
+                    product_id=xid,
+                    title=f"Batch Game {idx}",
+                    edition="Standard",
+                    us_list_price_usd=29.99,
+                    us_sale_price_usd=15.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                )
+            )
+            session.add(
+                DigisellerListing(
+                    digiseller_product_id=pid,
+                    xbox_product_id=xid,
+                    current_price_usd=18.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                )
+            )
+            await save_listing_pause_reason(
+                session, pid, reason="sale_expired", xbox_product_id=xid, paused_at=now
+            )
+        await session.commit()
+
+    events: list[str] = []
+    live_xbox = {
+        f"9NBATCHCAP0{idx}": XboxGameData(
+            product_id=f"9NBATCHCAP0{idx}",
+            title=f"Batch Game {idx}",
+            edition="Standard",
+            us_list_price_usd=Decimal("29.99"),
+            us_sale_price_usd=Decimal("15.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=5),
+            is_giftable=True,
+        )
+        for idx in range(1, 7)
+    }
+
+    async def fake_fetch_xbox(xid: str) -> XboxGameData | None:
+        events.append(f"xbox:{xid}")
+        return live_xbox.get(xid)
+
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=fake_fetch_xbox)
+
+    # First listing (#6496506) is already manually ON on Digiseller -> skips set_product_active write!
+    async def fake_bulk_info(req_pids: list[int]) -> dict[int, DigisellerProduct]:
+        return {
+            6496506: DigisellerProduct(
+                product_id=6496506,
+                name="Batch Game 1",
+                price_usd=Decimal("18.00"),
+                category_id=20887,
+                is_active=True,
+            ),
+            6512411: DigisellerProduct(
+                product_id=6512411,
+                name="Batch Game 2",
+                price_usd=Decimal("18.00"),
+                category_id=20887,
+                is_active=False,
+            ),
+        }
+
+    mock_digi = MagicMock()
+    mock_digi.get_bulk_products_info = AsyncMock(side_effect=fake_bulk_info)
+    mock_digi.set_product_active = AsyncMock(
+        side_effect=lambda pid, active: events.append(f"digi_enable:{pid}")
+    )
+
+    sent_messages: list[str] = []
+
+    async def fake_send_message(chat_id: int, text: str, **_: Any) -> None:
+        events.append("telegram_send")
+        sent_messages.append(text)
+
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock(side_effect=fake_send_message)
+
+    async with db() as session:
+        orig_commit = session.commit
+
+        async def spied_commit() -> None:
+            events.append("db_commit")
+            await orig_commit()
+
+        monkeypatch.setattr(session, "commit", spied_commit)
+
+        # Batch 1 at 12:46: caps at 4 items
+        res1 = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now,
+        )
+
+    assert res1["checked_count"] == 4
+    assert res1["reactivated_product_ids"] == [6496506, 6512411, 6512416, 6512428]
+    assert res1["skipped_write_product_ids"] == [6496506]
+    assert res1["remaining_paused"] == 2
+
+    # First commit MUST precede any Xbox HTTP call, and ALL per-listing commits MUST precede Telegram!
+    first_xbox_idx = next(i for i, e in enumerate(events) if e.startswith("xbox:"))
+    first_commit_idx = events.index("db_commit")
+    tg_idx = events.index("telegram_send")
+    assert first_commit_idx < first_xbox_idx
+    assert all(i < tg_idx for i, e in enumerate(events) if e == "db_commit")
+    assert events.count("db_commit") >= 5  # 1 throttle commit + 4 per-listing commits
+
+    # Only ONE grouped summary message sent for Batch 1
+    assert len(sent_messages) == 1
+    for pid in (6496506, 6512411, 6512416, 6512428):
+        assert f"#{pid}" in sent_messages[0]
+    for pid in (6512430, 6512435):
+        assert f"#{pid}" not in sent_messages[0]
+
+    # set_product_active skipped 6496506 (already ON) and ran for the other 3
+    enabled_pids = [call.args[0] for call in mock_digi.set_product_active.await_args_list]
+    assert enabled_pids == [6512411, 6512416, 6512428]
+
+    # Verify fresh DB session immediately sees committed state + LAST_REACTIVATION_CHECK
+    async with db() as session:
+        assert await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY) is not None
+        for pid in (6496506, 6512411, 6512416, 6512428):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is True
+            assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+        for pid in (6512430, 6512435):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is False
+
+        # Tick at +1m (< 2m remaining_paused drain cooldown) -> rate limited
+        res_1m = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=1),
+        )
+        assert res_1m["skipped_rate_limited"] is True
+
+        # Batch 2 at +2m (12:48): drains remaining 2 items and NEVER re-notifies Batch 1
+        res2 = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=2),
+        )
+        assert res2["checked_count"] == 2
+        assert res2["reactivated_product_ids"] == [6512430, 6512435]
+        assert res2["remaining_paused"] == 0
+        assert len(sent_messages) == 2
+        assert "#6512430" in sent_messages[1] and "#6512435" in sent_messages[1]
+        for old_pid in (6496506, 6512411, 6512416, 6512428):
+            assert f"#{old_pid}" not in sent_messages[1]
+
+        # Tick at +4m (2m after Batch 2, remaining_paused == 0 -> 10m cooldown) -> rate limited!
+        res_4m = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=4),
+        )
+        assert res_4m["skipped_rate_limited"] is True
+
+    # Verify 25s wall-clock safety guard stops cleanly mid-batch without losing committed items
+    async with db() as session:
+        for pid, xid in ((6512430, "9NBATCHCAP05"), (6512435, "9NBATCHCAP06")):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None
+            row.is_active = False
+            await save_listing_pause_reason(
+                session, pid, reason="sale_expired", xbox_product_id=xid, paused_at=now
+            )
+        await session.commit()
+
+    mono_ticks = iter([100.0, 130.0])  # hits >25s on item 2
+    monkeypatch.setattr(scanner_mod, "_monotonic_now", lambda: next(mono_ticks, 130.0))
+
+    async with db() as session:
+        res_budget = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=20),
+            force=True,
+        )
+    assert res_budget["timed_out_budget"] is True
+    assert res_budget["reactivated_product_ids"] == [6512430]
+    assert res_budget["remaining_paused"] == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_reactivation_impulse_tier_and_stocked_low_balance_guard(
+    db, monkeypatch
+):
+    """
+    Verify:
+      1. Impulse games (< $20, net profit $1.00 >= $0.80) pass reactivation cleanly.
+      2. Mid-ticket ($20-$50 -> >= $1.25), AAA (>= $50 -> >= $2.50), and custom
+         LISTING_FLOOR:{pid} override (>= breakeven) are enforced accurately.
+      3. Low-Balance Guard strictly skips stocked listings (fulfillment_mode='stocked'
+         or stock_count > 0) even with $0.00 MS account balance.
+      4. check_and_reactivate_paused_listings automatically reactivates stocked
+         listings with stock > 0 and stale 'low_balance' pause flags while keeping
+         out-of-stock (qty == 0) stocked listings inactive.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.schemas import XboxGameData
+    from src.db.models import InventoryLot, MSAccountStatus
+    from src.modules.market_scanner.scanner_service import (
+        check_and_reactivate_paused_listings,
+        listing_floor_key,
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+    from src.modules.telegram_bot.scheduler import BotScheduler
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+    monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
+
+    now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with db() as session:
+        # Active MSAccount with $25.00 balance (0/3 gifts)
+        session.add(
+            MSAccount(
+                email="impulse@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://impulse@outlook.com",
+                balance_usd=25.00,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                # 1. Impulse <$20: Xbox $10.00 @ 0.85 = $8.50 cost; sell $10.00 * 0.95 = $9.50 -> profit $1.00 >= $0.80 -> PASS
+                XboxGame(
+                    product_id="9NIMPULSE01",
+                    title="Impulse Hit Game",
+                    edition="Standard",
+                    us_list_price_usd=19.99,
+                    us_sale_price_usd=10.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                ),
+                # 2. Impulse <$20 with LISTING_FLOOR override: cost $8.50, sell $9.40 -> net $0.43 >= breakeven ($8.95) -> PASS via custom floor
+                XboxGame(
+                    product_id="9NIMPFLOOR2",
+                    title="Impulse Floor Game",
+                    edition="Standard",
+                    us_list_price_usd=19.99,
+                    us_sale_price_usd=10.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                ),
+                # 3. Stocked active listing #6445070 (FC 27 Standard, 5 in stock) -> must NEVER pause for low_balance even if MS bal=0
+                XboxGame(
+                    product_id="9NFC27STOCK",
+                    title="EA SPORTS FC 27 Standard",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=None,
+                    is_on_sale=False,
+                ),
+                # 4. Stocked listing with 0 keys remaining -> stays paused
+                XboxGame(
+                    product_id="9NEMPTYSTK4",
+                    title="Empty Stocked Game",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=None,
+                    is_on_sale=False,
+                ),
+            ]
+        )
+        await session.flush()
+
+        lot_fc27 = InventoryLot(
+            xbox_product_id="9NFC27STOCK",
+            digiseller_product_id=6445070,
+            supplier_channel="manual_stock",
+            quantity_total=5,
+            quantity_remaining=5,
+            unit_cost_usd=27.65,
+            purchased_at=now,
+        )
+        lot_empty = InventoryLot(
+            xbox_product_id="9NEMPTYSTK4",
+            digiseller_product_id=6445071,
+            supplier_channel="manual_stock",
+            quantity_total=5,
+            quantity_remaining=0,
+            unit_cost_usd=27.65,
+            purchased_at=now,
+        )
+        session.add_all([lot_fc27, lot_empty])
+        await session.flush()
+
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=920001,
+                    xbox_product_id="9NIMPULSE01",
+                    current_price_usd=10.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=920002,
+                    xbox_product_id="9NIMPFLOOR2",
+                    current_price_usd=9.40,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                # Start active to verify Low-Balance Guard does NOT pause stocked #6445070
+                DigisellerListing(
+                    digiseller_product_id=6445070,
+                    xbox_product_id="9NFC27STOCK",
+                    current_price_usd=35.00,
+                    is_active=True,
+                    fulfillment_mode="stocked",
+                    cost_basis_usd=27.65,
+                    inventory_lot_id=lot_fc27.id,
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445071,
+                    xbox_product_id="9NEMPTYSTK4",
+                    current_price_usd=35.00,
+                    is_active=False,
+                    fulfillment_mode="stocked",
+                    cost_basis_usd=27.65,
+                    inventory_lot_id=lot_empty.id,
+                ),
+            ]
+        )
+        session.add(SystemSetting(key=listing_floor_key(920002), value="9.40"))
+        await save_listing_pause_reason(
+            session, 920001, reason="sale_expired", xbox_product_id="9NIMPULSE01", paused_at=now
+        )
+        await save_listing_pause_reason(
+            session, 920002, reason="sale_expired", xbox_product_id="9NIMPFLOOR2", paused_at=now
+        )
+        await save_listing_pause_reason(
+            session, 6445071, reason="low_balance", xbox_product_id="9NEMPTYSTK4", paused_at=now
+        )
+        await session.commit()
+
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+
+    # Low-Balance Guard MUST skip active stocked #6445070 (Xbox $69.99 > MS $25.00)
+    sched = BotScheduler(
+        mock_bot,
+        session_factory=db,
+        digiseller_client=mock_digi,
+        admin_id=987654321,
+    )
+    lb_summary = await sched.run_quota_reset_and_low_balance_guard(now=now)
+    assert lb_summary["paused_product_ids"] == []
+
+    # Now simulate #6445070 stuck paused with stale Reason: low_balance in DB
+    async with db() as session:
+        fc_row = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445070)
+        )
+        assert fc_row is not None
+        fc_row.is_active = False
+        await save_listing_pause_reason(
+            session, 6445070, reason="low_balance", xbox_product_id="9NFC27STOCK", paused_at=now
+        )
+        await session.commit()
+
+    live_xbox = {
+        "9NIMPULSE01": XboxGameData(
+            product_id="9NIMPULSE01",
+            title="Impulse Hit Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("19.99"),
+            us_sale_price_usd=Decimal("10.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=5),
+            is_giftable=True,
+        ),
+        "9NIMPFLOOR2": XboxGameData(
+            product_id="9NIMPFLOOR2",
+            title="Impulse Floor Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("19.99"),
+            us_sale_price_usd=Decimal("10.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=5),
+            is_giftable=True,
+        ),
+    }
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda xid: live_xbox.get(xid))
+
+    async with db() as session:
+        react_res = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now + timedelta(minutes=1),
+        )
+
+    assert react_res["reactivated_product_ids"] == [920001, 920002, 6445070]
+    assert react_res["skipped_reasons"].get(6445071) == "stocked_out_of_stock"
+
+    from types import SimpleNamespace
+    from src.modules.market_scanner.scanner_service import (
+        diagnose_account_coverage,
+        should_skip_low_balance_guard,
+    )
+
+    assert should_skip_low_balance_guard(SimpleNamespace(fulfillment_mode="stocked", stock_count=0)) is True
+    assert should_skip_low_balance_guard(SimpleNamespace(fulfillment_mode="on_demand", stock_count=5)) is True
+    assert should_skip_low_balance_guard(SimpleNamespace(fulfillment_mode="on_demand", stock_count=0)) is False
+    diag_stocked = diagnose_account_coverage(
+        [], Decimal("69.99"), listing=SimpleNamespace(fulfillment_mode="on_demand", stock_count=5)
+    )
+    assert diag_stocked.skipped_stocked is True
+    assert diag_stocked.failure_reason is None
+
+    async with db() as session:
+        for pid in (920001, 920002, 6445070):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is True
+            assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+        empty_row = await session.scalar(
+            select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445071)
+        )
+        assert empty_row is not None and empty_row.is_active is False
 

@@ -2166,3 +2166,256 @@ async def test_send_family_offer_callback_posts_en_ru_template_to_digiseller_cha
     assert f"Order #{order_id}." in admin_confirm
     assert '"You can open the Xbox link"' in admin_confirm
     assert "[✅ تم التسليم يدوياً]" in admin_confirm
+
+
+@pytest.mark.asyncio
+async def test_unpause_all_skips_live_on_digiseller_clears_stocked_and_enforces_35s_budget(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Verify /unpause_all:
+      1. Fetches live Digiseller product status ONCE via get_bulk_products_info (list2).
+      2. Skips set_product_active write calls for listings already ON on Digiseller while
+         committing is_active=True and deleting LISTING_PAUSE_REASON:{pid}.
+      3. Automatically clears stale 'low_balance' flags on stocked listings with stock > 0
+         (e.g. #6445070 FC 27 Standard) and clears Paused Listings in /listings.
+      4. Enforces 35-second wall-clock budget, committing completed items and reporting
+         'Reactivated: X | Remaining: Y — send /unpause_all once more to finish'.
+    """
+    from src.core.schemas import DigisellerProduct
+    from src.db.models import InventoryLot
+    from src.modules.market_scanner.scanner_service import (
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+    from src.modules.telegram_bot import handlers as handlers_mod
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    now = datetime.now(tz=timezone.utc)
+
+    async with db_setup() as session:
+        session.add(
+            MSAccount(
+                email="unpausefast@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://unpausefast@outlook.com",
+                balance_usd=30.00,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NLIVEON0001",
+                    title="Already Live On Digiseller",
+                    edition="Standard",
+                    us_list_price_usd=29.99,
+                    us_sale_price_usd=15.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=4),
+                ),
+                XboxGame(
+                    product_id="9NLIVEOFF002",
+                    title="Needs Enable On Digiseller",
+                    edition="Standard",
+                    us_list_price_usd=29.99,
+                    us_sale_price_usd=15.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=4),
+                ),
+                XboxGame(
+                    product_id="9NFC27STOCKH",
+                    title="EA SPORTS FC 27 Standard",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    is_on_sale=False,
+                ),
+            ]
+        )
+        await session.flush()
+
+        lot_fc = InventoryLot(
+            xbox_product_id="9NFC27STOCKH",
+            digiseller_product_id=6445070,
+            supplier_channel="manual_stock",
+            quantity_total=5,
+            quantity_remaining=5,
+            unit_cost_usd=27.65,
+            purchased_at=now,
+        )
+        session.add(lot_fc)
+        await session.flush()
+
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=840001,
+                    xbox_product_id="9NLIVEON0001",
+                    current_price_usd=18.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=840002,
+                    xbox_product_id="9NLIVEOFF002",
+                    current_price_usd=18.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445070,
+                    xbox_product_id="9NFC27STOCKH",
+                    current_price_usd=35.00,
+                    is_active=False,
+                    fulfillment_mode="stocked",
+                    cost_basis_usd=27.65,
+                    inventory_lot_id=lot_fc.id,
+                ),
+            ]
+        )
+        await save_listing_pause_reason(
+            session, 840001, reason="sale_expired", xbox_product_id="9NLIVEON0001"
+        )
+        await save_listing_pause_reason(
+            session, 840002, reason="sale_expired", xbox_product_id="9NLIVEOFF002"
+        )
+        await save_listing_pause_reason(
+            session, 6445070, reason="low_balance", xbox_product_id="9NFC27STOCKH"
+        )
+        await session.commit()
+
+    live_map = {
+        "9NLIVEON0001": XboxGameData(
+            product_id="9NLIVEON0001",
+            title="Already Live On Digiseller",
+            edition="Standard",
+            us_list_price_usd=Decimal("29.99"),
+            us_sale_price_usd=Decimal("15.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=4),
+            is_giftable=True,
+        ),
+        "9NLIVEOFF002": XboxGameData(
+            product_id="9NLIVEOFF002",
+            title="Needs Enable On Digiseller",
+            edition="Standard",
+            us_list_price_usd=Decimal("29.99"),
+            us_sale_price_usd=Decimal("15.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=4),
+            is_giftable=True,
+        ),
+    }
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(side_effect=lambda p: live_map.get(p))
+
+    mock_digi = MagicMock()
+    mock_digi.get_bulk_products_info = AsyncMock(
+        return_value={
+            840001: DigisellerProduct(
+                product_id=840001,
+                name="Already Live On Digiseller",
+                price_usd=Decimal("18.00"),
+                category_id=20887,
+                is_active=True,
+            ),
+            840002: DigisellerProduct(
+                product_id=840002,
+                name="Needs Enable On Digiseller",
+                price_usd=Decimal("18.00"),
+                category_id=20887,
+                is_active=False,
+            ),
+            6445070: DigisellerProduct(
+                product_id=6445070,
+                name="EA SPORTS FC 27 Standard",
+                price_usd=Decimal("35.00"),
+                category_id=20887,
+                is_active=False,
+            ),
+        }
+    )
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+
+    bot, dp = build_test_app(db_setup, digiseller_client=mock_digi, xbox_catalog=mock_xbox)
+    await dp.feed_update(bot, make_message_update("/unpause_all", user_id=ADMIN_ID, update_id=410))  # type: ignore[arg-type]
+
+    reply = bot.sent_messages[-1]
+    assert "Reactivated: 3 | Still paused: 0" in reply
+    assert "Already ON on Digiseller" in reply
+    # 1 batch list2 fetch; set_product_active skipped for 840001 and called ONLY for 840002 & 6445070
+    mock_digi.get_bulk_products_info.assert_awaited_once()
+    called_pids = [call.args[0] for call in mock_digi.set_product_active.await_args_list]
+    assert called_pids == [840002, 6445070]
+    assert 840001 not in called_pids
+
+    async with db_setup() as session:
+        for pid in (840001, 840002, 6445070):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is True
+            assert await session.get(SystemSetting, listing_pause_reason_key(pid)) is None
+
+    # /listings now shows Paused Listings cleared (paused: 0)
+    await dp.feed_update(bot, make_message_update("/listings", user_id=ADMIN_ID, update_id=411))  # type: ignore[arg-type]
+    listings_reply = bot.sent_messages[-1]
+    assert "paused: 0" in listings_reply
+    assert "Paused Listings" not in listings_reply
+
+    # Now verify 35-second wall-clock budget stops cleanly and commits partial progress
+    async with db_setup() as session:
+        for pid, xid in ((840001, "9NLIVEON0001"), (840002, "9NLIVEOFF002"), (6445070, "9NFC27STOCKH")):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None
+            row.is_active = False
+            await save_listing_pause_reason(session, pid, reason="low_balance", xbox_product_id=xid)
+        await session.commit()
+
+    orig_monotonic = handlers_mod._unpause_all_monotonic
+    mono_vals = iter([10.0, 12.0, 46.0])  # after 2 items, elapsed >= 35.0s!
+    monkeypatch.setattr(handlers_mod, "_unpause_all_monotonic", lambda: next(mono_vals, 46.0))
+    mock_digi.set_product_active.reset_mock()
+    mock_digi.get_bulk_products_info.reset_mock()
+
+    await dp.feed_update(bot, make_message_update("/unpause_all", user_id=ADMIN_ID, update_id=412))  # type: ignore[arg-type]
+    budget_reply = bot.sent_messages[-1]
+    assert "Reactivated: 2 | Remaining: 1 — send /unpause_all once more to finish" in budget_reply
+
+    async with db_setup() as session:
+        assert (
+            await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 840001)
+            )
+        ).is_active is True  # type: ignore[union-attr]
+        assert (
+            await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 840002)
+            )
+        ).is_active is True  # type: ignore[union-attr]
+        assert (
+            await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445070)
+            )
+        ).is_active is False  # type: ignore[union-attr]
+
+    # Finish remaining 1 on second /unpause_all
+    monkeypatch.setattr(handlers_mod, "_unpause_all_monotonic", orig_monotonic)
+
+    await dp.feed_update(bot, make_message_update("/unpause_all", user_id=ADMIN_ID, update_id=413))  # type: ignore[arg-type]
+    finish_reply = bot.sent_messages[-1]
+    assert "Reactivated: 1 | Still paused: 0" in finish_reply
+    async with db_setup() as session:
+        assert (
+            await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445070)
+            )
+        ).is_active is True  # type: ignore[union-attr]
+        assert await session.get(SystemSetting, listing_pause_reason_key(6445070)) is None

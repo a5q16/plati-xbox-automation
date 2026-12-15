@@ -54,8 +54,11 @@ from src.modules.market_scanner.plati_analyzer import (
     parse_product_data_payload,
 )
 from src.modules.market_scanner.scanner_service import (
+    LISTING_FLOOR_PREFIX,
     compute_effective_funding_rate,
     is_panic_stopped,
+    listing_floor_key,
+    parse_listing_floor,
     resolve_listing_cost_and_rate,
 )
 
@@ -63,7 +66,6 @@ _TWO_DP = Decimal("0.01")
 PLATI_COMP_CACHE_PREFIX = "PLATI_COMP_CACHE:"
 REPRICE_LAST_SIG_PREFIX = "REPRICE_LAST_SIG:"
 REPRICE_ANOMALY_SIG_PREFIX = "REPRICE_ANOMALY_SIG:"
-LISTING_FLOOR_PREFIX = "LISTING_FLOOR:"
 REPRICE_PAUSED_PREFIX = "REPRICE_PAUSED:"
 REPRICER_LIVE_MSG_ID_KEY = "REPRICER_LIVE_MSG_ID"
 AUDIT_REPRICER_OVERRIDES_KEY = "AUDIT_REPRICER_OVERRIDES"
@@ -237,11 +239,6 @@ def reprice_last_sig_key(digiseller_product_id: int) -> str:
     return f"{REPRICE_LAST_SIG_PREFIX}{int(digiseller_product_id)}"
 
 
-def listing_floor_key(digiseller_product_id: int) -> str:
-    """Return the SystemSetting key storing a per-listing custom hard floor USD price."""
-    return f"{LISTING_FLOOR_PREFIX}{int(digiseller_product_id)}"
-
-
 def reprice_paused_key(digiseller_product_id: int) -> str:
     """Return the SystemSetting key storing per-listing repricer pause state."""
     return f"{REPRICE_PAUSED_PREFIX}{int(digiseller_product_id)}"
@@ -250,22 +247,6 @@ def reprice_paused_key(digiseller_product_id: int) -> str:
 def is_reprice_paused_value(raw_value: Optional[str]) -> bool:
     """Return True if a stored ``REPRICE_PAUSED:{pid}`` flag pauses repricing."""
     return bool(raw_value and raw_value.strip().lower() in ("true", "1", "yes", "on"))
-
-
-def parse_listing_floor(raw_value: Optional[str]) -> Optional[Decimal]:
-    """Parse stored ``LISTING_FLOOR:{pid}`` value into a positive 2dp Decimal or None."""
-    if not raw_value or not isinstance(raw_value, str):
-        return None
-    cleaned = raw_value.strip().lstrip("$").replace(",", ".")
-    if not cleaned or cleaned.lower() in {"auto", "none", "off", "default"}:
-        return None
-    try:
-        dec = Decimal(cleaned)
-    except (InvalidOperation, ValueError):
-        return None
-    if not dec.is_finite() or dec <= Decimal("0.00"):
-        return None
-    return dec.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
 
 
 def plati_comp_cache_key(xbox_product_id: str) -> str:

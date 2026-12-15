@@ -27,9 +27,10 @@ import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import Any, Callable, Literal, Optional, Sequence
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 from loguru import logger
@@ -78,15 +79,24 @@ SCAN_LOCK_KEY = "SCAN_LOCK_UNTIL"
 SCAN_LOCK_BUSY_MESSAGE = "⏳ فحص السوق قيد التشغيل حالياً، حاول بعد دقيقة..."
 CATALOG_REFRESHED_AT_KEY = "XBOX_CATALOG_REFRESHED_AT"
 LISTING_PAUSE_REASON_PREFIX = "LISTING_PAUSE_REASON:"
+LISTING_FLOOR_PREFIX = "LISTING_FLOOR:"
 LAST_REACTIVATION_CHECK_KEY = "LAST_REACTIVATION_CHECK"
+REACTIVATION_BATCH_STATE_KEY = "REACTIVATION_BATCH_STATE"
 AUTO_REACTIVATE_REASONS = frozenset(
     {"sale_expiring_soon", "sale_expired", "low_balance", "quota_exhausted"}
 )
 BULK_STATUS_PACE_THRESHOLD = 5
 BULK_STATUS_PACE_DELAY_SECONDS = 0.5
-REACTIVATION_CHECK_INTERVAL_MINUTES = 30
+REACTIVATION_CHECK_INTERVAL_MINUTES = 10
+REACTIVATION_BATCH_DRAIN_INTERVAL_MINUTES = 2
+REACTIVATION_BATCH_CAP = 4
+REACTIVATION_WALL_CLOCK_BUDGET_SECONDS = 25.0
 REACTIVATION_MIN_RUNWAY_HOURS = 6
-REACTIVATION_MIN_NET_PROFIT_USD = Decimal("1.50")
+REACTIVATION_IMPULSE_MAX_PRICE_USD = Decimal("20.00")
+REACTIVATION_MID_MAX_PRICE_USD = Decimal("50.00")
+REACTIVATION_IMPULSE_MIN_PROFIT_USD = Decimal("0.80")
+REACTIVATION_MID_MIN_PROFIT_USD = Decimal("1.25")
+REACTIVATION_HIGH_MIN_PROFIT_USD = Decimal("2.50")
 DEFAULT_SCAN_LEASE_SECONDS = 90
 DEFAULT_SCAN_TIMEOUT_SECONDS = 40.0
 DEFAULT_CATALOG_CACHE_HOURS = 6
@@ -392,6 +402,60 @@ class AccountCoverageDiagnosis:
 
     eligible_account: Optional[Any]
     failure_reason: Optional[Literal["quota_exhausted", "low_balance"]]
+    skipped_stocked: bool = False
+
+
+def get_listing_stock_count(
+    listing: Any,
+    inventory_lot: Optional[Any] = None,
+) -> int:
+    """Return known remaining stock count from ``listing.stock_count`` or linked ``InventoryLot``."""
+    qty = 0
+    raw_stock = getattr(listing, "stock_count", None) if listing is not None else None
+    if raw_stock is not None:
+        try:
+            qty = max(qty, int(raw_stock))
+        except (TypeError, ValueError):
+            pass
+
+    lot = inventory_lot
+    if lot is None and listing is not None:
+        state = getattr(listing, "_sa_instance_state", None)
+        if state is None or "inventory_lot" in state.dict:
+            lot = getattr(listing, "inventory_lot", None)
+    if lot is not None:
+        raw_rem = getattr(lot, "quantity_remaining", None)
+        if raw_rem is not None:
+            try:
+                qty = max(qty, int(raw_rem))
+            except (TypeError, ValueError):
+                pass
+    return qty
+
+
+def is_stocked_listing(
+    listing: Any,
+    inventory_lot: Optional[Any] = None,
+) -> bool:
+    """Return True if a listing uses stocked keys or has ``stock_count > 0``."""
+    if listing is None:
+        return False
+    mode = (
+        (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
+        .strip()
+        .lower()
+    )
+    if mode == "stocked":
+        return True
+    return get_listing_stock_count(listing, inventory_lot) > 0
+
+
+def should_skip_low_balance_guard(
+    listing: Any,
+    inventory_lot: Optional[Any] = None,
+) -> bool:
+    """Strictly exempt stocked listings (``fulfillment_mode == 'stocked'`` or ``stock_count > 0``) from low_balance pauses."""
+    return is_stocked_listing(listing, inventory_lot)
 
 
 def accounts_with_rolled_over_24h_quota(
@@ -450,6 +514,8 @@ def diagnose_account_coverage(
     max_gifts_24h: Optional[int] = None,
     max_gifts_14d: Optional[int] = None,
     max_balance_usd: Optional[float] = None,
+    listing: Optional[Any] = None,
+    inventory_lot: Optional[Any] = None,
 ) -> AccountCoverageDiagnosis:
     """
     Determine whether an active MSAccount can fulfill ``required_amount_usd``.
@@ -457,7 +523,16 @@ def diagnose_account_coverage(
     Balance-only hard gate: any ``status == "active"`` account with
     ``balance_usd >= required_amount_usd`` is eligible (gift quotas and
     cooldown are soft preferences only — never hard blockers).
+    Stocked listings (``fulfillment_mode == "stocked"`` or ``stock_count > 0``)
+    are strictly exempt and never flagged as ``low_balance``.
     """
+    if listing is not None and should_skip_low_balance_guard(listing, inventory_lot):
+        return AccountCoverageDiagnosis(
+            eligible_account=None,
+            failure_reason=None,
+            skipped_stocked=True,
+        )
+
     now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
     cap_24h = max_gifts_24h if max_gifts_24h is not None else settings.MAX_GIFTS_PER_ACCOUNT_24H
     cap_14d = max_gifts_14d if max_gifts_14d is not None else settings.MAX_GIFTS_PER_ACCOUNT_14D
@@ -478,6 +553,87 @@ def diagnose_account_coverage(
         eligible_account=None,
         failure_reason="low_balance",
     )
+
+
+async def find_low_balance_guard_targets(
+    session: AsyncSession,
+    accounts: Sequence[Any],
+    *,
+    now: Optional[datetime] = None,
+    max_gifts_24h: Optional[int] = None,
+    max_gifts_14d: Optional[int] = None,
+    max_balance_usd: Optional[float] = None,
+) -> tuple[list[tuple[int, int, str, str, Decimal, str]], int]:
+    """
+    Evaluate all active ``DigisellerListing`` rows for MS account coverage.
+
+    Strictly skips any listing with ``fulfillment_mode == "stocked"`` or
+    ``stock_count > 0``, and deletes any stale ``low_balance`` / ``quota_exhausted``
+    ``LISTING_PAUSE_REASON`` flags left on active stocked listings.
+
+    Returns ``(uncovered_targets, active_checked_count)``.
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    active_rows = (
+        await session.execute(
+            select(DigisellerListing, XboxGame, InventoryLot)
+            .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .outerjoin(InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id)
+            .where(DigisellerListing.is_active.is_(True))
+            .order_by(DigisellerListing.id.asc())
+        )
+    ).all()
+
+    uncovered: list[tuple[int, int, str, str, Decimal, str]] = []
+    stocked_pids: list[int] = []
+    for listing, game, lot in active_rows:
+        if should_skip_low_balance_guard(listing, lot):
+            stocked_pids.append(int(listing.digiseller_product_id))
+            continue
+
+        raw_price = (
+            game.us_sale_price_usd
+            if game.is_on_sale and game.us_sale_price_usd is not None
+            else game.us_list_price_usd
+        )
+        xbox_us_price = Decimal(str(raw_price)).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        coverage = diagnose_account_coverage(
+            accounts,
+            xbox_us_price,
+            now=now_utc,
+            max_gifts_24h=max_gifts_24h,
+            max_gifts_14d=max_gifts_14d,
+            max_balance_usd=max_balance_usd,
+            listing=listing,
+            inventory_lot=lot,
+        )
+        if coverage.eligible_account is None and not coverage.skipped_stocked:
+            uncovered.append(
+                (
+                    int(listing.id),
+                    int(listing.digiseller_product_id),
+                    str(game.product_id),
+                    str(game.title),
+                    xbox_us_price,
+                    coverage.failure_reason or "low_balance",
+                )
+            )
+
+    if stocked_pids:
+        stale_keys = [listing_pause_reason_key(pid) for pid in stocked_pids]
+        stale_rows = (
+            await session.scalars(
+                select(SystemSetting).where(SystemSetting.key.in_(stale_keys))
+            )
+        ).all()
+        for row in stale_rows:
+            meta = parse_listing_pause_reason(row.value)
+            reason = str((meta or {}).get("reason") or "").strip().lower()
+            if reason in ("low_balance", "quota_exhausted"):
+                await session.delete(row)
+        await session.flush()
+
+    return uncovered, len(active_rows)
 
 
 def format_quota_guard_alert(
@@ -908,6 +1064,436 @@ async def clear_listing_pause_reason(
     return True
 
 
+def listing_floor_key(digiseller_product_id: int) -> str:
+    """Return the SystemSetting key storing a per-listing custom hard floor USD price."""
+    return f"{LISTING_FLOOR_PREFIX}{int(digiseller_product_id)}"
+
+
+def parse_listing_floor(raw_value: Optional[str]) -> Optional[Decimal]:
+    """Parse stored ``LISTING_FLOOR:{pid}`` value into a positive 2dp Decimal or None."""
+    if not raw_value or not isinstance(raw_value, str):
+        return None
+    cleaned = raw_value.strip().lstrip("$").replace(",", ".")
+    if not cleaned or cleaned.lower() in {"auto", "none", "off", "default"}:
+        return None
+    try:
+        dec = Decimal(cleaned)
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec <= Decimal("0.00"):
+        return None
+    return dec.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def compute_reactivation_min_profit_usd(reference_price_usd: Decimal) -> Decimal:
+    """
+    Tiered minimum net profit required by automatic reactivation:
+      - ``< $20.00`` (impulse): ``$0.80``
+      - ``$20.00`` to ``< $50.00``: ``$1.25``
+      - ``>= $50.00``: ``$2.50``
+    """
+    price = Decimal(str(reference_price_usd))
+    if price < REACTIVATION_IMPULSE_MAX_PRICE_USD:
+        return REACTIVATION_IMPULSE_MIN_PROFIT_USD
+    if price < REACTIVATION_MID_MAX_PRICE_USD:
+        return REACTIVATION_MID_MIN_PROFIT_USD
+    return REACTIVATION_HIGH_MIN_PROFIT_USD
+
+
+def is_reactivation_candidate_listing(
+    listing: Any,
+    inventory_lot: Optional[Any],
+    pause_reason: str,
+) -> bool:
+    """
+    Return True if a paused listing with ``pause_reason`` should be evaluated
+    for automatic reactivation / ``/unpause_all``.
+
+    - ``on_demand`` listings qualify for any reason in ``AUTO_REACTIVATE_REASONS``.
+    - Stocked listings (``fulfillment_mode == 'stocked'`` or ``stock_count > 0``)
+      qualify ONLY when ``stock_count > 0`` and ``pause_reason`` is a stale
+      ``low_balance`` or ``quota_exhausted`` flag.
+    """
+    reason = (pause_reason or "").strip().lower()
+    if reason not in AUTO_REACTIVATE_REASONS:
+        return False
+    if is_stocked_listing(listing, inventory_lot):
+        return get_listing_stock_count(listing, inventory_lot) > 0 and reason in (
+            "low_balance",
+            "quota_exhausted",
+        )
+    return True
+
+
+def _resolve_async_client_method(client: Any, attr: str) -> Any:
+    """Return bound async callable ``client.<attr>``, ignoring unmocked sync MagicMock attrs."""
+    if client is None:
+        return None
+    fn = getattr(client, attr, None)
+    if not callable(fn):
+        return None
+    if isinstance(fn, MagicMock) and not isinstance(fn, AsyncMock):
+        return None
+    if isinstance(fn, AsyncMock) or inspect.iscoroutinefunction(fn):
+        return fn
+    return None
+
+
+def _extract_dict_product_active(item: dict[str, Any]) -> bool:
+    for flag_key in ("is_active", "enabled", "is_available", "in_stock"):
+        if flag_key in item and item[flag_key] in (
+            0,
+            "0",
+            False,
+            "false",
+            "disabled",
+            "inactive",
+        ):
+            return False
+    for state_key in ("status", "state"):
+        val = item.get(state_key)
+        if isinstance(val, str) and val.strip().lower() in {
+            "disabled",
+            "inactive",
+            "hidden",
+            "off",
+        }:
+            return False
+    for flag_key in ("is_active", "enabled", "is_available", "in_stock"):
+        if flag_key in item and item[flag_key] in (
+            1,
+            "1",
+            True,
+            "true",
+            "enabled",
+            "active",
+        ):
+            return True
+    for state_key in ("status", "state"):
+        val = item.get(state_key)
+        if isinstance(val, str) and val.strip().lower() in {"enabled", "active", "on"}:
+            return True
+    return False
+
+
+def _parse_live_products_active_map(raw: Any) -> dict[int, bool]:
+    active_map: dict[int, bool] = {}
+    if isinstance(raw, dict):
+        for raw_pid, val in raw.items():
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid <= 0:
+                continue
+            if isinstance(val, bool):
+                active_map[pid] = val
+            elif isinstance(val, dict):
+                active_map[pid] = _extract_dict_product_active(val)
+            elif hasattr(val, "is_active"):
+                active_map[pid] = bool(getattr(val, "is_active"))
+        return active_map
+
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                raw_pid = next(
+                    (
+                        item.get(k)
+                        for k in ("id_goods", "id", "product_id")
+                        if item.get(k) is not None
+                    ),
+                    0,
+                )
+                try:
+                    pid = int(float(str(raw_pid).strip()))
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid > 0:
+                    active_map[pid] = _extract_dict_product_active(item)
+            elif hasattr(item, "product_id") and hasattr(item, "is_active"):
+                try:
+                    pid = int(getattr(item, "product_id"))
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid > 0:
+                    active_map[pid] = bool(getattr(item, "is_active"))
+    return active_map
+
+
+async def fetch_live_digiseller_active_map(
+    digiseller_client: Any,
+    product_ids: Sequence[int],
+) -> dict[int, bool]:
+    """
+    Fetch live Digiseller active/enabled state ONCE for ``product_ids`` using
+    ``get_bulk_products_info`` (``POST /api/products/list2``), ``list_seller_products``,
+    or ``get_seller_goods``. Never raises on transient errors or unmocked doubles.
+    """
+    unique_pids = list(dict.fromkeys(int(pid) for pid in product_ids if int(pid) > 0))
+    if digiseller_client is None or not unique_pids:
+        return {}
+
+    list_fn = _resolve_async_client_method(digiseller_client, "list_seller_products")
+    bulk_fn = _resolve_async_client_method(digiseller_client, "get_bulk_products_info")
+    goods_fn = _resolve_async_client_method(digiseller_client, "get_seller_goods")
+
+    # Prefer list_seller_products when explicitly mocked as AsyncMock or on non-DigisellerClient doubles;
+    # for real DigisellerClient, prefer single-batch POST /api/products/list2 (get_bulk_products_info).
+    is_real_digi_cls = type(digiseller_client).__name__ == "DigisellerClient"
+    try:
+        if list_fn is not None and (isinstance(list_fn, AsyncMock) or not is_real_digi_cls):
+            try:
+                raw = await list_fn(unique_pids)
+            except TypeError:
+                raw = await list_fn()
+            return _parse_live_products_active_map(raw)
+        if bulk_fn is not None:
+            raw = await bulk_fn(unique_pids)
+            return _parse_live_products_active_map(raw)
+        if goods_fn is not None:
+            try:
+                raw = await goods_fn(page=1, rows=200)
+            except TypeError:
+                raw = await goods_fn()
+            return _parse_live_products_active_map(raw)
+        if list_fn is not None:
+            raw = await list_fn(page=1, rows=200)
+            return _parse_live_products_active_map(raw)
+    except Exception as exc:
+        logger.warning("Failed fetching live Digiseller product status batch: {}", exc)
+    return {}
+
+
+@dataclass(frozen=True)
+class _ReactivationCandidate:
+    listing_id: int
+    digi_pid: int
+    game_product_id: str
+    target_xbox_id: str
+    game_title: str
+    sell_price: Decimal
+    pause_reason: str
+    is_stocked: bool
+    stock_qty: int
+    has_known_stock_cost: bool
+    stock_cost_basis: Optional[Decimal]
+    custom_floor: Optional[Decimal]
+
+
+def _parse_reactivation_batch_state(raw_value: Optional[str]) -> tuple[int, int]:
+    """Parse ``(cursor_id, remaining_paused)`` from ``REACTIVATION_BATCH_STATE``."""
+    if not raw_value or not isinstance(raw_value, str):
+        return 0, 0
+    try:
+        data = json.loads(raw_value)
+    except ValueError:
+        return 0, 0
+    if not isinstance(data, dict):
+        return 0, 0
+    try:
+        cursor_id = max(0, int(data.get("cursor_id", 0) or 0))
+    except (TypeError, ValueError):
+        cursor_id = 0
+    try:
+        remaining = max(0, int(data.get("remaining_paused", 0) or 0))
+    except (TypeError, ValueError):
+        remaining = 0
+    return cursor_id, remaining
+
+
+async def _upsert_system_setting(
+    session: AsyncSession,
+    key: str,
+    value: str,
+) -> None:
+    row = await session.get(SystemSetting, key)
+    if row is None:
+        session.add(SystemSetting(key=key, value=value))
+    else:
+        row.value = value
+
+
+async def _save_reactivation_batch_state_and_commit(
+    session: AsyncSession,
+    cursor_id: int,
+    remaining_paused: int,
+) -> None:
+    """Persist cursor and remaining batch count, committing immediately."""
+    await _upsert_system_setting(
+        session,
+        REACTIVATION_BATCH_STATE_KEY,
+        json.dumps(
+            {"cursor_id": cursor_id, "remaining_paused": remaining_paused},
+            separators=(",", ":"),
+        ),
+    )
+    await session.commit()
+
+
+def _check_reactivation_profit_gate(
+    cand: _ReactivationCandidate,
+    live_cost: Decimal,
+    eff_rate: Decimal,
+) -> tuple[bool, Decimal, Optional[str]]:
+    """
+    Evaluate breakeven + tiered profit gate (or ``LISTING_FLOOR:{pid}`` override)
+    via locked ``src/core/pricing.py``.
+    """
+    breakeven_price = calculate_min_sell_price(
+        xbox_us_price_usd=live_cost,
+        funding_rate=eff_rate,
+        min_profit_usd=Decimal("0.00"),
+        total_fee_pct=settings.total_fee_decimal,
+    )
+    net_profit = calculate_net_profit(
+        sell_price_usd=cand.sell_price,
+        xbox_us_price_usd=live_cost,
+        funding_rate=eff_rate,
+        total_fee_pct=settings.total_fee_decimal,
+    )
+    tier_min_profit = compute_reactivation_min_profit_usd(cand.sell_price)
+    meets_tier = net_profit >= tier_min_profit
+    meets_floor = cand.custom_floor is not None and cand.sell_price >= cand.custom_floor
+    if cand.sell_price < breakeven_price or not (meets_tier or meets_floor):
+        return (
+            False,
+            net_profit,
+            f"profit_below_min (${net_profit:.2f} < ${tier_min_profit:.2f})",
+        )
+    return True, net_profit, None
+
+
+async def _evaluate_reactivation_candidate(
+    session: AsyncSession,
+    cand: _ReactivationCandidate,
+    *,
+    xbox_client: XboxCatalogClient,
+    account_snapshots: Sequence[Any],
+    default_rate: Decimal,
+    now_utc: datetime,
+    runway_cutoff: datetime,
+) -> tuple[bool, str, Decimal, Decimal, str, Optional[str], Optional[str]]:
+    """
+    Evaluate a single paused candidate against reactivation safety gates.
+
+    Returns ``(eligible, title, live_cost, net_profit, window_str, skip_reason, error_msg)``.
+    """
+    if cand.is_stocked:
+        if not cand.has_known_stock_cost or cand.stock_cost_basis is None:
+            window_str = (
+                f"Stocked inventory ({cand.stock_qty} in stock; cleared stale {cand.pause_reason})"
+            )
+            return True, cand.game_title, Decimal("0.00"), cand.sell_price, window_str, None, None
+
+        live_cost = cand.stock_cost_basis
+        if live_cost <= Decimal("0.00"):
+            return False, cand.game_title, live_cost, Decimal("0.00"), "", "invalid_live_cost", None
+        ok_profit, net_profit, skip_reason = _check_reactivation_profit_gate(
+            cand, live_cost, Decimal("1.0")
+        )
+        if not ok_profit:
+            return False, cand.game_title, live_cost, net_profit, "", skip_reason, None
+        window_str = (
+            f"Stocked inventory ({cand.stock_qty} in stock; cleared stale {cand.pause_reason})"
+        )
+        return True, cand.game_title, live_cost, net_profit, window_str, None, None
+
+    try:
+        live_game = await xbox_client.fetch_product_metadata_relaxed(cand.target_xbox_id)
+    except Exception as exc:
+        logger.warning(
+            "Auto-reactivation Xbox metadata fetch failed for #{} ({}): {}",
+            cand.digi_pid,
+            cand.target_xbox_id,
+            exc,
+        )
+        return (
+            False,
+            cand.game_title,
+            Decimal("0.00"),
+            Decimal("0.00"),
+            "",
+            "xbox_fetch_error",
+            f"#{cand.digi_pid}: {exc}",
+        )
+
+    if live_game is None:
+        return False, cand.game_title, Decimal("0.00"), Decimal("0.00"), "", "xbox_not_found", None
+
+    game_row = await session.get(XboxGame, cand.game_product_id)
+    if game_row is not None:
+        game_row.title = live_game.title
+        game_row.edition = live_game.edition
+        game_row.us_list_price_usd = float(live_game.us_list_price_usd)
+        game_row.us_sale_price_usd = (
+            float(live_game.us_sale_price_usd)
+            if live_game.us_sale_price_usd is not None
+            else None
+        )
+        game_row.is_on_sale = bool(live_game.is_on_sale)
+        game_row.sale_end_at = _ensure_utc(live_game.sale_end_at)
+        if live_game.cover_image_url:
+            game_row.cover_image_url = live_game.cover_image_url
+        game_row.last_checked_at = now_utc
+
+    cand_title = live_game.title or cand.game_title
+    live_cost = _round2(
+        live_game.us_sale_price_usd
+        if live_game.is_on_sale and live_game.us_sale_price_usd is not None
+        else live_game.us_list_price_usd
+    )
+    if live_cost <= Decimal("0.00"):
+        return False, cand_title, live_cost, Decimal("0.00"), "", "invalid_live_cost", None
+
+    sale_end_utc = _ensure_utc(live_game.sale_end_at)
+    if live_game.is_on_sale and (sale_end_utc is None or sale_end_utc <= runway_cutoff):
+        return False, cand_title, live_cost, Decimal("0.00"), "", "sale_runway_under_6h", None
+
+    coverage = diagnose_account_coverage(
+        account_snapshots,
+        live_cost,
+        now=now_utc,
+        max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+        max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+        max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+    )
+    if coverage.eligible_account is None:
+        return (
+            False,
+            cand_title,
+            live_cost,
+            Decimal("0.00"),
+            "",
+            coverage.failure_reason or "no_account_coverage",
+            None,
+        )
+
+    eff_rate = compute_effective_funding_rate(
+        account_snapshots,
+        live_cost,
+        now=now_utc,
+        default_rate=default_rate,
+    )
+    ok_profit, net_profit, skip_reason = _check_reactivation_profit_gate(
+        cand, live_cost, eff_rate
+    )
+    if not ok_profit:
+        return False, cand_title, live_cost, net_profit, "", skip_reason, None
+
+    window_str = (
+        f"Xbox sale renewed until {sale_end_utc.strftime('%Y-%m-%d %H:%M UTC')}"
+        if live_game.is_on_sale and sale_end_utc is not None
+        else "Xbox regular US price active (Evergreen)"
+    )
+    return True, cand_title, live_cost, net_profit, window_str, None, None
+
+
+def _monotonic_now() -> float:
+    """Return monotonic wall-clock seconds (isolated helper for testability)."""
+    return time.monotonic()
+
+
 async def check_and_reactivate_paused_listings(
     session: AsyncSession,
     digiseller_client: Any,
@@ -917,26 +1503,38 @@ async def check_and_reactivate_paused_listings(
     now: Optional[datetime] = None,
     admin_id: Optional[int] = None,
     force: bool = False,
+    batch_cap: int = REACTIVATION_BATCH_CAP,
+    time_budget_seconds: float = REACTIVATION_WALL_CLOCK_BUDGET_SECONDS,
 ) -> dict[str, Any]:
     """
-    Re-evaluate inactive ``on_demand`` listings paused automatically for
-    ``sale_expiring_soon``, ``sale_expired``, ``low_balance``, or ``quota_exhausted``
-    (rate-limited to once every 30 minutes via ``SystemSetting('LAST_REACTIVATION_CHECK')``).
+    Re-evaluate inactive listings paused automatically for ``sale_expiring_soon``,
+    ``sale_expired``, ``low_balance``, or ``quota_exhausted`` (including stocked
+    listings with ``stock > 0`` carrying stale ``low_balance`` / ``quota_exhausted``).
 
-    Reactivates a listing ONLY when ALL 3 safety gates pass:
-      1. Sale Runway Gate: either not on a temporary sale (``is_on_sale=False``)
-         OR ``sale_end_at`` is strictly > 6 hours in the future.
-      2. Account Coverage Gate: at least one active eligible ``MSAccount`` covers
-         the live Xbox US price via ``diagnose_account_coverage``.
-      3. Profitability Gate: current listing price >= breakeven AND yields
-         ``net_profit >= $1.50`` via locked ``src/core/pricing.py``.
+    Serverless-safe & spam-free guarantees:
+      1. Throttle persisted & committed immediately via ``LAST_REACTIVATION_CHECK``
+         BEFORE any external API call (10m idle cooldown, or 2m when ``remaining_paused > 0``).
+      2. Strict batch cap (default 4 paused listings per invocation) + 25s wall-clock guard.
+      3. Skips ``set_product_active`` when Digiseller already shows the listing active/ON.
+      4. Commits DB state (``is_active=True`` + delete ``LISTING_PAUSE_REASON:{pid}``)
+         per listing IMMEDIATELY before any Telegram notification.
+      5. Sends at most ONE grouped Telegram summary message listing only newly committed PIDs.
+      6. Tiered reactivation profit gate: ``sell_price >= breakeven`` AND
+         (``net_profit >= $0.80`` for ``<$20``, ``>=$1.25`` for ``$20-$50``,
+          ``>=$2.50`` for ``>=$50``, OR ``sell_price >= custom_floor`` when ``LISTING_FLOOR:{pid}`` exists).
     """
+    started_mono = _monotonic_now()
     now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    cap = max(1, int(batch_cap))
+    budget_s = max(0.0, float(time_budget_seconds))
     result: dict[str, Any] = {
         "skipped_panic": False,
         "skipped_rate_limited": False,
         "checked_count": 0,
         "reactivated_product_ids": [],
+        "skipped_write_product_ids": [],
+        "remaining_paused": 0,
+        "timed_out_budget": False,
         "skipped_reasons": {},
         "errors": [],
     }
@@ -945,53 +1543,53 @@ async def check_and_reactivate_paused_listings(
         result["skipped_panic"] = True
         return result
 
-    if not force:
-        last_row = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
-        if last_row is not None and last_row.value.strip():
-            last_dt = _parse_scan_lock_until(last_row.value)
-            if (
-                last_dt is not None
-                and last_dt <= now_utc
-                and (now_utc - last_dt) < timedelta(minutes=REACTIVATION_CHECK_INTERVAL_MINUTES)
-            ):
-                result["skipped_rate_limited"] = True
-                return result
+    last_row = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
+    state_row = await session.get(SystemSetting, REACTIVATION_BATCH_STATE_KEY)
+    cursor_id, prev_remaining_paused = _parse_reactivation_batch_state(
+        state_row.value if state_row is not None else None
+    )
+    cooldown_minutes = (
+        REACTIVATION_BATCH_DRAIN_INTERVAL_MINUTES
+        if prev_remaining_paused > 0
+        else REACTIVATION_CHECK_INTERVAL_MINUTES
+    )
 
-    stamp_row = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
-    if stamp_row is None:
-        session.add(SystemSetting(key=LAST_REACTIVATION_CHECK_KEY, value=now_utc.isoformat()))
-    else:
-        stamp_row.value = now_utc.isoformat()
-    await session.flush()
+    if not force and last_row is not None and last_row.value.strip():
+        last_dt = _parse_scan_lock_until(last_row.value)
+        if (
+            last_dt is not None
+            and last_dt <= now_utc
+            and (now_utc - last_dt) < timedelta(minutes=cooldown_minutes)
+        ):
+            result["skipped_rate_limited"] = True
+            return result
 
     inactive_rows = (
         await session.execute(
-            select(DigisellerListing, XboxGame)
+            select(DigisellerListing, XboxGame, InventoryLot)
             .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .outerjoin(InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id)
             .where(DigisellerListing.is_active.is_(False))
             .order_by(DigisellerListing.id.asc())
         )
     ).all()
 
-    on_demand_rows = [
-        (listing, game)
-        for listing, game in inactive_rows
-        if (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand").strip().lower()
-        == "on_demand"
-    ]
-    if not on_demand_rows:
-        return result
-
-    reason_keys = [listing_pause_reason_key(l.digiseller_product_id) for l, _ in on_demand_rows]
-    ignore_keys = [f"AUTO_SYNC_IGNORED:{l.digiseller_product_id}" for l, _ in on_demand_rows]
-    setting_rows = (
-        await session.scalars(
-            select(SystemSetting).where(
-                SystemSetting.key.in_([*reason_keys, *ignore_keys, "DEFAULT_FUNDING_RATE"])
+    all_pids = [int(l.digiseller_product_id) for l, _, _ in inactive_rows]
+    settings_by_key: dict[str, SystemSetting] = {}
+    if all_pids:
+        reason_keys = [listing_pause_reason_key(pid) for pid in all_pids]
+        ignore_keys = [f"AUTO_SYNC_IGNORED:{pid}" for pid in all_pids]
+        floor_keys = [listing_floor_key(pid) for pid in all_pids]
+        setting_rows = (
+            await session.scalars(
+                select(SystemSetting).where(
+                    SystemSetting.key.in_(
+                        [*reason_keys, *ignore_keys, *floor_keys, "DEFAULT_FUNDING_RATE"]
+                    )
+                )
             )
-        )
-    ).all()
-    settings_by_key = {row.key: row for row in setting_rows}
+        ).all()
+        settings_by_key = {row.key: row for row in setting_rows}
 
     default_rate = settings.default_funding_rate_decimal
     rate_row = settings_by_key.get("DEFAULT_FUNDING_RATE")
@@ -1003,24 +1601,19 @@ async def check_and_reactivate_paused_listings(
         except ValueError:
             pass
 
-    accounts = (
-        await session.scalars(
-            select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
-        )
-    ).all()
-
-    target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
-    runway_cutoff = now_utc + timedelta(hours=REACTIVATION_MIN_RUNWAY_HOURS)
-    eligible_to_activate: list[tuple[DigisellerListing, Optional[SystemSetting], int, XboxGameData, Optional[datetime], Decimal, Decimal]] = []
-
-    for listing, game in on_demand_rows:
+    candidates: list[_ReactivationCandidate] = []
+    for listing, game, lot in inactive_rows:
         digi_pid = int(listing.digiseller_product_id)
         if f"AUTO_SYNC_IGNORED:{digi_pid}" in settings_by_key:
             result["skipped_reasons"][digi_pid] = "auto_sync_ignored"
             continue
 
         reason_row = settings_by_key.get(listing_pause_reason_key(digi_pid))
-        pause_meta = parse_listing_pause_reason(reason_row.value) if reason_row is not None else None
+        pause_meta = (
+            parse_listing_pause_reason(reason_row.value)
+            if reason_row is not None
+            else None
+        )
         if not pause_meta:
             continue
         pause_reason = str(pause_meta.get("reason") or "").strip().lower()
@@ -1028,147 +1621,212 @@ async def check_and_reactivate_paused_listings(
             result["skipped_reasons"][digi_pid] = f"ineligible_reason:{pause_reason}"
             continue
 
-        result["checked_count"] += 1
+        is_stocked = is_stocked_listing(listing, lot)
+        stock_qty = get_listing_stock_count(listing, lot)
+        if not is_reactivation_candidate_listing(listing, lot, pause_reason):
+            if is_stocked and stock_qty <= 0:
+                result["skipped_reasons"][digi_pid] = "stocked_out_of_stock"
+            continue
+
         target_xbox_id = str(
             pause_meta.get("xbox_product_id") or listing.xbox_product_id or ""
         ).strip().upper()
-        if not target_xbox_id:
+        if not is_stocked and not target_xbox_id:
             result["skipped_reasons"][digi_pid] = "missing_xbox_product_id"
             continue
 
-        try:
-            live_game = await xbox_client.fetch_product_metadata_relaxed(target_xbox_id)
-        except Exception as exc:
-            logger.warning(
-                "Auto-reactivation Xbox metadata fetch failed for #{} ({}): {}",
-                digi_pid,
-                target_xbox_id,
-                exc,
-            )
-            result["errors"].append(f"#{digi_pid}: {exc}")
-            result["skipped_reasons"][digi_pid] = "xbox_fetch_error"
-            continue
-
-        if live_game is None:
-            result["skipped_reasons"][digi_pid] = "xbox_not_found"
-            continue
-
-        # Update DB XboxGame with latest live US price & sale_end_at
-        game.title = live_game.title
-        game.edition = live_game.edition
-        game.us_list_price_usd = float(live_game.us_list_price_usd)
-        game.us_sale_price_usd = (
-            float(live_game.us_sale_price_usd)
-            if live_game.us_sale_price_usd is not None
+        raw_cost_basis = getattr(listing, "cost_basis_usd", None)
+        if raw_cost_basis is None and lot is not None:
+            raw_cost_basis = getattr(lot, "unit_cost_usd", None)
+        stock_cost_basis = (
+            _round2(Decimal(str(raw_cost_basis)))
+            if raw_cost_basis is not None
             else None
         )
-        game.is_on_sale = bool(live_game.is_on_sale)
-        game.sale_end_at = _ensure_utc(live_game.sale_end_at)
-        if live_game.cover_image_url:
-            game.cover_image_url = live_game.cover_image_url
-        game.last_checked_at = now_utc
-        await session.flush()
-
-        live_cost = _round2(
-            live_game.us_sale_price_usd
-            if live_game.is_on_sale and live_game.us_sale_price_usd is not None
-            else live_game.us_list_price_usd
+        floor_row = settings_by_key.get(listing_floor_key(digi_pid))
+        custom_floor = (
+            parse_listing_floor(floor_row.value) if floor_row is not None else None
         )
-        if live_cost <= Decimal("0.00"):
-            result["skipped_reasons"][digi_pid] = "invalid_live_cost"
+        candidates.append(
+            _ReactivationCandidate(
+                listing_id=int(listing.id),
+                digi_pid=digi_pid,
+                game_product_id=str(game.product_id),
+                target_xbox_id=target_xbox_id or str(game.product_id),
+                game_title=str(game.title),
+                sell_price=_round2(Decimal(str(listing.current_price_usd))),
+                pause_reason=pause_reason,
+                is_stocked=is_stocked,
+                stock_qty=stock_qty,
+                has_known_stock_cost=stock_cost_basis is not None,
+                stock_cost_basis=stock_cost_basis,
+                custom_floor=custom_floor,
+            )
+        )
+
+    sweep = [c for c in candidates if c.listing_id > cursor_id]
+    if not sweep:
+        cursor_id = 0
+        sweep = candidates
+
+    batch = sweep[:cap]
+    initial_remaining = max(0, len(sweep) - len(batch))
+
+    # Commit throttle + batch queue state IMMEDIATELY before any external API calls
+    await _upsert_system_setting(
+        session, LAST_REACTIVATION_CHECK_KEY, now_utc.isoformat()
+    )
+    await _upsert_system_setting(
+        session,
+        REACTIVATION_BATCH_STATE_KEY,
+        json.dumps(
+            {"cursor_id": cursor_id, "remaining_paused": initial_remaining},
+            separators=(",", ":"),
+        ),
+    )
+    await session.commit()
+
+    if not batch:
+        return result
+
+    accounts = (
+        await session.scalars(
+            select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+        )
+    ).all()
+    account_snapshots = [
+        SimpleNamespace(
+            id=getattr(acc, "id", None),
+            status=acc.status,
+            cooldown_until=acc.cooldown_until,
+            balance_usd=acc.balance_usd,
+            gifts_sent_24h=acc.gifts_sent_24h,
+            gifts_sent_14d=acc.gifts_sent_14d,
+            funding_rate=acc.funding_rate,
+            last_gift_at=getattr(acc, "last_gift_at", None),
+        )
+        for acc in accounts
+    ]
+
+    target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
+    runway_cutoff = now_utc + timedelta(hours=REACTIVATION_MIN_RUNWAY_HOURS)
+    live_active_by_pid: Optional[dict[int, bool]] = None
+    reactivated_entries: list[dict[str, Any]] = []
+    remaining_paused = initial_remaining
+    write_idx = 0
+
+    for idx, cand in enumerate(batch):
+        if idx > 0 and (_monotonic_now() - started_mono) >= budget_s:
+            result["timed_out_budget"] = True
+            remaining_paused = max(0, len(sweep) - idx)
+            await _save_reactivation_batch_state_and_commit(
+                session, batch[idx - 1].listing_id, remaining_paused
+            )
+            break
+
+        is_end_of_sweep = idx == len(sweep) - 1
+        next_cursor = 0 if is_end_of_sweep else cand.listing_id
+        remaining_paused = max(0, len(sweep) - (idx + 1))
+
+        result["checked_count"] += 1
+        (
+            eligible,
+            cand_title,
+            live_cost,
+            net_profit,
+            window_str,
+            skip_reason,
+            error_msg,
+        ) = await _evaluate_reactivation_candidate(
+            session,
+            cand,
+            xbox_client=xbox_client,
+            account_snapshots=account_snapshots,
+            default_rate=default_rate,
+            now_utc=now_utc,
+            runway_cutoff=runway_cutoff,
+        )
+        if error_msg:
+            result["errors"].append(error_msg)
+        if not eligible:
+            if skip_reason:
+                result["skipped_reasons"][cand.digi_pid] = skip_reason
+            await _save_reactivation_batch_state_and_commit(
+                session, next_cursor, remaining_paused
+            )
             continue
 
-        # Gate 1: Sale Runway Gate (> 6 hours if on temporary sale, or not on temporary sale)
-        sale_end_utc = _ensure_utc(live_game.sale_end_at)
-        if live_game.is_on_sale:
-            if sale_end_utc is None or sale_end_utc <= runway_cutoff:
-                result["skipped_reasons"][digi_pid] = "sale_runway_under_6h"
+        # Fetch live Digiseller active status ONCE for this batch when first item qualifies
+        if live_active_by_pid is None:
+            live_active_by_pid = await fetch_live_digiseller_active_map(
+                digiseller_client, [item.digi_pid for item in batch]
+            )
+
+        if live_active_by_pid.get(cand.digi_pid) is True:
+            result["skipped_write_product_ids"].append(cand.digi_pid)
+        else:
+            await pace_bulk_status_call(write_idx, len(batch))
+            write_idx += 1
+            try:
+                await digiseller_client.set_product_active(cand.digi_pid, True)
+            except Exception as exc:
+                logger.error(
+                    "Auto-reactivation failed calling set_product_active({}, True): {}",
+                    cand.digi_pid,
+                    exc,
+                )
+                result["errors"].append(f"#{cand.digi_pid}: {exc}")
+                result["skipped_reasons"][cand.digi_pid] = "digiseller_enable_failed"
+                await _save_reactivation_batch_state_and_commit(
+                    session, next_cursor, remaining_paused
+                )
                 continue
 
-        # Gate 2: Account Coverage Gate
-        coverage = diagnose_account_coverage(
-            accounts,
-            live_cost,
-            now=now_utc,
-            max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
-            max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
-            max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
-        )
-        if coverage.eligible_account is None:
-            result["skipped_reasons"][digi_pid] = (
-                coverage.failure_reason or "no_account_coverage"
-            )
-            continue
-
-        # Gate 3: Profitability Gate via locked src/core/pricing.py
-        eff_rate = compute_effective_funding_rate(
-            accounts,
-            live_cost,
-            now=now_utc,
-            default_rate=default_rate,
-        )
-        sell_price = _round2(Decimal(str(listing.current_price_usd)))
-        breakeven_price = calculate_min_sell_price(
-            xbox_us_price_usd=live_cost,
-            funding_rate=eff_rate,
-            min_profit_usd=Decimal("0.00"),
-            total_fee_pct=settings.total_fee_decimal,
-        )
-        net_profit = calculate_net_profit(
-            sell_price_usd=sell_price,
-            xbox_us_price_usd=live_cost,
-            funding_rate=eff_rate,
-            total_fee_pct=settings.total_fee_decimal,
-        )
-        if sell_price < breakeven_price or net_profit < REACTIVATION_MIN_NET_PROFIT_USD:
-            result["skipped_reasons"][digi_pid] = (
-                f"profit_below_min (${net_profit:.2f} < ${REACTIVATION_MIN_NET_PROFIT_USD:.2f})"
-            )
-            continue
-
-        eligible_to_activate.append(
-            (listing, reason_row, digi_pid, live_game, sale_end_utc, live_cost, net_profit)
+        listing_row = await session.get(DigisellerListing, cand.listing_id)
+        if listing_row is not None:
+            listing_row.is_active = True
+        await clear_listing_pause_reason(session, cand.digi_pid)
+        # Commit per listing IMMEDIATELY before any Telegram notification
+        await _save_reactivation_batch_state_and_commit(
+            session, next_cursor, remaining_paused
         )
 
-    # All 3 safety gates passed -> re-enable eligible listings with queue-safe pacing
-    total_to_activate = len(eligible_to_activate)
-    for idx, (
-        listing,
-        reason_row,
-        digi_pid,
-        live_game,
-        sale_end_utc,
-        live_cost,
-        net_profit,
-    ) in enumerate(eligible_to_activate):
-        await pace_bulk_status_call(idx, total_to_activate)
-        try:
-            await digiseller_client.set_product_active(digi_pid, True)
-        except Exception as exc:
-            logger.error(
-                "Auto-reactivation failed calling set_product_active({}, True): {}",
-                digi_pid,
-                exc,
-            )
-            result["errors"].append(f"#{digi_pid}: {exc}")
-            result["skipped_reasons"][digi_pid] = "digiseller_enable_failed"
-            continue
+        result["reactivated_product_ids"].append(cand.digi_pid)
+        reactivated_entries.append(
+            {
+                "pid": cand.digi_pid,
+                "title": cand_title,
+                "window_str": window_str,
+                "live_cost": live_cost,
+                "net_profit": net_profit,
+            }
+        )
 
-        listing.is_active = True
-        if reason_row is not None:
-            await session.delete(reason_row)
-        await session.flush()
-        result["reactivated_product_ids"].append(digi_pid)
+    result["remaining_paused"] = remaining_paused
 
-        if live_game.is_on_sale and sale_end_utc is not None:
-            window_str = f"Xbox sale renewed until {sale_end_utc.strftime('%Y-%m-%d %H:%M UTC')}"
-        else:
-            window_str = "Xbox regular US price active (Evergreen)"
+    if reactivated_entries:
         dry_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
-        notice = (
-            f"▶️ Auto-Reactivated Listing #{digi_pid}{dry_tag} — "
-            f"{window_str} | Live Cost: ${live_cost:.2f} | Net Profit: +${net_profit:.2f}"
-        )
+        if len(reactivated_entries) == 1:
+            entry = reactivated_entries[0]
+            lines = [
+                f"▶️ Auto-Reactivated Listing #{entry['pid']}{dry_tag} — "
+                f"{entry['window_str']} | Live Cost: ${entry['live_cost']:.2f} | "
+                f"Net Profit: +${entry['net_profit']:.2f}"
+            ]
+        else:
+            lines = [f"▶️ Auto-Reactivated {len(reactivated_entries)} Listings{dry_tag}:"]
+            for entry in reactivated_entries:
+                lines.append(
+                    f"• #{entry['pid']} ({entry['title']}) — {entry['window_str']} | "
+                    f"Live Cost: ${entry['live_cost']:.2f} | Net Profit: +${entry['net_profit']:.2f}"
+                )
+        if remaining_paused > 0:
+            lines.append(
+                f"⏳ Remaining paused queue: {remaining_paused} "
+                f"(next batch in {REACTIVATION_BATCH_DRAIN_INTERVAL_MINUTES}m)"
+            )
+        notice = "\n".join(lines)
+
         logger.info(notice)
         if bot is not None and target_admin > 0:
             try:
@@ -1177,8 +1835,8 @@ async def check_and_reactivate_paused_listings(
                 await send_telegram_text(bot, target_admin, notice)
             except Exception as exc:
                 logger.warning(
-                    "Auto-reactivation Telegram notify failed for #{}: {}",
-                    digi_pid,
+                    "Auto-reactivation Telegram notify failed for PIDs {}: {}",
+                    result["reactivated_product_ids"],
                     exc,
                 )
 

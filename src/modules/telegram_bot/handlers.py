@@ -88,6 +88,7 @@ from src.modules.market_scanner.repricer import (
 from src.modules.market_scanner.scanner_service import (
     DEFAULT_SCAN_TIMEOUT_SECONDS,
     LAST_REACTIVATION_CHECK_KEY,
+    REACTIVATION_BATCH_STATE_KEY,
     SCAN_LOCK_BUSY_MESSAGE,
     _scan_lease_held,
     ScanProgress,
@@ -96,6 +97,10 @@ from src.modules.market_scanner.scanner_service import (
     clear_listing_pause_reason,
     compute_effective_funding_rate,
     diagnose_account_coverage,
+    fetch_live_digiseller_active_map,
+    get_listing_stock_count,
+    is_reactivation_candidate_listing,
+    is_stocked_listing,
     listing_pause_reason_key,
     pace_bulk_status_call,
     parse_listing_pause_reason,
@@ -1614,9 +1619,10 @@ async def cmd_update_balance(
         account.balance_usd = balance_usd
         masked = mask_email(account.email)
         if balance_usd > old_balance:
-            last_react = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
-            if last_react is not None:
-                await session.delete(last_react)
+            for key in (LAST_REACTIVATION_CHECK_KEY, REACTIVATION_BATCH_STATE_KEY):
+                row = await session.get(SystemSetting, key)
+                if row is not None:
+                    await session.delete(row)
 
     lines = [
         "✅ Account balance updated | تم تحديث رصيد الحساب",
@@ -5456,7 +5462,7 @@ async def _evaluate_listing_for_unpause(
                 "Run /auto_sync or /link first.",
                 None,
             )
-        listing, game, _ = row
+        listing, game, lot = row
         if listing.is_active:
             await clear_listing_pause_reason(session, digi_pid)
             return (
@@ -5467,12 +5473,7 @@ async def _evaluate_listing_for_unpause(
                 {"already_active": True, "game_title": game.title},
             )
         xbox_pid = game.product_id
-        is_stocked = (
-            (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
-            .strip()
-            .lower()
-            == "stocked"
-        )
+        is_stocked = is_stocked_listing(listing, lot)
 
     live_game: Optional[XboxGameData] = None
     if not is_stocked and not _is_synthetic_xbox_product_id(xbox_pid):
@@ -5543,6 +5544,38 @@ async def _evaluate_listing_for_unpause(
             )
         ).all()
 
+        has_known_stock_cost = (
+            getattr(listing, "cost_basis_usd", None) is not None
+            or (lot is not None and getattr(lot, "unit_cost_usd", None) is not None)
+        )
+        sell_price = Decimal(str(listing.current_price_usd)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        total_fee = settings.total_fee_decimal
+        min_profit = settings.min_net_profit_decimal
+
+        if is_stocked and not has_known_stock_cost:
+            return (
+                True,
+                None,
+                "",
+                {
+                    "already_active": False,
+                    "digi_pid": digi_pid,
+                    "xbox_pid": xbox_pid,
+                    "game_title": game.title,
+                    "xbox_cost": Decimal("0.00"),
+                    "eff_rate": Decimal("1.0"),
+                    "sell_price": sell_price,
+                    "breakeven_floor": Decimal("0.00"),
+                    "target_floor": Decimal("0.00"),
+                    "min_profit": min_profit,
+                    "net_profit": sell_price,
+                    "game_is_on_sale": bool(game.is_on_sale),
+                    "game_sale_end": game.sale_end_at,
+                },
+            )
+
         xbox_cost, eff_rate, is_stocked = resolve_listing_cost_and_rate(
             listing,
             game,
@@ -5583,8 +5616,10 @@ async def _evaluate_listing_for_unpause(
                 max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
                 max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
                 max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+                listing=listing,
+                inventory_lot=lot,
             )
-            if coverage.eligible_account is None:
+            if coverage.eligible_account is None and not coverage.skipped_stocked:
                 cause = coverage.failure_reason or "low_balance"
                 return (
                     False,
@@ -5594,11 +5629,6 @@ async def _evaluate_listing_for_unpause(
                     None,
                 )
 
-        sell_price = Decimal(str(listing.current_price_usd)).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
-        total_fee = settings.total_fee_decimal
-        min_profit = settings.min_net_profit_decimal
         breakeven_floor = calculate_breakeven_sell_price(
             xbox_us_price_usd=xbox_cost,
             funding_rate=eff_rate,
@@ -5752,6 +5782,14 @@ async def _unpause_listing_core(
     return True, "\n".join(lines)
 
 
+UNPAUSE_ALL_WALL_CLOCK_BUDGET_SECONDS = 35.0
+
+
+def _unpause_all_monotonic() -> float:
+    """Return monotonic wall-clock seconds for /unpause_all budget enforcement."""
+    return time.monotonic()
+
+
 async def cmd_unpause_all(
     message: Message,
     session_factory: Optional[SessionFactory] = None,
@@ -5761,10 +5799,11 @@ async def cmd_unpause_all(
 ) -> None:
     """
     /unpause_all: re-evaluate all automatically paused ``on_demand`` listings
-    (live Xbox US price, balance/quota, sale runway, and breakeven checks),
-    reactivate eligible ones cleanly with queue-safe pacing, and reply with a
-    compact summary.
+    (and stocked listings with ``stock > 0`` carrying stale ``low_balance`` /
+    ``quota_exhausted`` pause flags), skip Digiseller writes when live status is
+    already ON, commit per listing immediately, and enforce a 35s serverless budget.
     """
+    started_mono = _unpause_all_monotonic()
     sf = _resolve_session_factory(session_factory)
     now_utc = datetime.now(tz=timezone.utc)
 
@@ -5778,29 +5817,25 @@ async def cmd_unpause_all(
 
         inactive_rows = (
             await session.execute(
-                select(DigisellerListing, XboxGame)
+                select(DigisellerListing, XboxGame, InventoryLot)
                 .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+                .outerjoin(
+                    InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id
+                )
                 .where(DigisellerListing.is_active.is_(False))
                 .order_by(DigisellerListing.id.asc())
             )
         ).all()
-        on_demand_pids = [
-            int(listing.digiseller_product_id)
-            for listing, _ in inactive_rows
-            if (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
-            .strip()
-            .lower()
-            == "on_demand"
-        ]
-        if not on_demand_pids:
+        if not inactive_rows:
             await message.answer(
                 "ℹ️ No automatically paused on-demand listings found.\n"
                 "Reactivated: 0 | Still paused: 0"
             )
             return
 
-        reason_keys = [listing_pause_reason_key(pid) for pid in on_demand_pids]
-        ignore_keys = [f"AUTO_SYNC_IGNORED:{pid}" for pid in on_demand_pids]
+        all_pids = [int(listing.digiseller_product_id) for listing, _, _ in inactive_rows]
+        reason_keys = [listing_pause_reason_key(pid) for pid in all_pids]
+        ignore_keys = [f"AUTO_SYNC_IGNORED:{pid}" for pid in all_pids]
         setting_rows = (
             await session.scalars(
                 select(SystemSetting).where(SystemSetting.key.in_([*reason_keys, *ignore_keys]))
@@ -5809,11 +5844,23 @@ async def cmd_unpause_all(
         settings_by_key = {row.key: row for row in setting_rows}
 
     candidate_pids: list[int] = []
-    for pid in on_demand_pids:
+    for listing, _, lot in inactive_rows:
+        pid = int(listing.digiseller_product_id)
         if f"AUTO_SYNC_IGNORED:{pid}" in settings_by_key:
             continue
         reason_row = settings_by_key.get(listing_pause_reason_key(pid))
-        if reason_row is not None and parse_listing_pause_reason(reason_row.value):
+        pause_meta = (
+            parse_listing_pause_reason(reason_row.value)
+            if reason_row is not None
+            else None
+        )
+        if not pause_meta:
+            continue
+        pause_reason = str(pause_meta.get("reason") or "").strip().lower()
+        if is_stocked_listing(listing, lot):
+            if is_reactivation_candidate_listing(listing, lot, pause_reason):
+                candidate_pids.append(pid)
+        else:
             candidate_pids.append(pid)
 
     if not candidate_pids:
@@ -5829,8 +5876,10 @@ async def cmd_unpause_all(
         if owns_http
         else http_client
     )
-    eligible_pids: list[int] = []
+    reactivated_pids: list[int] = []
+    already_on_pids: list[int] = []
     reason_counts: dict[str, int] = {}
+    remaining_count = 0
 
     try:
         xclient = (
@@ -5838,41 +5887,55 @@ async def cmd_unpause_all(
             if xbox_catalog is not None
             else XboxCatalogClient(active_http, max_retries=1, timeout_s=8.0)  # type: ignore[arg-type]
         )
-        for pid in candidate_pids:
-            ok, reason_code, _, details = await _evaluate_listing_for_unpause(
-                pid,
-                session_factory=sf,
-                xclient=xclient,
-                now_utc=now_utc,
-                enforce_sale_runway=True,
-            )
-            if ok and details is not None and not details.get("already_active"):
-                eligible_pids.append(pid)
-            elif not ok:
-                key = reason_code or "ineligible"
-                reason_counts[key] = reason_counts.get(key, 0) + 1
-    finally:
-        if owns_http and active_http is not None:
-            await active_http.aclose()
-
-    reactivated_pids: list[int] = []
-    if eligible_pids:
-        total_eligible = len(eligible_pids)
         async with _resolve_digiseller_client(digiseller_client, sf) as client:
-            for idx, pid in enumerate(eligible_pids):
-                await pace_bulk_status_call(idx, total_eligible)
-                try:
-                    await client.set_product_active(pid, True)
-                except Exception as exc:
-                    logger.error(
-                        "/unpause_all failed enabling Digiseller listing #{}: {}",
-                        pid,
-                        exc,
-                    )
-                    reason_counts["digiseller_enable_failed"] = (
-                        reason_counts.get("digiseller_enable_failed", 0) + 1
-                    )
+            live_active_by_pid = await fetch_live_digiseller_active_map(
+                client, candidate_pids
+            )
+            potential_writes = sum(
+                1 for pid in candidate_pids if not live_active_by_pid.get(pid, False)
+            )
+            write_idx = 0
+
+            for idx, pid in enumerate(candidate_pids):
+                if (
+                    idx > 0
+                    and (_unpause_all_monotonic() - started_mono)
+                    >= UNPAUSE_ALL_WALL_CLOCK_BUDGET_SECONDS
+                ):
+                    remaining_count = len(candidate_pids) - idx
+                    break
+
+                ok, reason_code, _, details = await _evaluate_listing_for_unpause(
+                    pid,
+                    session_factory=sf,
+                    xclient=xclient,
+                    now_utc=now_utc,
+                    enforce_sale_runway=True,
+                )
+                if not ok:
+                    key = reason_code or "ineligible"
+                    reason_counts[key] = reason_counts.get(key, 0) + 1
                     continue
+                if details is None or details.get("already_active"):
+                    continue
+
+                if live_active_by_pid.get(pid) is True:
+                    already_on_pids.append(pid)
+                else:
+                    await pace_bulk_status_call(write_idx, potential_writes)
+                    write_idx += 1
+                    try:
+                        await client.set_product_active(pid, True)
+                    except Exception as exc:
+                        logger.error(
+                            "/unpause_all failed enabling Digiseller listing #{}: {}",
+                            pid,
+                            exc,
+                        )
+                        reason_counts["digiseller_enable_failed"] = (
+                            reason_counts.get("digiseller_enable_failed", 0) + 1
+                        )
+                        continue
 
                 async with sf() as session:
                     listing_upd = await session.scalar(
@@ -5883,7 +5946,11 @@ async def cmd_unpause_all(
                     if listing_upd is not None:
                         listing_upd.is_active = True
                     await clear_listing_pause_reason(session, pid)
+                    await session.commit()
                 reactivated_pids.append(pid)
+    finally:
+        if owns_http and active_http is not None:
+            await active_http.aclose()
 
     still_paused_total = sum(reason_counts.values())
     reasons_str = (
@@ -5894,8 +5961,21 @@ async def cmd_unpause_all(
     dry_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
     lines = [
         f"🔄 Unpause All Summary{dry_tag} | ملخص إعادة التفعيل الجماعي",
-        f"Reactivated: {len(reactivated_pids)} | Still paused: {still_paused_total} ({reasons_str})",
     ]
+    if remaining_count > 0:
+        lines.append(
+            f"Reactivated: {len(reactivated_pids)} | Remaining: {remaining_count} — send /unpause_all once more to finish"
+        )
+        if still_paused_total > 0:
+            lines.append(f"• Still paused (checked): {still_paused_total} ({reasons_str})")
+    else:
+        lines.append(
+            f"Reactivated: {len(reactivated_pids)} | Still paused: {still_paused_total} ({reasons_str})"
+        )
+    if already_on_pids:
+        lines.append(
+            f"• Already ON on Digiseller (DB synced without write): {len(already_on_pids)}"
+        )
     if reactivated_pids:
         pid_preview = ", ".join(f"#{pid}" for pid in reactivated_pids[:20])
         if len(reactivated_pids) > 20:

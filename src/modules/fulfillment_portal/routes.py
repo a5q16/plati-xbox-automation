@@ -1009,6 +1009,8 @@ async def cron_fast(
                     xbox_client,
                     bot,
                     admin_id=settings.TELEGRAM_ADMIN_ID,
+                    batch_cap=4,
+                    time_budget_seconds=25.0,
                 )
         except Exception as exc:
             logger.exception("/api/cron/fast auto_reactivation failed: {}", exc)

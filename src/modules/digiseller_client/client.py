@@ -1574,6 +1574,17 @@ class DigisellerClient:
             data, "rows", "products", "product", "goods", "content", "items"
         )
 
+    async def list_seller_products(
+        self,
+        page: int = 1,
+        rows: int = 100,
+    ) -> list[dict[str, Any]]:
+        """
+        Alias for ``get_seller_goods`` returning the seller's Digiseller products.
+        POST /api/seller-goods
+        """
+        return await self.get_seller_goods(page=page, rows=rows)
+
     async def get_bulk_products_info(
         self,
         product_ids: list[int],
@@ -1581,73 +1592,83 @@ class DigisellerClient:
         """
         Fetch USD product prices and metadata via POST /api/products/list2 (base_currency="USD").
         """
-        if not product_ids:
+        unique_ids = list(dict.fromkeys(int(pid) for pid in product_ids if int(pid) > 0))
+        if not unique_ids:
             return {}
 
-        payload: dict[str, Any] = {
-            "ids": [int(pid) for pid in product_ids],
-            "base_currency": "USD",
-            "currency": "USD",
-            "lang": "en-US",
-        }
+        token: Optional[str] = None
         if self._auth.is_configured:
-            payload["token"] = await self._auth.get_token(http=self._http)
-
-        data = await self._request(
-            "POST",
-            "/api/products/list2",
-            requires_auth=False,
-            json_body=payload,
-            context="get_bulk_products_info",
-        )
-        items = _extract_list_payload(data, "products", "content", "items")
+            token = await self._auth.get_token(http=self._http)
 
         result: dict[int, DigisellerProduct] = {}
-        for item in items:
-            pid = _to_int(_first_not_none(item.get("id"), item.get("product_id")), default=0)
-            if pid <= 0:
-                continue
+        for idx in range(0, len(unique_ids), 100):
+            chunk = unique_ids[idx : idx + 100]
+            payload: dict[str, Any] = {
+                "ids": chunk,
+                "base_currency": "USD",
+                "currency": "USD",
+                "lang": "en-US",
+            }
+            if token:
+                payload["token"] = token
 
-            prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
-            default_prices = prices.get("default") if isinstance(prices.get("default"), dict) else {}
-            base_currency = str(item.get("base_currency") or "").upper()
-            raw_price = _first_not_none(
-                item.get("price_usd"),
-                item.get("base_price") if base_currency == "USD" else None,
-                default_prices.get("USD"),
-                prices.get("USD"),
-                item.get("price"),
+            data = await self._request(
+                "POST",
+                "/api/products/list2",
+                requires_auth=False,
+                json_body=payload,
+                context="get_bulk_products_info",
             )
-            price_usd = _to_decimal_2dp(raw_price) or Decimal("0.00")
+            items = _extract_list_payload(data, "products", "content", "items")
 
-            status_val = _first_not_none(
-                item.get("is_active"),
-                item.get("enabled"),
-                item.get("is_available"),
-            )
-            is_active = status_val not in (0, "0", False, "disabled")
+            for item in items:
+                pid = _to_int(_first_not_none(item.get("id"), item.get("product_id")), default=0)
+                if pid <= 0:
+                    continue
 
-            sub_raw = item.get("subcategory_id")
-            result[pid] = DigisellerProduct(
-                product_id=pid,
-                name=str(item.get("name") or item.get("title") or ""),
-                price_usd=price_usd,
-                category_id=_to_int(item.get("category_id"), default=0),
-                subcategory_id=_to_int(sub_raw, default=0) if sub_raw is not None else None,
-                is_active=is_active,
-                code_count=_to_int(
-                    _first_not_none(item.get("num_in_stock"), item.get("code_count")),
-                    default=0,
-                ),
-                sales_count=_to_int(
-                    _first_not_none(
-                        item.get("cnt_sell"),
-                        item.get("sales_count"),
-                        item.get("sells"),
+                prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
+                default_prices = prices.get("default") if isinstance(prices.get("default"), dict) else {}
+                base_currency = str(item.get("base_currency") or "").upper()
+                raw_price = _first_not_none(
+                    item.get("price_usd"),
+                    item.get("base_price") if base_currency == "USD" else None,
+                    default_prices.get("USD"),
+                    prices.get("USD"),
+                    item.get("price"),
+                )
+                price_usd = _to_decimal_2dp(raw_price) or Decimal("0.00")
+
+                status_val = _first_not_none(
+                    item.get("is_active"),
+                    item.get("enabled"),
+                    item.get("is_available"),
+                )
+                is_active = status_val not in (0, "0", False, "false", "disabled", "inactive")
+                state_str = str(item.get("status") or item.get("state") or "").strip().lower()
+                if state_str in {"disabled", "inactive", "hidden", "off"}:
+                    is_active = False
+
+                sub_raw = item.get("subcategory_id")
+                result[pid] = DigisellerProduct(
+                    product_id=pid,
+                    name=str(item.get("name") or item.get("title") or ""),
+                    price_usd=price_usd,
+                    category_id=_to_int(item.get("category_id"), default=0),
+                    subcategory_id=_to_int(sub_raw, default=0) if sub_raw is not None else None,
+                    is_active=is_active,
+                    code_count=_to_int(
+                        _first_not_none(item.get("num_in_stock"), item.get("code_count")),
+                        default=0,
                     ),
-                    default=0,
-                ),
-            )
+                    sales_count=_to_int(
+                        _first_not_none(
+                            item.get("cnt_sell"),
+                            item.get("sales_count"),
+                            item.get("sells"),
+                        ),
+                        default=0,
+                    ),
+                )
         return result
 
     async def check_positive_review(

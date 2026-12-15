@@ -42,9 +42,11 @@ from src.modules.market_scanner.plati_analyzer import PlatiAnalyzer
 from src.modules.market_scanner.repricer import RepriceRunResult, RepricerService
 from src.modules.market_scanner.scanner_service import (
     LAST_REACTIVATION_CHECK_KEY,
+    REACTIVATION_BATCH_STATE_KEY,
     ScanResult,
     ScannerService,
     diagnose_account_coverage,
+    find_low_balance_guard_targets,
     format_quota_guard_alert,
     pace_bulk_status_call,
     save_listing_pause_reason,
@@ -532,21 +534,13 @@ class BotScheduler:
             )
             reset_count = int(reset_res.rowcount or 0)
             if reset_count > 0:
-                last_react = await session.get(SystemSetting, LAST_REACTIVATION_CHECK_KEY)
-                if last_react is not None:
-                    await session.delete(last_react)
+                for key in (LAST_REACTIVATION_CHECK_KEY, REACTIVATION_BATCH_STATE_KEY):
+                    row = await session.get(SystemSetting, key)
+                    if row is not None:
+                        await session.delete(row)
             await session.flush()
 
             accounts = list((await session.scalars(select(MSAccount))).all())
-            active_rows = (
-                await session.execute(
-                    select(DigisellerListing, XboxGame)
-                    .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
-                    .where(DigisellerListing.is_active.is_(True))
-                    .order_by(DigisellerListing.id.asc())
-                )
-            ).all()
-
             max_active_balance = max(
                 (
                     Decimal(str(acc.balance_usd))
@@ -556,34 +550,14 @@ class BotScheduler:
                 default=Decimal("0.00"),
             ).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
 
-            for listing, game in active_rows:
-                if (
-                    (getattr(listing, "fulfillment_mode", "on_demand") or "on_demand")
-                    .strip()
-                    .lower()
-                    == "stocked"
-                ):
-                    continue
-                xbox_us_price = _resolve_xbox_price(game)
-                coverage = diagnose_account_coverage(
-                    accounts,
-                    xbox_us_price,
-                    now=now_utc,
-                    max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
-                    max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
-                    max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
-                )
-                if coverage.eligible_account is None:
-                    uncovered.append(
-                        (
-                            listing.id,
-                            listing.digiseller_product_id,
-                            game.product_id,
-                            game.title,
-                            xbox_us_price,
-                            coverage.failure_reason or "low_balance",
-                        )
-                    )
+            uncovered, checked_listings_count = await find_low_balance_guard_targets(
+                session,
+                accounts,
+                now=now_utc,
+                max_gifts_24h=settings.MAX_GIFTS_PER_ACCOUNT_24H,
+                max_gifts_14d=settings.MAX_GIFTS_PER_ACCOUNT_14D,
+                max_balance_usd=settings.MAX_ACCOUNT_BALANCE_USD,
+            )
 
         paused_pids: list[int] = []
         quota_paused: list[tuple[int, str, str, Decimal]] = []
@@ -709,14 +683,14 @@ class BotScheduler:
             "Hourly maintenance complete: quotas_reset={}, active_checked={}, "
             "quota_paused={}, low_balance_paused={}, pause_failed={}",
             reset_count,
-            len(active_rows),
+            checked_listings_count,
             len(quota_paused),
             len(low_balance_paused),
             len(failed_pids),
         )
         return {
             "reset_count": reset_count,
-            "checked_listings": len(active_rows),
+            "checked_listings": checked_listings_count,
             "paused_product_ids": paused_pids,
             "quota_paused_product_ids": [item[0] for item in quota_paused],
             "low_balance_paused_product_ids": [item[0] for item in low_balance_paused],
