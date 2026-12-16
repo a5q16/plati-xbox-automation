@@ -36,6 +36,7 @@ from sqlalchemy import select
 
 from src.core.config import settings
 from src.core.exceptions import DigisellerAPIError, PanicStopError
+from src.core.ops_log import record_ops_activity_with_factory
 from src.core.pricing import calculate_min_sell_price, calculate_net_profit
 from src.core.schemas import CompetitorListing, ListingPauseAlert, XboxGameData, XboxGameInfo
 from src.db.models import (
@@ -2276,6 +2277,10 @@ async def _revert_opportunity_status(
         logger.error("Failed reverting opp #{} status to {}: {}", opp_id, status_value, exc)
 
 
+PAUSE_BATCH_CAP = 6
+PAUSE_BATCH_PACE_SECONDS = 1.2
+
+
 async def pause_listings_from_alerts(
     *,
     session_factory: SessionFactory,
@@ -2283,23 +2288,36 @@ async def pause_listings_from_alerts(
     bot: Any,
     alerts: list[ListingPauseAlert],
     admin_id: Optional[int] = None,
+    max_pauses: Optional[int] = PAUSE_BATCH_CAP,
+    pace_delay_seconds: float = PAUSE_BATCH_PACE_SECONDS,
 ) -> tuple[list[int], list[tuple[int, str]]]:
     """
-    Pause every DigisellerListing flagged in ``alerts`` via DigisellerClient,
-    mark ``is_active=False`` in DB, and send an urgent Telegram alert to admin.
+    Pause up to ``max_pauses`` (default 6) DigisellerListings flagged in ``alerts``
+    per invocation with ``1.2s`` pacing and atomic per-listing DB commits of
+    ``is_active=False`` + ``LISTING_PAUSE_REASON:{pid}``.
+
+    Logs all pause events into ``OPS_ACTIVITY_LOG``. When ``TELEGRAM_QUIET_MODE``
+    is ``True``, routine pause notifications are suppressed while unexpected API
+    errors send at most 1 concise grouped error summary per run.
     """
     if not alerts:
         return [], []
 
     target_admin = admin_id if admin_id is not None else settings.TELEGRAM_ADMIN_ID
-    paused_pids: list[int] = []
-    failed: list[tuple[int, str]] = []
+    cap = int(max_pauses) if max_pauses is not None and int(max_pauses) > 0 else len(alerts)
+    batch = list(alerts[:cap])
+    remaining_alerts = max(0, len(alerts) - len(batch))
 
-    total_alerts = len(alerts)
+    paused_pids: list[int] = []
+    paused_alerts: list[ListingPauseAlert] = []
+    failed: list[tuple[int, str]] = []
+    failed_lines: list[str] = []
+
     async with resolve_digiseller_client(digiseller_client, session_factory) as client:
-        for idx, alert in enumerate(alerts):
-            await pace_bulk_status_call(idx, total_alerts)
-            pid = alert.digiseller_product_id
+        for idx, alert in enumerate(batch):
+            if idx > 0 and pace_delay_seconds > 0 and not settings.DRY_RUN:
+                await asyncio.sleep(pace_delay_seconds)
+            pid = int(alert.digiseller_product_id)
             try:
                 await client.set_product_active(pid, False)
             except Exception as exc:
@@ -2309,15 +2327,9 @@ async def pause_listings_from_alerts(
                     exc,
                 )
                 failed.append((pid, str(exc)))
-                if bot is not None and target_admin > 0:
-                    await send_telegram_text(
-                        bot,
-                        target_admin,
-                        f"🚨 URGENT: Failed to pause listing #{pid} ({alert.title})\n"
-                        f"• Reason: {alert.reason} — {alert.detail}\n"
-                        f"• Error: {exc}\n"
-                        "Listing remains active in DB for retry!",
-                    )
+                failed_lines.append(
+                    f"#{pid} ({alert.title} [{alert.reason}]): {exc}"
+                )
                 continue
 
             async with session_factory() as session:
@@ -2326,6 +2338,12 @@ async def pause_listings_from_alerts(
                     .where(DigisellerListing.id == alert.listing_id)
                     .with_for_update()
                 )
+                if listing is None:
+                    listing = await session.scalar(
+                        select(DigisellerListing)
+                        .where(DigisellerListing.digiseller_product_id == pid)
+                        .with_for_update()
+                    )
                 if listing is not None:
                     listing.is_active = False
                     await save_listing_pause_reason(
@@ -2334,21 +2352,55 @@ async def pause_listings_from_alerts(
                         reason=alert.reason,
                         xbox_product_id=alert.xbox_product_id,
                     )
+                await session.commit()
 
             paused_pids.append(pid)
-            sale_end_str = (
-                alert.sale_end_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                if alert.sale_end_at is not None
-                else "N/A"
+            paused_alerts.append(alert)
+
+    if paused_alerts:
+        reasons_summary = ", ".join(
+            f"#{a.digiseller_product_id}({a.reason})" for a in paused_alerts
+        )
+        await record_ops_activity_with_factory(
+            session_factory,
+            category="pause",
+            level="INFO",
+            message=(
+                f"Paused {len(paused_alerts)} listing(s): {reasons_summary}"
+                + (
+                    f" [remaining_queued={remaining_alerts}]"
+                    if remaining_alerts > 0
+                    else ""
+                )
+            ),
+            details={
+                "paused_product_ids": paused_pids,
+                "remaining_queued": remaining_alerts,
+                "reasons": {
+                    str(a.digiseller_product_id): a.reason for a in paused_alerts
+                },
+            },
+        )
+
+        if bot is not None and target_admin > 0 and not settings.TELEGRAM_QUIET_MODE:
+            mode_note = (
+                "\n• Mode: DRY_RUN=True (API pause simulated; DB marked inactive)"
+                if settings.DRY_RUN
+                else ""
             )
-            mode_note = "\n• Mode: DRY_RUN=True (API pause simulated; DB marked inactive)" if settings.DRY_RUN else ""
-            if bot is not None and target_admin > 0:
+            if len(paused_alerts) == 1 and remaining_alerts == 0:
+                alert = paused_alerts[0]
+                sale_end_str = (
+                    alert.sale_end_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    if alert.sale_end_at is not None
+                    else "N/A"
+                )
                 await send_telegram_text(
                     bot,
                     target_admin,
                     f"🚨 URGENT LISTING PAUSED | إيقاف عرض عاجل\n\n"
                     f"• Game: {alert.title} ({alert.xbox_product_id})\n"
-                    f"• Digiseller Product ID: {pid}\n"
+                    f"• Digiseller Product ID: {alert.digiseller_product_id}\n"
                     f"• Reason: {alert.reason}\n"
                     f"• Detail: {alert.detail}\n"
                     f"• Listing Price: ${alert.current_listing_price_usd:.2f} | "
@@ -2356,6 +2408,40 @@ async def pause_listings_from_alerts(
                     f"• Current Net Profit: ${alert.current_net_profit_usd:.2f}\n"
                     f"• Sale End (UTC): {sale_end_str}{mode_note}",
                 )
+            else:
+                item_lines = [
+                    f"• #{a.digiseller_product_id} | {a.title} ({a.xbox_product_id}) — "
+                    f"{a.reason} (${a.current_listing_price_usd:.2f}, cost ${a.current_xbox_cost_usd:.2f})"
+                    for a in paused_alerts
+                ]
+                rem_note = (
+                    f"\n⏳ Queued for next 2m tick: {remaining_alerts}"
+                    if remaining_alerts > 0
+                    else ""
+                )
+                await send_telegram_text(
+                    bot,
+                    target_admin,
+                    f"🚨 URGENT LISTING PAUSED ({len(paused_alerts)} listings) | إيقاف عروض عاجل\n\n"
+                    + "\n".join(item_lines)
+                    + f"{rem_note}{mode_note}",
+                )
+
+    if failed:
+        err_msg = (
+            f"🚨 URGENT: Failed to pause {len(failed)} listing(s) "
+            "(remained active in DB for retry):\n"
+            + "\n".join(f"• {line}" for line in failed_lines[:8])
+        )
+        await record_ops_activity_with_factory(
+            session_factory,
+            category="pause",
+            level="ERROR",
+            message=err_msg,
+            details={"failed_product_ids": [pid for pid, _ in failed]},
+        )
+        if bot is not None and target_admin > 0:
+            await send_telegram_text(bot, target_admin, err_msg)
 
     return paused_pids, failed
 

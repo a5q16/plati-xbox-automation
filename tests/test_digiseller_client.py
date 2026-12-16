@@ -1419,9 +1419,10 @@ async def test_fix_categories_fix_attributes_and_dead_listing_audit(monkeypatch,
 async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
     """
     Verify DigisellerClient.set_product_active() detects HTTP 400 async task queue
-    limit errors, retries up to 3 times with (2.0s, 4.0s, 6.0s) backoff, and
+    limit errors, retries up to 4 times with (3.0s, 6.0s, 10.0s, 15.0s) backoff, and
     raises immediately on non-queue-limit errors.
     """
+    from datetime import datetime, timezone
     from src.modules.digiseller_client import client as client_mod
 
     monkeypatch.setattr(settings, "DRY_RUN", False)
@@ -1437,7 +1438,7 @@ async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
         "(Maximum number of tasks in the queue: 10)"
     )
 
-    # 1. Fails 3 times with HTTP 400 queue limit, succeeds on 4th attempt
+    # 1. Fails 4 times with HTTP 400 queue limit, succeeds on 5th attempt
     attempts = {"count": 0}
 
     def handler_eventual_ok(request: httpx.Request) -> httpx.Response:
@@ -1446,7 +1447,7 @@ async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
             return httpx.Response(200, json={"retval": 0, "token": "tok-q-retry"})
         if path == "/api/product/edit/V2/status":
             attempts["count"] += 1
-            if attempts["count"] <= 3:
+            if attempts["count"] <= 4:
                 return httpx.Response(400, text=queue_err_body)
             return httpx.Response(200, json={"retval": 0})
         raise AssertionError(f"Unexpected path: {path}")
@@ -1456,10 +1457,10 @@ async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
         client = DigisellerClient(auth, http)
         await client.set_product_active(6500001, False)
 
-    assert attempts["count"] == 4
-    assert sleeps == [2.0, 4.0, 6.0]
+    assert attempts["count"] == 5
+    assert sleeps == [3.0, 6.0, 10.0, 15.0]
 
-    # 2. Fails all 4 attempts -> raises DigisellerAPIError(400) after 3 retries
+    # 2. Fails all 5 attempts -> raises DigisellerAPIError(400) after 4 retries
     sleeps.clear()
     attempts["count"] = 0
 
@@ -1478,8 +1479,8 @@ async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
             await client.set_product_active(6500002, True)
 
     assert exc_info.value.code == 400
-    assert attempts["count"] == 4
-    assert sleeps == [2.0, 4.0, 6.0]
+    assert attempts["count"] == 5
+    assert sleeps == [3.0, 6.0, 10.0, 15.0]
 
     # 3. Other HTTP 400 errors (not queue limit) do NOT sleep/retry
     sleeps.clear()
@@ -1502,5 +1503,116 @@ async def test_set_product_active_retries_on_queue_limit_http_400(monkeypatch):
     assert exc_info2.value.code == 400
     assert other_attempts["count"] == 1
     assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_list_seller_sales_msk_plus_1h_buffer_and_queue_serializer_budget(monkeypatch):
+    """
+    Regression tests for Task 1 & Task 2:
+      1. list_seller_sales() defaults date_start to (now_msk - 24h) and date_finish to
+         (now_msk + 1h) strictly in MSK (UTC+3), so a sale paid at 10:00 UTC (11:00 CET /
+         13:00 MSK) queries up to 14:00:00 MSK and is NEVER delayed 3 hours by a UTC window.
+      2. Concurrent/back-to-back set_product_active and update_prices_bulk writes are
+         serialized with >= 1.0s spacing, and digiseller_write_budget aborts retries early
+         when remaining serverless wall-clock budget < next backoff.
+    """
+    from datetime import datetime, timezone
+    from src.modules.digiseller_client import client as client_mod
+    from src.modules.digiseller_client.client import digiseller_write_budget
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+
+    captured_sales_bodies: list[dict] = []
+    write_events: list[str] = []
+    fake_mono = {"t": 1000.0}
+    recorded_sleeps: list[float] = []
+
+    monkeypatch.setattr(client_mod, "_queue_monotonic", lambda: fake_mono["t"])
+
+    async def advancing_sleep(delay: float) -> None:
+        recorded_sleeps.append(round(delay, 2))
+        fake_mono["t"] += delay
+
+    monkeypatch.setattr(client_mod.asyncio, "sleep", advancing_sleep)
+
+    queue_err_body = (
+        "The limit of tasks in the queue has been exceeded "
+        "(Maximum number of tasks in the queue: 10)"
+    )
+    price_attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "tok-msk-ser"})
+        if path == "/api/seller-sells/v2":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_sales_bodies.append(body)
+            return httpx.Response(
+                200,
+                json={"retval": 0, "rows": [{"invoice_id": "309108211", "date_pay": "2026-12-16 13:00:05"}]},
+            )
+        if path == "/api/product/edit/V2/status":
+            write_events.append(f"status@{fake_mono['t']:.1f}")
+            return httpx.Response(200, json={"retval": 0})
+        if path == "/api/product/edit/prices":
+            price_attempts["count"] += 1
+            write_events.append(f"prices#{price_attempts['count']}@{fake_mono['t']:.1f}")
+            if price_attempts["count"] == 1:
+                return httpx.Response(400, text=queue_err_body)
+            return httpx.Response(200, json={"retval": 0})
+        raise AssertionError(f"Unexpected path: {path}")
+
+    auth = DigisellerAuth(seller_id=1460977, api_key="test_api_key")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DigisellerClient(auth, http)
+
+        # Order #14 incident timestamp: 11:00 CET = 10:00 UTC = 13:00 MSK
+        incident_utc = datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc)
+        sales_res = await client.list_seller_sales(now=incident_utc)
+        assert sales_res["rows"][0]["invoice_id"] == "309108211"
+        assert len(captured_sales_bodies) == 1
+        sent_body = captured_sales_bodies[0]
+        # 10:00 UTC == 13:00 MSK -> lookback 24h = 2026-12-15 13:00:00, finish +1h = 2026-12-16 14:00:00
+        assert sent_body["date_start"] == "2026-12-15 13:00:00"
+        assert sent_body["date_finish"] == "2026-12-16 14:00:00"
+        expected_sign = auth.build_sales_signature(
+            product_ids=None,
+            date_start="2026-12-15 13:00:00",
+            date_finish="2026-12-16 14:00:00",
+            returned=0,
+            page=1,
+            rows=50,
+        )
+        assert sent_body["sign"] == expected_sign
+
+        # Concurrent status + bulk-price writes must serialize with 1.0s spacing & 3.0s retry backoff
+        await asyncio.gather(
+            client.set_product_active(6445070, False),
+            client.update_prices_bulk({6496210: Decimal("31.99")}),
+        )
+        assert write_events == [
+            "status@1000.0",
+            "prices#1@1001.0",
+            "prices#2@1004.0",
+        ]
+        assert recorded_sleeps == [1.0, 3.0]
+
+    # Wall-clock budget guard: if remaining budget (2.0s) < first backoff (3.0s), abort immediately
+    recorded_sleeps.clear()
+
+    def always_full(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/api/apilogin":
+            return httpx.Response(200, json={"retval": 0, "token": "tok-budget"})
+        return httpx.Response(400, text=queue_err_body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_full)) as http2:
+        client2 = DigisellerClient(auth, http2)
+        with digiseller_write_budget(2.0):
+            with pytest.raises(DigisellerAPIError) as exc_budget:
+                await client2.set_product_active(6445070, False)
+        assert exc_budget.value.code == 400
+        assert recorded_sleeps == []
 
 

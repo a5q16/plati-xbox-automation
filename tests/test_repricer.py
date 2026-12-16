@@ -169,6 +169,7 @@ def configured_settings(monkeypatch) -> bytes:
     monkeypatch.setattr(settings, "ENCRYPTION_KEY", key_bytes.decode("ascii"))
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", ADMIN_ID)
     monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
     monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
     monkeypatch.setattr(settings, "DIGISELLER_API_KEY", "TEST_API_KEY")
     monkeypatch.setattr(settings, "DRY_RUN", True)

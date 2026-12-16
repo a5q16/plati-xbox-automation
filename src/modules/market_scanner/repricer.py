@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
 from src.core.exceptions import PanicStopError
+from src.core.ops_log import record_ops_activity
 from src.core.pricing import calculate_min_sell_price, calculate_net_profit
 from src.core.schemas import CompetitorListing
 from src.db.models import (
@@ -1793,6 +1794,7 @@ class RepricerService:
             result.history_skipped_count = skip_cnt
             history_dirty = rec_cnt > 0
 
+        bulk_write_failed = False
         if prices_to_update:
             try:
                 await digiseller_client.update_prices_bulk(prices_to_update)
@@ -1800,6 +1802,7 @@ class RepricerService:
                 result.panic_stopped = True
                 return result
             except Exception as exc:
+                bulk_write_failed = True
                 logger.error("Repricer bulk price update failed: {}", exc)
                 result.errors.append(f"Digiseller update_prices_bulk failed: {exc}")
             else:
@@ -1820,6 +1823,26 @@ class RepricerService:
             or result.anomaly_count > 0
             or bool(result.errors)
         )
+
+        if has_notifiable_event:
+            await record_ops_activity(
+                session,
+                category="repricer",
+                level="ERROR" if bulk_write_failed else "INFO",
+                message=(
+                    f"Repricer cycle: checked={result.checked_count}, "
+                    f"updated={result.updated_count}, stop_loss={result.stop_loss_count}, "
+                    f"anomalies={result.anomaly_count}, errors={len(result.errors)}"
+                ),
+                now=now_utc,
+                details={
+                    "checked_count": result.checked_count,
+                    "updated_count": result.updated_count,
+                    "stop_loss_count": result.stop_loss_count,
+                    "anomaly_count": result.anomaly_count,
+                    "errors": list(result.errors)[:5],
+                },
+            )
 
         sig_keys = [
             reprice_last_sig_key(item.digiseller_product_id)
@@ -1860,6 +1883,21 @@ class RepricerService:
         )
 
         if bot is not None and target_admin > 0:
+            if settings.TELEGRAM_QUIET_MODE and not notify_on_no_changes:
+                if bulk_write_failed:
+                    from src.modules.telegram_bot._helpers import send_telegram_text
+
+                    err_lines = "\n".join(f"• {e}" for e in result.errors[:5])
+                    await send_telegram_text(
+                        bot,
+                        target_admin,
+                        f"🚨 AUTO-REPRICER API ERROR (checked={result.checked_count}):\n{err_lines}",
+                    )
+                elif has_notifiable_event:
+                    result.notification_suppressed = True
+                await save_reprice_signatures(session, result)
+                return result
+
             if notify_on_no_changes:
                 should_notify = True
             elif not has_notifiable_event:

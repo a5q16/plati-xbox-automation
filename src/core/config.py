@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_ADMIN_ID: int = 0
+    TELEGRAM_QUIET_MODE: bool = True
+
+    # ------------------------------------------------------------------ #
+    #  Sleeping / Dead Listing Auto-Cleanup                                #
+    # ------------------------------------------------------------------ #
+    DEAD_LISTING_MIN_AGE_DAYS: int = 7
+    DEAD_LISTING_MAX_VIEWS: int = 10
 
     # ------------------------------------------------------------------ #
     #  Database                                                            #

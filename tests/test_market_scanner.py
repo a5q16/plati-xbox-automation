@@ -4789,6 +4789,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
     mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
     mock_bot = MagicMock()
     mock_bot.send_message = AsyncMock()
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
 
     async with db() as session:
         summary = await check_and_reactivate_paused_listings(
@@ -5195,6 +5196,7 @@ async def test_soft_quota_never_pauses_listings_and_reactivates_legacy_quota_exh
         sent_texts.append(text)
 
     mock_bot.send_message = AsyncMock(side_effect=_send_msg)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
     mock_digi = MagicMock()
     mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
 
@@ -5310,6 +5312,7 @@ async def test_auto_reactivation_commit_before_telegram_batch_cap_4_and_no_spam(
     )
 
     monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
     monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
     monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_ID", 987654321)
@@ -5785,4 +5788,258 @@ async def test_auto_reactivation_impulse_tier_and_stocked_low_balance_guard(
             select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445071)
         )
         assert empty_row is not None and empty_row.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_cleanup_sleeping_listings_retires_dead_skips_protected_and_blocks_reactivation(
+    db, monkeypatch
+):
+    """
+    Regression tests for Task 4:
+      1. cleanup_sleeping_listings() strictly skips:
+         - AUTO_SYNC_IGNORED:* partner listings
+         - stocked listings (fulfillment_mode='stocked' or stock > 0)
+         - young listings (< DEAD_LISTING_MIN_AGE_DAYS = 7 days)
+         - listings with sales > 0 (DB Order or live Digiseller sales)
+         - listings with views >= DEAD_LISTING_MAX_VIEWS (10)
+      2. Retires sleeping on_demand listings with 0 sales & < 10 views (and falls back
+         to 0 sales + age >= 7d + competitor undercut below breakeven when live Digiseller
+         API returns views=None), disabling on Digiseller, setting listing.is_active=False,
+         setting LISTING_PAUSE_REASON:{pid} = 'retired_dead', and logging to OPS_ACTIVITY_LOG.
+      3. 'retired_dead' listings are permanently excluded from BOTH
+         check_and_reactivate_paused_listings() AND /unpause_all (cmd_unpause_all).
+      4. Verifies 1-day rate limit on run_daily_sleeping_listings_cleanup_if_due() and
+         --cleanup-sleeping CLI flag parsing in scripts/fix_categories.py.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from scripts.fix_categories import _parse_args as parse_fix_cat_args
+    from src.core.ops_log import load_ops_activity_log
+    from src.core.schemas import CompetitorListing, XboxGameData
+    from src.db.models import InventoryLot, MSAccountStatus, Order, OrderStatus
+    from src.modules.market_scanner import scanner_service as scanner_mod
+    from src.modules.market_scanner.scanner_service import (
+        RETIRED_DEAD_REASON,
+        check_and_reactivate_paused_listings,
+        cleanup_sleeping_listings,
+        listing_pause_reason_key,
+        parse_listing_pause_reason,
+        run_daily_sleeping_listings_cleanup_if_due,
+    )
+    from src.modules.telegram_bot.handlers import cmd_unpause_all
+
+    cli_args = parse_fix_cat_args(["--cleanup-sleeping", "--apply"])
+    assert cli_args.cleanup_sleeping is True
+    assert cli_args.apply is True
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", True)
+    monkeypatch.setattr(settings, "DEAD_LISTING_MIN_AGE_DAYS", 7)
+    monkeypatch.setattr(settings, "DEAD_LISTING_MAX_VIEWS", 10)
+    monkeypatch.setattr(settings, "DEFAULT_FUNDING_RATE", 0.85)
+    monkeypatch.setattr(settings, "TOTAL_FEE_PCT", 0.05)
+
+    async def fast_sleep(_d: float) -> None:
+        return None
+
+    monkeypatch.setattr(scanner_mod.asyncio, "sleep", fast_sleep)
+
+    now = datetime(2026, 12, 16, 18, 0, 0, tzinfo=timezone.utc)
+    old_created = now - timedelta(days=14)
+    young_created = now - timedelta(days=3)
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="deadclean@outlook.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="direct://deadclean@outlook.com",
+                balance_usd=200.00,
+                funding_rate=0.85,
+                status=MSAccountStatus.active.value,
+            )
+        )
+        specs = [
+            ("9NPARTNER001", 950001, "Partner Ignored Game", "on_demand", old_created),
+            ("9NSTOCKED002", 950002, "Stocked Protected Game", "stocked", old_created),
+            ("9NYOUNG00003", 950003, "Young 3d Game", "on_demand", young_created),
+            ("9NHASSALES04", 950004, "Has Sales Game", "on_demand", old_created),
+            ("9NHIGHVIEW05", 950005, "High Views 25 Game", "on_demand", old_created),
+            ("9NSLEEPING06", 950006, "Sleeping 0 Sales 4 Views", "on_demand", old_created),
+            ("9NFALLBACK07", 950007, "No Views Undercut Fallback", "on_demand", old_created),
+        ]
+        for xid, pid, title, mode, c_at in specs:
+            session.add(
+                XboxGame(
+                    product_id=xid,
+                    title=title,
+                    edition="Standard",
+                    us_list_price_usd=39.99,
+                    us_sale_price_usd=20.00,  # breakeven = (20 * 0.85) / 0.95 = $17.90
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                )
+            )
+            await session.flush()
+            lot_id = None
+            if mode == "stocked":
+                lot = InventoryLot(
+                    xbox_product_id=xid,
+                    digiseller_product_id=pid,
+                    supplier_channel="manual_stock",
+                    quantity_total=2,
+                    quantity_remaining=2,
+                    unit_cost_usd=15.00,
+                    purchased_at=old_created,
+                )
+                session.add(lot)
+                await session.flush()
+                lot_id = lot.id
+            session.add(
+                DigisellerListing(
+                    digiseller_product_id=pid,
+                    xbox_product_id=xid,
+                    current_price_usd=24.99,
+                    is_active=True,
+                    fulfillment_mode=mode,
+                    inventory_lot_id=lot_id,
+                    created_at=c_at,
+                )
+            )
+        session.add(SystemSetting(key="AUTO_SYNC_IGNORED:950001", value="1"))
+        session.add(
+            Order(
+                invoice_id="INV-HAS-SALE-4",
+                unique_code="CAFEBABE00000004",
+                digiseller_product_id=950004,
+                xbox_product_id="9NHASSALES04",
+                sell_price_usd=24.99,
+                status=OrderStatus.delivered.value,
+            )
+        )
+        await session.commit()
+
+    product_data_by_pid = {
+        950005: {"product": {"id": 950005, "statistics": {"sales": 0, "views": 25}}},
+        950006: {"product": {"id": 950006, "statistics": {"sales": 0, "views": 4}}},
+        # Live Digiseller API shape: no views field in statistics!
+        950007: {"product": {"id": 950007, "statistics": {"sales": 0, "sales_hidden": 0}}},
+    }
+    mock_digi = MagicMock()
+    mock_digi.SUPPORTS_REMOTE_PRODUCT_DELETE = False
+    mock_digi.get_product_data = AsyncMock(side_effect=lambda pid: product_data_by_pid.get(int(pid)))
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+
+    mock_analyzer = MagicMock()
+    mock_analyzer.find_key_competitors = AsyncMock(
+        return_value=[
+            CompetitorListing(
+                product_id=888777,
+                title="No Views Undercut Fallback Xbox Key",
+                price_usd=Decimal("12.50"),  # < $17.90 breakeven!
+                sales_count=40,
+                seller_id=99911,
+                seller_name="CheapRival",
+            )
+        ]
+    )
+
+    # 1. dry_run_only=True flags 950006 & 950007 with zero remote writes or DB mutations
+    async with db() as session:
+        dry_res = await cleanup_sleeping_listings(
+            session,
+            mock_digi,
+            dry_run_only=True,
+            now=now,
+            plati_analyzer=mock_analyzer,
+        )
+    assert dry_res["flagged_product_ids"] == [950006, 950007]
+    assert dry_res["retired_product_ids"] == []
+    assert dry_res["skipped_reasons"][950001] == "partner_ignored"
+    assert dry_res["skipped_reasons"][950002] == "stocked_listing"
+    assert dry_res["skipped_reasons"][950003] == "under_min_age_7d"
+    assert dry_res["skipped_reasons"][950004] == "has_sales"
+    assert "views_above_max" in dry_res["skipped_reasons"][950005]
+    mock_digi.set_product_active.assert_not_awaited()
+
+    # 2. Live daily hook retires 950006 & 950007 as 'retired_dead', logs to OPS_ACTIVITY_LOG,
+    #    and rate-limits repeat calls within 24 hours
+    live_res = await run_daily_sleeping_listings_cleanup_if_due(
+        db,
+        mock_digi,
+        plati_analyzer=mock_analyzer,
+        now=now,
+    )
+    assert live_res["skipped_rate_limited"] is False
+    assert live_res["retired_product_ids"] == [950006, 950007]
+    mock_digi.set_product_active.assert_any_await(950006, False)
+    mock_digi.set_product_active.assert_any_await(950007, False)
+    assert mock_digi.set_product_active.await_count == 2
+
+    rate_lim = await run_daily_sleeping_listings_cleanup_if_due(
+        db,
+        mock_digi,
+        plati_analyzer=mock_analyzer,
+        now=now + timedelta(hours=6),
+    )
+    assert rate_lim["skipped_rate_limited"] is True
+
+    async with db() as session:
+        for pid in (950006, 950007):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is False
+            pr = await session.get(SystemSetting, listing_pause_reason_key(pid))
+            meta = parse_listing_pause_reason(pr.value if pr else None)
+            assert meta is not None and meta["reason"] == RETIRED_DEAD_REASON
+
+        ops = await load_ops_activity_log(session)
+        assert any(e["category"] == "dead_cleanup" and "950006" in e["message"] for e in ops)
+
+    # 3. Even if Xbox drops cost to $5.00 (super profitable!), neither auto-reactivation
+    #    nor /unpause_all may EVER re-enable 'retired_dead' listings!
+    mock_digi.set_product_active.reset_mock()
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        side_effect=lambda xid: XboxGameData(
+            product_id=xid,
+            title="Cheap Renewed Sale",
+            edition="Standard",
+            us_list_price_usd=Decimal("39.99"),
+            us_sale_price_usd=Decimal("5.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=10),
+            is_giftable=True,
+        )
+    )
+
+    async with db() as session:
+        react_res = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            now=now + timedelta(hours=1),
+            force=True,
+        )
+    assert react_res["reactivated_product_ids"] == []
+    assert react_res["skipped_reasons"][950006] == "ineligible_reason:retired_dead"
+    assert react_res["skipped_reasons"][950007] == "ineligible_reason:retired_dead"
+    mock_digi.set_product_active.assert_not_awaited()
+
+    unpause_replies: list[str] = []
+    msg = SimpleNamespace(
+        chat=SimpleNamespace(id=987654321),
+        bot=None,
+        answer=AsyncMock(side_effect=lambda text, **_: unpause_replies.append(text)),
+    )
+    await cmd_unpause_all(
+        msg,  # type: ignore[arg-type]
+        session_factory=db,
+        digiseller_client=mock_digi,
+        xbox_catalog=mock_xbox,
+    )
+    assert any("Reactivated: 0" in r for r in unpause_replies)
+    mock_digi.set_product_active.assert_not_awaited()
 

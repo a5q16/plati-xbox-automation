@@ -34,15 +34,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 from loguru import logger
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
+from src.core.ops_log import record_ops_activity
 from src.core.pricing import (
     calculate_min_sell_price,
     calculate_net_profit,
 )
+from src.modules.digiseller_client.client import extract_product_views
 from src.modules.ms_gifter_worker.account_selector import (
     partition_funded_accounts,
     select_eligible_ms_account,
@@ -61,6 +63,7 @@ from src.db.models import (
     MSAccountStatus,
     MarketOpportunity,
     OpportunityStatus,
+    Order,
     SystemSetting,
     XboxGame,
 )
@@ -82,6 +85,9 @@ LISTING_PAUSE_REASON_PREFIX = "LISTING_PAUSE_REASON:"
 LISTING_FLOOR_PREFIX = "LISTING_FLOOR:"
 LAST_REACTIVATION_CHECK_KEY = "LAST_REACTIVATION_CHECK"
 REACTIVATION_BATCH_STATE_KEY = "REACTIVATION_BATCH_STATE"
+LAST_DEAD_LISTING_CLEANUP_KEY = "LAST_DEAD_LISTING_CLEANUP"
+DEAD_CLEANUP_INTERVAL_HOURS = 24
+RETIRED_DEAD_REASON = "retired_dead"
 AUTO_REACTIVATE_REASONS = frozenset(
     {"sale_expiring_soon", "sale_expired", "low_balance", "quota_exhausted"}
 )
@@ -1004,6 +1010,7 @@ def normalize_auto_pause_reason(raw_reason: str) -> str:
         "low_balance",
         "quota_exhausted",
         "negative_margin",
+        RETIRED_DEAD_REASON,
     ):
         return cleaned
     if cleaned == "profit_below_minimum":
@@ -1804,6 +1811,35 @@ async def check_and_reactivate_paused_listings(
 
     result["remaining_paused"] = remaining_paused
 
+    enable_errors = [
+        err
+        for pid, reason in result["skipped_reasons"].items()
+        if reason == "digiseller_enable_failed"
+        for err in result["errors"]
+        if err.startswith(f"#{pid}:")
+    ]
+    if enable_errors:
+        err_summary = (
+            f"🚨 AUTO-REACTIVATION API ERROR ({len(enable_errors)} listing(s) failed enable):\n"
+            + "\n".join(f"• {e}" for e in enable_errors[:8])
+        )
+        await record_ops_activity(
+            session,
+            category="reactivation",
+            level="ERROR",
+            message=err_summary,
+            now=now_utc,
+            details={"errors": enable_errors[:8]},
+        )
+        await session.commit()
+        if bot is not None and target_admin > 0:
+            try:
+                from src.modules.telegram_bot._helpers import send_telegram_text
+
+                await send_telegram_text(bot, target_admin, err_summary)
+            except Exception as exc:
+                logger.warning("Auto-reactivation error Telegram notify failed: {}", exc)
+
     if reactivated_entries:
         dry_tag = " [DRY_RUN]" if settings.DRY_RUN else ""
         if len(reactivated_entries) == 1:
@@ -1827,8 +1863,21 @@ async def check_and_reactivate_paused_listings(
             )
         notice = "\n".join(lines)
 
+        await record_ops_activity(
+            session,
+            category="reactivation",
+            level="INFO",
+            message=notice,
+            now=now_utc,
+            details={
+                "reactivated_product_ids": list(result["reactivated_product_ids"]),
+                "remaining_paused": remaining_paused,
+            },
+        )
+        await session.commit()
+
         logger.info(notice)
-        if bot is not None and target_admin > 0:
+        if bot is not None and target_admin > 0 and not settings.TELEGRAM_QUIET_MODE:
             try:
                 from src.modules.telegram_bot._helpers import send_telegram_text
 
@@ -1841,6 +1890,567 @@ async def check_and_reactivate_paused_listings(
                 )
 
     return result
+
+
+def _extract_product_sales_from_payload(payload: Any) -> Optional[int]:
+    """Extract live product sales count from a DigisellerProduct or raw /data dict."""
+    if payload is None:
+        return None
+    if hasattr(payload, "sales_count"):
+        raw_sc = getattr(payload, "sales_count", None)
+        if raw_sc is not None:
+            try:
+                return int(raw_sc)
+            except (TypeError, ValueError):
+                return None
+    if not isinstance(payload, dict):
+        return None
+    prod = payload.get("product") if isinstance(payload.get("product"), dict) else payload
+    stats = prod.get("statistics") if isinstance(prod.get("statistics"), dict) else {}
+    if stats.get("sales_hidden") in (1, "1", True) or prod.get("cnt_sell_hidden") in (1, "1", True):
+        return -1
+    for raw in (
+        stats.get("sales"),
+        stats.get("sells"),
+        prod.get("cnt_sell"),
+        prod.get("sales_count"),
+        payload.get("cnt_sell"),
+        payload.get("sales_count"),
+    ):
+        if raw is not None and not isinstance(raw, (dict, list, bool)):
+            try:
+                return int(float(str(raw).strip()))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _parse_int_id_list_safe(raw_json: Optional[str]) -> list[int]:
+    if not raw_json or not isinstance(raw_json, str):
+        return []
+    try:
+        loaded = json.loads(raw_json)
+    except ValueError:
+        return []
+    if not isinstance(loaded, list):
+        return []
+    out: list[int] = []
+    for item in loaded:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in out:
+            out.append(val)
+    return out
+
+
+async def cleanup_sleeping_listings(
+    session: AsyncSession,
+    digiseller_client: Any,
+    *,
+    dry_run_only: bool = False,
+    delete_remote: bool = True,
+    now: Optional[datetime] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    min_age_days: Optional[int] = None,
+    max_views: Optional[int] = None,
+    batch_cap: Optional[int] = 6,
+    limit: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Safely retire sleeping bot-managed ``on_demand`` listings (``0 sales`` AND
+    ``views < DEAD_LISTING_MAX_VIEWS`` after ``DEAD_LISTING_MIN_AGE_DAYS`` grace period).
+
+    Verified Digiseller API Behavior & Fallbacks:
+      1. **Views API Limitation:** Live Digiseller Seller API endpoints (``GET /api/products/{id}/data``,
+         ``POST /api/products/list2``, ``POST /api/seller-goods``) do NOT expose per-product page views.
+         When ``views`` IS provided (e.g. ``cnt_views``/``views`` in response or test doubles),
+         evaluates ``sales == 0 and views < DEAD_LISTING_MAX_VIEWS``. When ``views is None``,
+         falls back safely to ``sales == 0`` after ``DEAD_LISTING_MIN_AGE_DAYS`` days PLUS
+         a competitor undercut check (``cheapest_competitor_usd < xbox_breakeven_usd`` via
+         locked ``src/core/pricing.py``).
+      2. **Product Deletion API Limitation:** Official Digiseller Seller API (``POST /api/product/edit/V2/status``)
+         only accepts ``"enabled"`` or ``"disabled"`` (no remote product-delete endpoint exists).
+         Unless ``digiseller_client`` explicitly supports ``delete_product(pid)`` with
+         ``SUPPORTS_REMOTE_PRODUCT_DELETE=True`` and ``delete_remote=True``, permanently
+         disables the listing on Digiseller via ``set_product_active(pid, False)``, marks
+         ``listing.is_active = False``, sets ``LISTING_PAUSE_REASON:{pid} = "retired_dead"``
+         (excluded from ``check_and_reactivate_paused_listings`` and ``/unpause_all``),
+         and logs to ``OPS_ACTIVITY_LOG``.
+
+    Strict Safety Exclusions (NEVER touched):
+      - ``AUTO_SYNC_IGNORED:*`` partner listings
+      - ``stocked`` listings (``fulfillment_mode == 'stocked'`` or ``stock_count > 0``)
+      - Listings with ``sales > 0`` (DB orders OR live Digiseller sales, or hidden sales)
+      - Listings younger than ``DEAD_LISTING_MIN_AGE_DAYS`` days
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    eff_min_age_days = max(
+        0,
+        int(
+            min_age_days
+            if min_age_days is not None
+            else settings.DEAD_LISTING_MIN_AGE_DAYS
+        ),
+    )
+    eff_max_views = max(
+        0,
+        int(
+            max_views
+            if max_views is not None
+            else settings.DEAD_LISTING_MAX_VIEWS
+        ),
+    )
+    age_cutoff = now_utc - timedelta(days=eff_min_age_days)
+
+    summary: dict[str, Any] = {
+        "dry_run_only": bool(dry_run_only),
+        "skipped_panic": False,
+        "scanned_count": 0,
+        "evaluated_count": 0,
+        "flagged_product_ids": [],
+        "retired_product_ids": [],
+        "remaining_flagged": 0,
+        "skipped_reasons": {},
+        "items": [],
+        "errors": [],
+    }
+
+    if await is_panic_stopped(session):
+        summary["skipped_panic"] = True
+        return summary
+
+    active_rows = (
+        await session.execute(
+            select(DigisellerListing, XboxGame, InventoryLot)
+            .join(XboxGame, DigisellerListing.xbox_product_id == XboxGame.product_id)
+            .outerjoin(InventoryLot, DigisellerListing.inventory_lot_id == InventoryLot.id)
+            .where(DigisellerListing.is_active.is_(True))
+            .order_by(DigisellerListing.id.asc())
+        )
+    ).all()
+    if limit is not None and int(limit) > 0:
+        active_rows = active_rows[: int(limit)]
+
+    summary["scanned_count"] = len(active_rows)
+    if not active_rows:
+        return summary
+
+    ignored_rows = (
+        await session.scalars(
+            select(SystemSetting).where(SystemSetting.key.startswith("AUTO_SYNC_IGNORED:"))
+        )
+    ).all()
+    ignored_pids: set[int] = set()
+    for row in ignored_rows:
+        suffix = str(row.key or "")[len("AUTO_SYNC_IGNORED:") :].strip()
+        if suffix.isdigit() and str(row.value or "").strip().lower() not in ("0", "false", "no"):
+            ignored_pids.add(int(suffix))
+
+    order_rows = (
+        await session.execute(
+            select(Order.digiseller_product_id, func.count(Order.id)).group_by(
+                Order.digiseller_product_id
+            )
+        )
+    ).all()
+    db_order_counts: dict[int, int] = {
+        int(pid): int(cnt or 0) for pid, cnt in order_rows if pid is not None
+    }
+
+    pre_candidates: list[tuple[DigisellerListing, XboxGame, Optional[InventoryLot], float]] = []
+    for listing, game, lot in active_rows:
+        pid = int(getattr(listing, "digiseller_product_id", 0) or 0)
+        if pid <= 0:
+            summary["skipped_reasons"][pid] = "invalid_pid"
+            continue
+        if pid in ignored_pids:
+            summary["skipped_reasons"][pid] = "partner_ignored"
+            continue
+        if is_stocked_listing(listing, lot):
+            summary["skipped_reasons"][pid] = "stocked_listing"
+            continue
+
+        created_utc = _ensure_utc(getattr(listing, "created_at", None))
+        if created_utc is None or created_utc > age_cutoff:
+            summary["skipped_reasons"][pid] = f"under_min_age_{eff_min_age_days}d"
+            continue
+
+        age_days = round((now_utc - created_utc).total_seconds() / 86400.0, 2)
+        if db_order_counts.get(pid, 0) > 0:
+            summary["skipped_reasons"][pid] = "has_sales"
+            continue
+
+        pre_candidates.append((listing, game, lot, age_days))
+
+    if not pre_candidates:
+        return summary
+
+    accounts = list(
+        (
+            await session.scalars(
+                select(MSAccount).where(MSAccount.status == MSAccountStatus.active.value)
+            )
+        ).all()
+    )
+    default_rate = settings.default_funding_rate_decimal
+    rate_row = await session.get(SystemSetting, "DEFAULT_FUNDING_RATE")
+    if rate_row is not None and rate_row.value.strip():
+        try:
+            parsed_rate = float(rate_row.value.strip())
+            if math.isfinite(parsed_rate) and 0.0 < parsed_rate <= 1.0:
+                default_rate = Decimal(str(parsed_rate))
+        except ValueError:
+            pass
+
+    cache_keys = [f"PLATI_COMP_CACHE:{game.product_id.upper()}" for _, game, _, _ in pre_candidates]
+    cache_rows = (
+        await session.scalars(select(SystemSetting).where(SystemSetting.key.in_(cache_keys)))
+    ).all()
+    comp_cache_by_xbox: dict[str, dict[str, Any]] = {}
+    for row in cache_rows:
+        try:
+            parsed_c = json.loads(row.value)
+            if isinstance(parsed_c, dict):
+                comp_cache_by_xbox[row.key[len("PLATI_COMP_CACHE:") :]] = parsed_c
+        except ValueError:
+            pass
+
+    bulk_fn = _resolve_async_client_method(digiseller_client, "get_bulk_products_info")
+    data_fn = _resolve_async_client_method(digiseller_client, "get_product_data")
+    goods_fn = _resolve_async_client_method(digiseller_client, "get_seller_goods") or (
+        _resolve_async_client_method(digiseller_client, "list_seller_products")
+    )
+
+    cand_pids = [int(l.digiseller_product_id) for l, _, _, _ in pre_candidates]
+    bulk_map: dict[int, Any] = {}
+    if bulk_fn is not None and cand_pids:
+        try:
+            raw_bulk = await bulk_fn(cand_pids)
+            if isinstance(raw_bulk, dict):
+                bulk_map = {int(k): v for k, v in raw_bulk.items()}
+        except Exception as exc:
+            logger.debug("cleanup_sleeping_listings bulk info probe failed: {}", exc)
+
+    goods_by_pid: dict[int, dict[str, Any]] = {}
+    if not bulk_map and goods_fn is not None:
+        try:
+            try:
+                raw_goods = await goods_fn(page=1, rows=200)
+            except TypeError:
+                raw_goods = await goods_fn()
+            if isinstance(raw_goods, (list, tuple)):
+                for g_item in raw_goods:
+                    if isinstance(g_item, dict):
+                        g_pid = next(
+                            (
+                                g_item.get(k)
+                                for k in ("id_goods", "product_id", "id")
+                                if g_item.get(k) is not None
+                            ),
+                            None,
+                        )
+                        if g_pid is not None:
+                            try:
+                                goods_by_pid[int(g_pid)] = g_item
+                            except (TypeError, ValueError):
+                                pass
+        except Exception as exc:
+            logger.debug("cleanup_sleeping_listings seller_goods probe failed: {}", exc)
+
+    own_seller_id = int(settings.DIGISELLER_SELLER_ID or 0)
+    flagged_targets: list[tuple[DigisellerListing, XboxGame, dict[str, Any]]] = []
+
+    for listing, game, lot, age_days in pre_candidates:
+        pid = int(listing.digiseller_product_id)
+        summary["evaluated_count"] += 1
+
+        bulk_entry = bulk_map.get(pid)
+        goods_entry = goods_by_pid.get(pid)
+        live_sales = _extract_product_sales_from_payload(bulk_entry)
+        if live_sales is None and goods_entry is not None:
+            live_sales = _extract_product_sales_from_payload(goods_entry)
+
+        live_views = extract_product_views(bulk_entry)
+        if live_views is None and goods_entry is not None:
+            live_views = extract_product_views(goods_entry)
+
+        if (live_sales is None or live_views is None) and data_fn is not None:
+            try:
+                pd_payload = await data_fn(pid)
+            except Exception as exc:
+                logger.debug("cleanup_sleeping_listings get_product_data({}) failed: {}", pid, exc)
+                pd_payload = None
+            if pd_payload is not None:
+                if live_sales is None:
+                    live_sales = _extract_product_sales_from_payload(pd_payload)
+                if live_views is None:
+                    live_views = extract_product_views(pd_payload)
+
+        if live_sales is not None and live_sales < 0:
+            # Hidden sales count on Digiseller — fail-safe never retire
+            summary["skipped_reasons"][pid] = "sales_hidden"
+            continue
+
+        total_sales = max(int(live_sales or 0), db_order_counts.get(pid, 0))
+        if total_sales > 0:
+            summary["skipped_reasons"][pid] = "has_sales"
+            continue
+
+        xbox_cost, eff_rate, _ = resolve_listing_cost_and_rate(
+            listing,
+            game,
+            accounts,
+            inventory_lot=lot,
+            now=now_utc,
+            default_rate=default_rate,
+        )
+        breakeven_usd = calculate_min_sell_price(
+            xbox_us_price_usd=xbox_cost,
+            funding_rate=eff_rate,
+            min_profit_usd=Decimal("0.00"),
+            total_fee_pct=settings.total_fee_decimal,
+        )
+
+        cheapest_comp_usd: Optional[Decimal] = None
+        should_retire = False
+        trigger = ""
+
+        if live_views is not None:
+            if live_views >= eff_max_views:
+                summary["skipped_reasons"][pid] = f"views_above_max({live_views}>={eff_max_views})"
+                continue
+            should_retire = True
+            trigger = f"zero_sales_low_views(views={live_views}<{eff_max_views})"
+        else:
+            # Live Digiseller API does not expose views -> documented fallback:
+            # 0 sales after DEAD_LISTING_MIN_AGE_DAYS + competitor undercut below breakeven
+            excl_ids = set(_parse_int_id_list_safe(getattr(listing, "excluded_competitor_ids", None)))
+            excl_ids.add(pid)
+            cached_meta = comp_cache_by_xbox.get(game.product_id.upper()) or {}
+            for raw_ex in cached_meta.get("excluded_pids") or []:
+                try:
+                    excl_ids.add(int(raw_ex))
+                except (TypeError, ValueError):
+                    pass
+
+            if plati_analyzer is not None:
+                try:
+                    comps = await plati_analyzer.find_key_competitors(
+                        game.title, edition=game.edition
+                    )
+                    valid_prices = [
+                        _round2(Decimal(str(c.price_usd)))
+                        for c in comps
+                        if int(c.product_id) not in excl_ids
+                        and (
+                            own_seller_id <= 0
+                            or getattr(c, "seller_id", None) != own_seller_id
+                        )
+                        and Decimal(str(c.price_usd)) > Decimal("0.00")
+                    ]
+                    if valid_prices:
+                        cheapest_comp_usd = min(valid_prices)
+                except Exception as exc:
+                    logger.debug(
+                        "cleanup_sleeping_listings competitor check failed for #{}: {}",
+                        pid,
+                        exc,
+                    )
+
+            if cheapest_comp_usd is None and bulk_fn is not None:
+                pinned_ids = _parse_int_id_list_safe(getattr(listing, "pinned_competitor_ids", None))
+                cached_comp_ids = [
+                    int(x)
+                    for x in (cached_meta.get("competitor_pids") or [])
+                    if isinstance(x, (int, str)) and str(x).isdigit() and int(x) > 0
+                ]
+                probe_comp_ids = [
+                    cid
+                    for cid in dict.fromkeys([*pinned_ids, *cached_comp_ids])
+                    if cid not in excl_ids
+                ]
+                if probe_comp_ids:
+                    try:
+                        comp_bulk = await bulk_fn(probe_comp_ids[:10])
+                        if isinstance(comp_bulk, dict):
+                            comp_prices = [
+                                _round2(Decimal(str(getattr(cp, "price_usd", cp.get("price_usd") if isinstance(cp, dict) else 0))))
+                                for cp in comp_bulk.values()
+                                if (
+                                    getattr(cp, "is_active", True)
+                                    if not isinstance(cp, dict)
+                                    else _extract_dict_product_active(cp)
+                                )
+                            ]
+                            pos_prices = [p for p in comp_prices if p > Decimal("0.00")]
+                            if pos_prices:
+                                cheapest_comp_usd = min(pos_prices)
+                    except Exception as exc:
+                        logger.debug(
+                            "cleanup_sleeping_listings cached competitor list2 check failed for #{}: {}",
+                            pid,
+                            exc,
+                        )
+
+            if cheapest_comp_usd is not None and cheapest_comp_usd < breakeven_usd:
+                should_retire = True
+                trigger = (
+                    f"zero_sales_undercut_below_breakeven"
+                    f"(comp=${cheapest_comp_usd:.2f}<breakeven=${breakeven_usd:.2f};views_api_unavailable)"
+                )
+            else:
+                summary["skipped_reasons"][pid] = "views_unavailable_not_undercut"
+                continue
+
+        if should_retire:
+            item_meta: dict[str, Any] = {
+                "pid": pid,
+                "xbox_product_id": game.product_id,
+                "title": game.title,
+                "age_days": age_days,
+                "sales_count": total_sales,
+                "views_count": live_views,
+                "breakeven_usd": f"{breakeven_usd:.2f}",
+                "cheapest_comp_usd": (
+                    f"{cheapest_comp_usd:.2f}" if cheapest_comp_usd is not None else None
+                ),
+                "trigger": trigger,
+                "retired": False,
+                "remote_action": "dry_run" if dry_run_only else "pending",
+            }
+            summary["flagged_product_ids"].append(pid)
+            summary["items"].append(item_meta)
+            flagged_targets.append((listing, game, item_meta))
+
+    if dry_run_only or not flagged_targets:
+        return summary
+
+    cap = (
+        int(batch_cap)
+        if batch_cap is not None and int(batch_cap) > 0
+        else len(flagged_targets)
+    )
+    to_retire = flagged_targets[:cap]
+    summary["remaining_flagged"] = max(0, len(flagged_targets) - len(to_retire))
+
+    supports_delete = bool(
+        delete_remote
+        and getattr(digiseller_client, "SUPPORTS_REMOTE_PRODUCT_DELETE", False)
+    )
+    delete_fn = (
+        _resolve_async_client_method(digiseller_client, "delete_product")
+        if supports_delete
+        else None
+    )
+    disable_fn = _resolve_async_client_method(digiseller_client, "set_product_active")
+
+    for idx, (listing, game, item_meta) in enumerate(to_retire):
+        pid = int(listing.digiseller_product_id)
+        if idx > 0 and not settings.DRY_RUN:
+            await asyncio.sleep(1.2)
+        try:
+            if delete_fn is not None:
+                await delete_fn(pid)
+                remote_action = "deleted"
+            elif disable_fn is not None:
+                await disable_fn(pid, False)
+                remote_action = "disabled"
+            else:
+                remote_action = "local_only"
+        except Exception as exc:
+            logger.error(
+                "cleanup_sleeping_listings failed disabling/deleting product_id={}: {}",
+                pid,
+                exc,
+            )
+            summary["errors"].append(f"#{pid}: {exc}")
+            item_meta["remote_action"] = f"error:{exc}"
+            continue
+
+        listing.is_active = False
+        await save_listing_pause_reason(
+            session,
+            pid,
+            reason=RETIRED_DEAD_REASON,
+            xbox_product_id=game.product_id,
+            paused_at=now_utc,
+        )
+        await session.commit()
+
+        item_meta["retired"] = True
+        item_meta["remote_action"] = remote_action
+        summary["retired_product_ids"].append(pid)
+
+    if summary["retired_product_ids"]:
+        await record_ops_activity(
+            session,
+            category="dead_cleanup",
+            level="INFO",
+            message=(
+                f"Retired {len(summary['retired_product_ids'])} sleeping listing(s) "
+                f"as {RETIRED_DEAD_REASON}: {summary['retired_product_ids']}"
+            ),
+            now=now_utc,
+            details={
+                "retired_product_ids": list(summary["retired_product_ids"]),
+                "remaining_flagged": summary["remaining_flagged"],
+            },
+        )
+        await session.commit()
+
+    return summary
+
+
+async def run_daily_sleeping_listings_cleanup_if_due(
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+    digiseller_client: Any,
+    *,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+    now: Optional[datetime] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    1-day rate-limited automatic sleeping-listings cleanup hook for the 24/7 VPS worker.
+    Commits ``LAST_DEAD_LISTING_CLEANUP`` immediately before any external API calls.
+    """
+    now_utc = _ensure_utc(now) or datetime.now(tz=timezone.utc)
+    async with session_factory() as session:
+        if await is_panic_stopped(session):
+            return {"skipped_panic": True, "skipped_rate_limited": False, "retired_product_ids": []}
+
+        last_row = await session.get(SystemSetting, LAST_DEAD_LISTING_CLEANUP_KEY)
+        if not force and last_row is not None and last_row.value.strip():
+            last_dt = _parse_scan_lock_until(last_row.value)
+            if (
+                last_dt is not None
+                and last_dt <= now_utc
+                and (now_utc - last_dt) < timedelta(hours=DEAD_CLEANUP_INTERVAL_HOURS)
+            ):
+                return {
+                    "skipped_panic": False,
+                    "skipped_rate_limited": True,
+                    "retired_product_ids": [],
+                }
+
+        await _upsert_system_setting(
+            session, LAST_DEAD_LISTING_CLEANUP_KEY, now_utc.isoformat()
+        )
+        await session.commit()
+
+        res = await cleanup_sleeping_listings(
+            session,
+            digiseller_client,
+            dry_run_only=False,
+            delete_remote=True,
+            now=now_utc,
+            plati_analyzer=plati_analyzer,
+        )
+        res["skipped_rate_limited"] = False
+        return res
 
 
 class ScannerService:

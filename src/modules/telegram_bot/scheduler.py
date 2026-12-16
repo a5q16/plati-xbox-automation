@@ -8,6 +8,7 @@ APScheduler-driven background jobs for Module C:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from datetime import datetime, timedelta, timezone
@@ -24,8 +25,10 @@ from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
 from src.core.exceptions import DigisellerAPIError, DigisellerPaymentUnverifiedError
+from src.core.ops_log import record_ops_activity, record_ops_activity_with_factory
 from src.db.models import (
     DigisellerListing,
+    InventoryLot,
     MSAccount,
     MarketOpportunity,
     OpportunityStatus,
@@ -35,6 +38,7 @@ from src.db.models import (
     XboxGame,
 )
 from src.modules.digiseller_client.client import (
+    SALES_FINISH_BUFFER_HOURS,
     DigisellerClient,
     is_real_digiseller_unique_code,
 )
@@ -241,6 +245,7 @@ class BotScheduler:
     JOB_HOURLY_ID = "quota_reset_and_low_balance_guard"
     JOB_CHAT_REDIRECT_ID = "sales_chat_redirect_worker"
     JOB_REPRICER_ID = "competitive_auto_repricer"
+    JOB_DEAD_CLEANUP_ID = "daily_sleeping_listings_cleanup"
 
     def __init__(
         self,
@@ -328,6 +333,15 @@ class BotScheduler:
             coalesce=True,
             max_instances=1,
         )
+        self._scheduler.add_job(
+            self._safe_run_dead_cleanup_job,
+            trigger=IntervalTrigger(hours=24),
+            id=self.JOB_DEAD_CLEANUP_ID,
+            name="Daily Sleeping Listings Auto-Cleanup",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
 
     def start(self) -> None:
         """Start the underlying AsyncIOScheduler if not already running."""
@@ -370,6 +384,36 @@ class BotScheduler:
             await self.run_auto_repricer()
         except Exception as exc:
             logger.exception("Scheduled Job 4 (Competitive Auto-Repricer) failed: {}", exc)
+
+    async def _safe_run_dead_cleanup_job(self) -> None:
+        try:
+            await self.run_daily_dead_listing_cleanup()
+        except Exception as exc:
+            logger.exception("Scheduled Job 5 (Daily Sleeping Listings Cleanup) failed: {}", exc)
+
+    async def run_daily_dead_listing_cleanup(
+        self,
+        *,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """
+        Job 5 (every 24 hours, rate-limited in DB via ``LAST_DEAD_LISTING_CLEANUP``):
+          Retire bot-managed ``on_demand`` sleeping listings (``0 sales`` & ``< 10 views``
+          or competitor-undercut fallback after ``DEAD_LISTING_MIN_AGE_DAYS``).
+        """
+        from src.modules.market_scanner.scanner_service import (
+            run_daily_sleeping_listings_cleanup_if_due,
+        )
+
+        async with resolve_digiseller_client(
+            self._digiseller_client, self._session_factory
+        ) as client:
+            return await run_daily_sleeping_listings_cleanup_if_due(
+                self._session_factory,
+                client,
+                plati_analyzer=self._plati_analyzer,
+                now=now,
+            )
 
     async def run_auto_repricer(
         self,
@@ -563,10 +607,12 @@ class BotScheduler:
         quota_paused: list[tuple[int, str, str, Decimal]] = []
         low_balance_paused: list[tuple[int, str, str, Decimal]] = []
         failed_pids: list[int] = []
+        failed_details: list[str] = []
         target_admin = self._target_admin_id()
+        batch_uncovered = uncovered[:6]
+        remaining_uncovered = max(0, len(uncovered) - len(batch_uncovered))
 
-        if uncovered:
-            total_uncovered = len(uncovered)
+        if batch_uncovered:
             async with resolve_digiseller_client(
                 self._digiseller_client, self._session_factory
             ) as client:
@@ -577,8 +623,9 @@ class BotScheduler:
                     title,
                     xbox_us_price,
                     pause_reason,
-                ) in enumerate(uncovered):
-                    await pace_bulk_status_call(idx, total_uncovered)
+                ) in enumerate(batch_uncovered):
+                    if idx > 0 and not settings.DRY_RUN:
+                        await asyncio.sleep(1.2)
                     try:
                         await client.set_product_active(digi_pid, False)
                     except Exception as exc:
@@ -589,17 +636,7 @@ class BotScheduler:
                             exc,
                         )
                         failed_pids.append(digi_pid)
-                        if self._bot is not None and target_admin > 0:
-                            prefix = (
-                                "🚨 GIFT QUOTA GUARD ERROR"
-                                if pause_reason == "quota_exhausted"
-                                else "🚨 LOW-BALANCE GUARD ERROR"
-                            )
-                            await send_telegram_text(
-                                self._bot,
-                                target_admin,
-                                f"{prefix}: Failed to pause listing #{digi_pid} ({title}): {exc}",
-                            )
+                        failed_details.append(f"#{digi_pid} ({title}): {exc}")
                         continue
 
                     async with self._session_factory() as session:
@@ -617,6 +654,7 @@ class BotScheduler:
                                 xbox_product_id=xbox_pid,
                                 paused_at=now_utc,
                             )
+                        await session.commit()
 
                     paused_pids.append(digi_pid)
                     item_info = (digi_pid, xbox_pid, title, xbox_us_price)
@@ -625,7 +663,41 @@ class BotScheduler:
                     else:
                         low_balance_paused.append(item_info)
 
-            if self._bot is not None and target_admin > 0:
+            if paused_pids:
+                await record_ops_activity_with_factory(
+                    self._session_factory,
+                    category="pause",
+                    level="INFO",
+                    message=(
+                        f"Coverage Guard paused {len(paused_pids)} listing(s) "
+                        f"(low_balance={len(low_balance_paused)}, quota={len(quota_paused)}, "
+                        f"remaining={remaining_uncovered}): {paused_pids}"
+                    ),
+                    now=now_utc,
+                    details={
+                        "paused_product_ids": paused_pids,
+                        "max_active_balance_usd": f"{max_active_balance:.2f}",
+                        "remaining_uncovered": remaining_uncovered,
+                    },
+                )
+
+            if failed_details:
+                err_summary = (
+                    f"🚨 COVERAGE GUARD ERROR: Failed to pause {len(failed_details)} listing(s):\n"
+                    + "\n".join(f"• {line}" for line in failed_details[:8])
+                )
+                await record_ops_activity_with_factory(
+                    self._session_factory,
+                    category="pause",
+                    level="ERROR",
+                    message=err_summary,
+                    now=now_utc,
+                    details={"failed_product_ids": failed_pids},
+                )
+                if self._bot is not None and target_admin > 0:
+                    await send_telegram_text(self._bot, target_admin, err_summary)
+
+            if self._bot is not None and target_admin > 0 and not settings.TELEGRAM_QUIET_MODE:
                 if quota_paused:
                     quota_alert = format_quota_guard_alert(
                         len(quota_paused),
@@ -665,6 +737,11 @@ class BotScheduler:
                         if len(low_balance_paused) > 15
                         else ""
                     )
+                    rem_note = (
+                        f"\n• Queued for next tick: {remaining_uncovered}"
+                        if remaining_uncovered > 0
+                        else ""
+                    )
                     mode_note = (
                         "\n• Mode: DRY_RUN=True (API pause simulated; DB marked inactive)"
                         if settings.DRY_RUN
@@ -674,19 +751,20 @@ class BotScheduler:
                         self._bot,
                         target_admin,
                         f"⚠️ LOW-BALANCE GUARD: Paused {len(low_balance_paused)} listings | إيقاف عروض بسبب نقص الرصيد\n\n"
-                        f"{preview_lines}{extra_note}\n\n"
+                        f"{preview_lines}{extra_note}{rem_note}\n\n"
                         f"• Highest Active Account Balance: ${max_active_balance:.2f}\n"
                         f"👉 Top up an account or run /update_balance then /unpause_all.{mode_note}",
                     )
 
         logger.info(
             "Hourly maintenance complete: quotas_reset={}, active_checked={}, "
-            "quota_paused={}, low_balance_paused={}, pause_failed={}",
+            "quota_paused={}, low_balance_paused={}, pause_failed={}, remaining_uncovered={}",
             reset_count,
             checked_listings_count,
             len(quota_paused),
             len(low_balance_paused),
             len(failed_pids),
+            remaining_uncovered,
         )
         return {
             "reset_count": reset_count,
@@ -695,6 +773,7 @@ class BotScheduler:
             "quota_paused_product_ids": [item[0] for item in quota_paused],
             "low_balance_paused_product_ids": [item[0] for item in low_balance_paused],
             "failed_product_ids": failed_pids,
+            "remaining_uncovered": remaining_uncovered,
         }
 
     @staticmethod
@@ -738,7 +817,7 @@ class BotScheduler:
         client: Any,
         *,
         since_utc: datetime,
-        now_utc: datetime,
+        finish_utc: datetime,
     ) -> Any:
         """Fetch recent paid sales via list_seller_sales or get_recent_sales cleanly (live + mocked)."""
         list_fn = getattr(client, "list_seller_sales", None)
@@ -752,7 +831,7 @@ class BotScheduler:
             try:
                 return await list_fn(
                     date_start=since_utc,
-                    date_finish=now_utc,
+                    date_finish=finish_utc,
                     page=1,
                     rows=50,
                 )
@@ -762,7 +841,7 @@ class BotScheduler:
             try:
                 return await get_fn(
                     date_start=since_utc,
-                    date_finish=now_utc,
+                    date_finish=finish_utc,
                     returned=0,
                     page=1,
                     rows=50,
@@ -777,19 +856,21 @@ class BotScheduler:
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
         """
-        Job 3 (every 2 minutes / ``/api/cron/fast``):
-          Poll Digiseller paid sales via ``list_seller_sales`` / ``get_recent_sales``:
-            - Active tracked ``on_demand`` listings: create ``Order(status='new')``
-              idempotently on ``unique_code`` / ``invoice_id`` and immediately dispatch
-              Telegram Fulfillment Card via ``dispatch_assisted_order`` (zero external
-              ``.vercel.app`` link posted to Digiseller order chat).
-            - Active tracked ``stocked`` listings: instant Digiseller text inventory;
-              skip manual purchase fulfillment card.
-            - Untracked / inactive product IDs: skip safely without posting external links.
+        Job 3 (every 2 minutes / ``/api/cron/fast`` Step 1 / ``/api/cron/orders``):
+          Poll Digiseller paid sales via ``list_seller_sales`` / ``get_recent_sales``
+          using a 24h MSK lookback and ``now_msk + 1h`` safety buffer:
+            - Tracked ``on_demand`` listings (including temporarily DB-inactive listings
+              where a buyer completed payment, or ``stocked`` listings whose stock reached 0):
+              create ``Order(status='new')`` idempotently on ``unique_code`` / ``invoice_id``
+              and immediately dispatch Telegram Fulfillment Card via ``dispatch_assisted_order``.
+            - Active tracked ``stocked`` listings with remaining stock: instant Digiseller
+              text inventory; skip manual purchase fulfillment card.
+            - Untracked / ``AUTO_SYNC_IGNORED`` partner product IDs: skip safely.
             - Legacy rows omitting ``product_id``: preserve existing chat-redirect behavior.
         """
         now_utc = ensure_utc(now) or datetime.now(tz=timezone.utc)
         since_utc = now_utc - timedelta(hours=24)
+        finish_utc = now_utc + timedelta(hours=SALES_FINISH_BUFFER_HOURS)
 
         async with self._session_factory() as session:
             if await is_panic_stopped(session):
@@ -814,7 +895,7 @@ class BotScheduler:
             self._digiseller_client, self._session_factory
         ) as client:
             sales_payload = await self._fetch_sales_payload(
-                client, since_utc=since_utc, now_utc=now_utc
+                client, since_utc=since_utc, finish_utc=finish_utc
             )
 
             raw_rows: list[Any] = []
@@ -882,9 +963,24 @@ class BotScheduler:
                                 DigisellerListing.digiseller_product_id == digi_pid
                             )
                         )
-                        if listing is None or not listing.is_active:
+                        if listing is None:
                             logger.debug(
-                                "Sales poller: ignoring sale invoice={} for untracked/inactive product_id={}.",
+                                "Sales poller: ignoring sale invoice={} for untracked product_id={}.",
+                                invoice_id,
+                                digi_pid,
+                            )
+                            self._remember_processed_invoice(invoice_id)
+                            skipped_untracked += 1
+                            continue
+
+                        ignored_row = await session.get(
+                            SystemSetting, f"AUTO_SYNC_IGNORED:{digi_pid}"
+                        )
+                        if ignored_row is not None and str(
+                            ignored_row.value or ""
+                        ).strip().lower() in ("1", "true", "yes"):
+                            logger.debug(
+                                "Sales poller: ignoring sale invoice={} for AUTO_SYNC_IGNORED partner product_id={}.",
                                 invoice_id,
                                 digi_pid,
                             )
@@ -894,14 +990,36 @@ class BotScheduler:
 
                         mode = (listing.fulfillment_mode or "on_demand").strip().lower()
                         if mode == "stocked":
-                            logger.info(
-                                "Sales poller: stocked listing #{} sale invoice={} uses instant Digiseller codes; skipping manual purchase card.",
+                            lot = (
+                                await session.get(
+                                    InventoryLot, int(listing.inventory_lot_id)
+                                )
+                                if getattr(listing, "inventory_lot_id", None) is not None
+                                else None
+                            )
+                            has_depleted_lot = getattr(
+                                listing, "inventory_lot_id", None
+                            ) is not None and (
+                                lot is None
+                                or int(getattr(lot, "quantity_remaining", 0) or 0) <= 0
+                            )
+                            raw_stock_attr = getattr(listing, "stock_count", None)
+                            has_depleted_stock_attr = (
+                                raw_stock_attr is not None and int(raw_stock_attr) <= 0
+                            )
+                            if not has_depleted_lot and not has_depleted_stock_attr:
+                                logger.info(
+                                    "Sales poller: stocked listing #{} sale invoice={} uses instant Digiseller codes; skipping manual purchase card.",
+                                    digi_pid,
+                                    invoice_id,
+                                )
+                                skipped_stocked += 1
+                                continue
+                            logger.warning(
+                                "Sales poller: stocked listing #{} has 0 remaining stock; routing paid invoice={} through on-demand fulfillment!",
                                 digi_pid,
                                 invoice_id,
                             )
-                            self._remember_processed_invoice(invoice_id)
-                            skipped_stocked += 1
-                            continue
 
                         # Active on_demand listing -> idempotent Order check on unique_code OR invoice_id
                         existing_order = await session.scalar(

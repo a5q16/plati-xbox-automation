@@ -5857,6 +5857,8 @@ async def cmd_unpause_all(
         if not pause_meta:
             continue
         pause_reason = str(pause_meta.get("reason") or "").strip().lower()
+        if pause_reason == "retired_dead":
+            continue
         if is_stocked_listing(listing, lot):
             if is_reactivation_candidate_listing(listing, lot, pause_reason):
                 candidate_pids.append(pid)

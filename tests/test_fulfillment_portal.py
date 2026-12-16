@@ -899,6 +899,7 @@ async def test_cron_fast_sale_expiry_guard_pauses_expiring_and_expired_listings(
 
     monkeypatch.setattr(settings, "CRON_SECRET", "cron-expiry-secret")
     monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
     monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_HOURS", 3)
     monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
 
@@ -1680,4 +1681,195 @@ async def test_redeem_and_order_status_hide_manual_chat_sentinel_and_show_biling
         assert "https://digiseller.me/info/buy.asp?id_i=66112233" in body
         assert "btn-order-chat" in body
         assert "btn-leave-feedback" in body
-        assert 'id="xbox-key-box" class="key-box hidden"' in body
+        assert body.find('id="xbox-key-box" class="key-box hidden"') != -1 or 'id="xbox-key-box" class="key-box hidden"' in body
+
+
+async def test_cron_fast_executes_orders_poller_first_and_cron_orders_lightweight_endpoint(
+    db_setup, configured_settings: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Regression tests for Task 1:
+      1. /api/cron/fast executes Sales Poller + Chat unique_code capture FIRST (Step 1)
+         BEFORE Sale Expiry Guard, BEFORE RepricerService, and BEFORE Auto-Reactivation.
+      2. Even if a previously 'stocked' listing (#6445070 FC 27 Standard) has 0 remaining
+         InventoryLot stock (or is marked is_active=False in DB while buyer checkout finishes),
+         incoming paid sales are dispatched IMMEDIATELY without a 3-hour delay.
+      3. Dedicated GET /api/cron/orders (Bearer CRON_SECRET) runs ONLY the Sales Poller +
+         Chat unique_code capture with zero repricer/expiry/reactivation calls.
+    """
+    from datetime import datetime, timedelta, timezone
+    from src.db.models import InventoryLot
+    from src.modules.fulfillment_portal import routes as routes_mod
+
+    monkeypatch.setattr(settings, "CRON_SECRET", "orders-first-secret")
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", True)
+
+    now_utc = datetime.now(tz=timezone.utc)
+    async with db_setup() as session:
+        session.add(
+            XboxGame(
+                product_id="9NNFX161JGRJ",
+                title="EA SPORTS FC 27 Standard Edition",
+                edition="Standard",
+                us_list_price_usd=69.99,
+                us_sale_price_usd=20.99,
+                is_on_sale=True,
+                sale_end_at=now_utc + timedelta(hours=1),  # expiring within 3h!
+            )
+        )
+        session.add(
+            XboxGame(
+                product_id="9NEXPFAST001",
+                title="Expiring On-Demand Test Title",
+                edition="Standard",
+                us_list_price_usd=49.99,
+                us_sale_price_usd=14.99,
+                is_on_sale=True,
+                sale_end_at=now_utc + timedelta(hours=1),  # expiring within 3h!
+            )
+        )
+        await session.flush()
+
+        empty_lot = InventoryLot(
+            xbox_product_id="9NNFX161JGRJ",
+            digiseller_product_id=6445070,
+            supplier_channel="manual_stock",
+            quantity_total=3,
+            quantity_remaining=0,  # depleted stocked lot!
+            unit_cost_usd=20.00,
+        )
+        session.add(empty_lot)
+        await session.flush()
+
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=6445070,
+                xbox_product_id="9NNFX161JGRJ",
+                current_price_usd=29.99,
+                is_active=True,
+                fulfillment_mode="stocked",
+                inventory_lot_id=empty_lot.id,
+            )
+        )
+        session.add(
+            DigisellerListing(
+                digiseller_product_id=6496210,
+                xbox_product_id="9NEXPFAST001",
+                current_price_usd=22.99,
+                is_active=True,
+                fulfillment_mode="on_demand",
+            )
+        )
+        parsed = parse_account_line(
+            "fc27buyer@outlook.com|Pass!123|RT_FC|CID_FC|socks5://u:p@10.0.0.91:1080|150.00|0.70"
+        )
+        enc_pw, enc_sec = encrypt_account_credentials(parsed, key=configured_settings)
+        session.add(
+            MSAccount(
+                email=parsed.email,
+                encrypted_password=enc_pw,
+                encrypted_totp_secret=enc_sec,
+                proxy_url=parsed.proxy_url or "socks5://u:p@10.0.0.91:1080",
+                balance_usd=150.00,
+                funding_rate=0.70,
+                status=MSAccountStatus.active.value,
+            )
+        )
+
+    execution_order: list[str] = []
+    digiseller = MagicMock()
+
+    async def _list_sales(**kw: Any) -> dict[str, Any]:
+        execution_order.append("1_sales_poller")
+        # Verify date_finish carries the +1h safety buffer over date_start + 24h
+        if "date_start" in kw and "date_finish" in kw:
+            assert (kw["date_finish"] - kw["date_start"]) == timedelta(hours=25)
+        return {
+            "retval": 0,
+            "rows": [
+                {
+                    "invoice_id": "309108211",
+                    "product_id": 6445070,
+                    "unique_code": "",
+                    "price_usd": 29.99,
+                    "returned": 0,
+                }
+            ],
+        }
+
+    digiseller.list_seller_sales = AsyncMock(side_effect=_list_sales)
+    digiseller.get_chat_messages = AsyncMock(return_value=[])
+    digiseller.verify_unique_code = AsyncMock()
+    digiseller.set_product_active = AsyncMock(
+        side_effect=lambda pid, active: execution_order.append(f"2_expiry_pause:{pid}")
+    )
+    digiseller.update_prices_bulk = AsyncMock()
+
+    repricer_svc = MagicMock()
+    repricer_svc.run_reprice_cycle = AsyncMock(
+        side_effect=RuntimeError("simulated Plati list2 timeout in step 3")
+    )
+
+    async def _spy_reactivate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        execution_order.append("4_auto_reactivate")
+        return {"checked_count": 0, "reactivated_product_ids": []}
+
+    monkeypatch.setattr(routes_mod, "check_and_reactivate_paused_listings", _spy_reactivate)
+
+    bot = RecordingBot()
+    app = create_app(
+        session_factory=db_setup,
+        digiseller_client=digiseller,
+        bot=bot,
+    )
+    app.state.repricer_service = repricer_svc
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        # 1. /api/cron/fast runs Sales Poller FIRST, dispatching Order #309108211 BEFORE
+        #    expiry_guard pauses #6496210 (on_demand, while skipping stocked #6445070)
+        #    and BEFORE repricer raises a timeout!
+        resp = await client.get(
+            "/api/cron/fast",
+            headers={"Authorization": "Bearer orders-first-secret"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["chat_redirect"]["dispatched"] == 1
+        assert execution_order[0] == "1_sales_poller"
+        assert "2_expiry_pause:6496210" in execution_order
+        assert "2_expiry_pause:6445070" not in execution_order
+        assert "4_auto_reactivate" in execution_order
+        assert execution_order.index("1_sales_poller") < execution_order.index("2_expiry_pause:6496210")
+
+        # Sacred Order Fulfillment Card WAS sent to Telegram even with TELEGRAM_QUIET_MODE=True,
+        # while routine URGENT LISTING PAUSED spam was suppressed!
+        assert len(bot.sent_messages) == 1
+        assert "Order Fulfillment Card" in bot.sent_messages[0]
+        assert "309108211" in bot.sent_messages[0]
+
+        # 2. Dedicated GET /api/cron/orders: 401 unauthorized, 200 authorized, runs ONLY sales poller
+        unauth = await client.get("/api/cron/orders")
+        assert unauth.status_code == 401
+
+        execution_order.clear()
+        repricer_svc.run_reprice_cycle.reset_mock()
+        digiseller.get_chat_messages = AsyncMock(
+            return_value=[{"id": 1, "buyer": 1, "seller": 0, "message": "Code: A1B2C3D4E5F60718"}]
+        )
+        digiseller.verify_unique_code = AsyncMock(
+            return_value={"retval": 0, "inv": 309108211, "invoice_id": "309108211", "id_goods": 6445070}
+        )
+
+        orders_resp = await client.get(
+            "/api/cron/orders",
+            headers={"Authorization": "Bearer orders-first-secret"},
+        )
+        assert orders_resp.status_code == 200
+        orders_json = orders_resp.json()
+        assert orders_json["status"] == "ok"
+        assert orders_json["chat_redirect"]["captured_from_chat"] == 1
+        assert execution_order == ["1_sales_poller"]
+        repricer_svc.run_reprice_cycle.assert_not_awaited()

@@ -854,6 +854,7 @@ async def test_expiry_guard_job_pauses_expiring_listing_and_sends_urgent_alert(
     )
     mock_digi = build_mock_digiseller()
     bot = RecordingBot()
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
 
     sched = BotScheduler(
         bot,
@@ -951,6 +952,7 @@ async def test_low_balance_guard_and_quota_reset_hourly_job(
 
     mock_digi = build_mock_digiseller()
     bot = RecordingBot()
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
 
     sched = BotScheduler(
         bot,
@@ -1942,5 +1944,166 @@ async def test_publish_wires_xbox_cataloguer_filter_attributes(
             select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6581002)
         )
         assert row is not None and row.subcategory_id == 39950
+
+
+async def test_pause_batch_cap_6_quiet_mode_ops_activity_log_and_grouped_error_alert(
+    db_setup, configured_settings, monkeypatch
+):
+    """
+    Regression tests for Task 2 & Task 3:
+      1. Settings(_env_file=None).TELEGRAM_QUIET_MODE defaults to True.
+      2. A simultaneous 10-listing Xbox sale-expiry wave is capped at <= 6 Digiseller
+         set_product_active(..., False) writes per tick with 1.2s pacing, committing
+         is_active=False + LISTING_PAUSE_REASON:{pid} atomically per listing so Tick 2
+         drains the remaining 4 listings cleanly.
+      3. With TELEGRAM_QUIET_MODE=True, zero routine URGENT LISTING PAUSED push messages
+         are sent to Telegram while OPS_ACTIVITY_LOG records bounded events (<= 100).
+      4. If multiple listings hit an unexpected API error during pause, at most ONE
+         concise grouped error summary is sent to Telegram (never 1 per listing).
+    """
+    from src.core.config import Settings
+    from src.core.ops_log import OPS_ACTIVITY_LOG_MAX, load_ops_activity_log, record_ops_activity
+    from src.modules.market_scanner.scanner_service import (
+        listing_pause_reason_key,
+        parse_listing_pause_reason,
+    )
+    from src.modules.telegram_bot import deal_cards as dc_mod
+    from src.modules.telegram_bot.deal_cards import pause_listings_from_alerts
+
+    monkeypatch.delenv("TELEGRAM_QUIET_MODE", raising=False)
+    assert Settings(_env_file=None).TELEGRAM_QUIET_MODE is True
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", True)
+
+    recorded_paces: list[float] = []
+
+    async def fake_pace_sleep(delay: float) -> None:
+        recorded_paces.append(round(delay, 2))
+
+    monkeypatch.setattr(dc_mod.asyncio, "sleep", fake_pace_sleep)
+
+    now_utc = datetime(2026, 12, 16, 17, 0, 0, tzinfo=timezone.utc)
+    alerts: list[ListingPauseAlert] = []
+    async with db_setup() as session:
+        for i in range(1, 11):
+            xid = f"9NWAVE0000{i:02d}"
+            pid = 660000 + i
+            session.add(
+                XboxGame(
+                    product_id=xid,
+                    title=f"Wave Expiring Game {i}",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=19.99,
+                    is_on_sale=True,
+                    sale_end_at=now_utc + timedelta(hours=2),
+                )
+            )
+            await session.flush()
+            lst = DigisellerListing(
+                digiseller_product_id=pid,
+                xbox_product_id=xid,
+                current_price_usd=29.99,
+                is_active=True,
+            )
+            session.add(lst)
+            await session.flush()
+            alerts.append(
+                ListingPauseAlert(
+                    listing_id=lst.id,
+                    digiseller_product_id=pid,
+                    xbox_product_id=xid,
+                    title=f"Wave Expiring Game {i}",
+                    reason="sale_expiring_soon",
+                    detail="Sale ends in 120m",
+                    current_listing_price_usd=Decimal("29.99"),
+                    current_xbox_cost_usd=Decimal("19.99"),
+                    current_net_profit_usd=Decimal("11.49"),
+                    sale_end_at=now_utc + timedelta(hours=2),
+                )
+            )
+
+    mock_digi = build_mock_digiseller()
+    bot = RecordingBot()
+
+    # Tick 1: caps at 6 listings with 5 x 1.2s pacing sleeps, 0 routine Telegram spam!
+    paused_1, failed_1 = await pause_listings_from_alerts(
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        bot=bot,
+        alerts=alerts,
+        admin_id=ADMIN_ID,
+    )
+    assert paused_1 == [660001, 660002, 660003, 660004, 660005, 660006]
+    assert failed_1 == []
+    assert mock_digi.set_product_active.await_count == 6
+    assert recorded_paces == [1.2, 1.2, 1.2, 1.2, 1.2]
+    assert bot.sent_messages == []
+
+    async with db_setup() as session:
+        for pid in paused_1:
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is False
+            reason_row = await session.get(SystemSetting, listing_pause_reason_key(pid))
+            parsed_reason = parse_listing_pause_reason(reason_row.value if reason_row else None)
+            assert parsed_reason is not None and parsed_reason["reason"] == "sale_expiring_soon"
+        for pid in (660007, 660008, 660009, 660010):
+            row = await session.scalar(
+                select(DigisellerListing).where(DigisellerListing.digiseller_product_id == pid)
+            )
+            assert row is not None and row.is_active is True
+
+        ops_entries = await load_ops_activity_log(session)
+        assert len(ops_entries) == 1
+        assert ops_entries[0]["category"] == "pause"
+        assert ops_entries[0]["level"] == "INFO"
+        assert "remaining_queued=4" in ops_entries[0]["message"]
+
+    # Tick 2: remaining 4 active listings drain cleanly
+    remaining_alerts = alerts[6:]
+    mock_digi.set_product_active.reset_mock()
+    recorded_paces.clear()
+    paused_2, failed_2 = await pause_listings_from_alerts(
+        session_factory=db_setup,
+        digiseller_client=mock_digi,
+        bot=bot,
+        alerts=remaining_alerts,
+        admin_id=ADMIN_ID,
+    )
+    assert paused_2 == [660007, 660008, 660009, 660010]
+    assert failed_2 == []
+    assert recorded_paces == [1.2, 1.2, 1.2]
+    assert bot.sent_messages == []
+
+    # Unexpected API failure on 3 listings sends AT MOST 1 grouped error message (never 3!)
+    failing_digi = build_mock_digiseller()
+    failing_digi.set_product_active = AsyncMock(side_effect=RuntimeError("HTTP 502 Bad Gateway"))
+    paused_err, failed_err = await pause_listings_from_alerts(
+        session_factory=db_setup,
+        digiseller_client=failing_digi,
+        bot=bot,
+        alerts=alerts[:3],
+        admin_id=ADMIN_ID,
+    )
+    assert paused_err == []
+    assert len(failed_err) == 3
+    assert len(bot.sent_messages) == 1
+    assert "Failed to pause 3 listing(s)" in bot.sent_messages[0]
+
+    # Verify OPS_ACTIVITY_LOG ring buffer strictly caps at 100 entries
+    async with db_setup() as session:
+        for idx in range(110):
+            await record_ops_activity(
+                session,
+                category="repricer",
+                level="INFO",
+                message=f"evt-{idx}",
+            )
+        ring = await load_ops_activity_log(session)
+        assert len(ring) == OPS_ACTIVITY_LOG_MAX == 100
+        assert ring[-1]["message"] == "evt-109"
 
 

@@ -47,6 +47,7 @@ from src.modules.market_scanner.repricer import (
     save_plati_comp_cache,
 )
 from src.modules.market_scanner.scanner_service import (
+    cleanup_sleeping_listings,
     resolve_listing_cost_and_rate,
     save_listing_pause_reason,
 )
@@ -992,6 +993,82 @@ def format_telegram_audit_summary(report: FixCategoriesReport) -> str:
     return "\n".join(lines)
 
 
+def format_sleeping_cleanup_table(summary: dict[str, Any]) -> str:
+    """Format CLI summary table for ``--cleanup-sleeping``."""
+    header = (
+        f"{'PID':<8} | {'Game':<30} | {'Age(d)':<7} | {'Sales':<5} | "
+        f"{'Views':<6} | {'Trigger':<42} | Action"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for item in summary.get("items") or []:
+        title = str(item.get("title") or "")
+        game_col = title[:29] + "…" if len(title) > 30 else title
+        views_val = item.get("views_count")
+        views_col = str(views_val) if views_val is not None else "n/a"
+        trig = str(item.get("trigger") or "")
+        trig_col = trig[:41] + "…" if len(trig) > 42 else trig
+        action_col = (
+            f"RETIRED ({item.get('remote_action')})"
+            if item.get("retired")
+            else str(item.get("remote_action") or "DRY_RUN")
+        )
+        lines.append(
+            f"{int(item.get('pid') or 0):<8} | {game_col:<30} | "
+            f"{float(item.get('age_days') or 0.0):<7.1f} | "
+            f"{int(item.get('sales_count') or 0):<5} | "
+            f"{views_col:<6} | {trig_col:<42} | {action_col}"
+        )
+    lines.append(sep)
+    lines.append(
+        f"Sleeping Cleanup Summary (dry_run_only={summary.get('dry_run_only')}): "
+        f"scanned={summary.get('scanned_count', 0)} | "
+        f"evaluated={summary.get('evaluated_count', 0)} | "
+        f"flagged={len(summary.get('flagged_product_ids') or [])} | "
+        f"retired={len(summary.get('retired_product_ids') or [])} | "
+        f"skipped={len(summary.get('skipped_reasons') or {})} | "
+        f"errors={len(summary.get('errors') or [])}"
+    )
+    return "\n".join(lines)
+
+
+async def run_sleeping_listings_cleanup_cli(
+    session: AsyncSession,
+    *,
+    apply: bool = False,
+    limit: Optional[int] = None,
+    digiseller_client: Optional[DigisellerClient] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    plati_analyzer: Optional[PlatiAnalyzer] = None,
+) -> dict[str, Any]:
+    """Run ``cleanup_sleeping_listings`` from CLI honoring ``--dry-run`` vs ``--apply``."""
+    own_http = http_client is None
+    own_digi = digiseller_client is None
+    if http_client is None:
+        http_client = httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+    if digiseller_client is None:
+        auth = DigisellerAuth(
+            int(settings.DIGISELLER_SELLER_ID or 0),
+            str(settings.DIGISELLER_API_KEY or ""),
+        )
+        digiseller_client = DigisellerClient(auth, http_client)
+    if plati_analyzer is None:
+        plati_analyzer = PlatiAnalyzer(http_client)
+
+    try:
+        return await cleanup_sleeping_listings(
+            session,
+            digiseller_client,
+            dry_run_only=not apply,
+            delete_remote=True,
+            plati_analyzer=plati_analyzer,
+            batch_cap=0,  # CLI drains all flagged listings with 1.2s pacing
+            limit=limit,
+        )
+    finally:
+        await _close_owned_clients(own_digi, digiseller_client, own_http, http_client)
+
+
 def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Audit & fix Plati catalog placement using Competitor-Consensus categories."
@@ -1005,7 +1082,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     mode_group.add_argument(
         "--apply",
         action="store_true",
-        help="Apply consensus category fixes via DigisellerClient.update_product_category (respects settings.DRY_RUN).",
+        help="Apply consensus category fixes or sleeping-listing retirement (respects settings.DRY_RUN).",
     )
     parser.add_argument(
         "--also-sync-repricer",
@@ -1036,6 +1113,11 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Pause flagged zero-sale unwinnable listings (respects settings.DRY_RUN).",
     )
     parser.add_argument(
+        "--cleanup-sleeping",
+        action="store_true",
+        help="Audit (--dry-run, default) or permanently retire (--apply) sleeping on_demand listings (0 sales & <10 views / undercut after min age).",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -1049,6 +1131,15 @@ async def _run_cli(args: argparse.Namespace) -> int:
     apply = bool(args.apply) and not bool(args.dry_run)
     try:
         async with get_session() as session:
+            if args.cleanup_sleeping:
+                sleep_summary = await run_sleeping_listings_cleanup_cli(
+                    session,
+                    apply=apply,
+                    limit=args.limit,
+                )
+                print(format_sleeping_cleanup_table(sleep_summary))
+                return 1 if sleep_summary.get("errors") else 0
+
             if args.audit_dead or args.pause_dead:
                 dead_report = await run_dead_listing_audit(
                     session,

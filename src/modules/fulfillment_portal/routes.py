@@ -12,7 +12,8 @@ Endpoints:
   - POST /api/claim-bonus        (idempotently assigns 1 complimentary Steam bonus key)
   - POST /api/telegram/webhook   (Telegram Bot webhook protected by CRON_SECRET)
   - GET  /api/setup-webhook      (Registers Telegram webhook URL on bot)
-  - GET  /api/cron/fast          (Expiry Guard + Repricer + ChatRedirect + 24h Quota Reset + Low-Balance Guard)
+  - GET  /api/cron/orders        (Dedicated <3s Sales Poller + Chat unique_code capture)
+  - GET  /api/cron/fast          (Step 1: Orders Poller -> Expiry Guard -> Repricer -> Reactivation -> Low-Balance Guard)
   - GET  /api/cron/scan          (Market Scan + Expiry Guard + Deal Cards)
 """
 
@@ -925,7 +926,85 @@ async def _run_fast_sale_expiry_guard(
         "expiring_count": len(alerts),
         "paused_product_ids": paused_pids,
         "failed_product_ids": [pid for pid, _ in failed],
+        "remaining_expiring_count": max(
+            0, len(alerts) - len(paused_pids) - len(failed)
+        ),
     }
+
+
+@router.get("/api/cron/orders")
+async def cron_orders(
+    request: Request,
+    secret: Optional[str] = Query(default=None),
+) -> JSONResponse:
+    """
+    Lightweight dedicated orders poller endpoint (protected by ``CRON_SECRET`` query
+    param or ``Authorization: Bearer`` header).
+
+    Executes ONLY ``BotScheduler.run_chat_redirect_worker()`` (Digiseller sales poller +
+    order chat ``unique_code`` auto-capture) in ``< 3 seconds`` with zero interference
+    from repricing, expiry pausing, or auto-reactivation.
+    """
+    if not _is_authorized_cron_request(request, secret):
+        return JSONResponse(
+            status_code=401,
+            content={"status": "unauthorized", "detail": "Invalid or missing CRON_SECRET."},
+        )
+
+    await _ensure_db_ready(request)
+    sf = _get_session_factory(request)
+    bot, _ = _resolve_bot_and_dispatcher(request)
+    injected_digi = getattr(request.app.state, "digiseller_client", None)
+    managed_http = (
+        httpx.AsyncClient(timeout=10.0, follow_redirects=True)
+        if injected_digi is None
+        else None
+    )
+    try:
+        if injected_digi is not None:
+            digi_client = injected_digi
+        else:
+            assert managed_http is not None
+
+            async def _panic_checker() -> bool:
+                async with sf() as session:
+                    return await _is_panic_stopped(session)
+
+            auth = DigisellerAuth(settings.DIGISELLER_SELLER_ID, settings.DIGISELLER_API_KEY)
+            digi_client = DigisellerClient(auth, managed_http, panic_checker=_panic_checker)
+
+        sched = BotScheduler(
+            bot,
+            session_factory=sf,
+            digiseller_client=digi_client,
+            admin_id=settings.TELEGRAM_ADMIN_ID,
+        )
+        try:
+            orders_payload = await sched.run_chat_redirect_worker()
+        except Exception as exc:
+            logger.exception("/api/cron/orders sales poller failed: {}", exc)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "partial_error",
+                    "dry_run": bool(settings.DRY_RUN),
+                    "chat_redirect": {"error": str(exc)},
+                    "errors": [f"chat_redirect: {exc}"],
+                },
+            )
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "dry_run": bool(settings.DRY_RUN),
+                "chat_redirect": orders_payload,
+                "errors": [],
+            },
+        )
+    finally:
+        if managed_http is not None:
+            await managed_http.aclose()
 
 
 @router.get("/api/cron/fast")
@@ -935,11 +1014,12 @@ async def cron_fast(
 ) -> JSONResponse:
     """
     Serverless fast-loop cron endpoint (protected by ``CRON_SECRET`` query param or
-    ``Authorization: Bearer`` header). Runs one cycle of:
-      1. Fast DB Sale Expiry Guard (24/7 margin protection)
-      2. RepricerService
-      3. ChatRedirectWorker
-      4. 24h Quota Reset & Low-Balance Guard
+    ``Authorization: Bearer`` header). Runs one cycle strictly prioritizing customer orders:
+      1. Sales Poller + Chat ``unique_code`` Capture (FIRST — within first <5s!)
+      2. Fast DB Sale Expiry Guard (batch-capped <= 6 pauses per tick)
+      3. RepricerService
+      4. Auto-Reactivation of eligible paused listings (batch-capped <= 4)
+      5. 24h Quota Reset & Low-Balance Guard (batch-capped <= 6)
     """
     if not _is_authorized_cron_request(request, secret):
         return JSONResponse(
@@ -1001,22 +1081,16 @@ async def cron_fast(
         )
 
         errors: list[str] = []
-        try:
-            async with sf() as session:
-                reactivation_payload = await check_and_reactivate_paused_listings(
-                    session,
-                    digi_client,
-                    xbox_client,
-                    bot,
-                    admin_id=settings.TELEGRAM_ADMIN_ID,
-                    batch_cap=4,
-                    time_budget_seconds=25.0,
-                )
-        except Exception as exc:
-            logger.exception("/api/cron/fast auto_reactivation failed: {}", exc)
-            errors.append(f"auto_reactivation: {exc}")
-            reactivation_payload = {"error": str(exc)}
 
+        # STEP 1 (HIGHEST PRIORITY): Poll paid customer sales & capture chat unique_code FIRST!
+        try:
+            chat_payload = await sched.run_chat_redirect_worker()
+        except Exception as exc:
+            logger.exception("/api/cron/fast chat_redirect (step 1) failed: {}", exc)
+            errors.append(f"chat_redirect: {exc}")
+            chat_payload = {"error": str(exc)}
+
+        # STEP 2: Fast DB Sale Expiry Guard (batch-capped <= 6 pauses)
         try:
             expiry_payload = await _run_fast_sale_expiry_guard(
                 session_factory=sf,
@@ -1029,6 +1103,7 @@ async def cron_fast(
             errors.append(f"expiry_guard: {exc}")
             expiry_payload = {"error": str(exc)}
 
+        # STEP 3: Competitive Auto-Repricer
         try:
             rep = await sched.run_auto_repricer()
             reprice_payload: dict[str, Any] = {
@@ -1046,13 +1121,24 @@ async def cron_fast(
             errors.append(f"reprice: {exc}")
             reprice_payload = {"error": str(exc)}
 
+        # STEP 4: Auto-Reactivation of eligible paused listings
         try:
-            chat_payload = await sched.run_chat_redirect_worker()
+            async with sf() as session:
+                reactivation_payload = await check_and_reactivate_paused_listings(
+                    session,
+                    digi_client,
+                    xbox_client,
+                    bot,
+                    admin_id=settings.TELEGRAM_ADMIN_ID,
+                    batch_cap=4,
+                    time_budget_seconds=25.0,
+                )
         except Exception as exc:
-            logger.exception("/api/cron/fast chat_redirect failed: {}", exc)
-            errors.append(f"chat_redirect: {exc}")
-            chat_payload = {"error": str(exc)}
+            logger.exception("/api/cron/fast auto_reactivation failed: {}", exc)
+            errors.append(f"auto_reactivation: {exc}")
+            reactivation_payload = {"error": str(exc)}
 
+        # STEP 5: 24h Quota Reset & Low-Balance Guard
         try:
             maint_payload = await sched.run_quota_reset_and_low_balance_guard()
         except Exception as exc:
@@ -1065,10 +1151,10 @@ async def cron_fast(
             content={
                 "status": "partial_error" if errors else "ok",
                 "dry_run": bool(settings.DRY_RUN),
-                "auto_reactivation": reactivation_payload,
+                "chat_redirect": chat_payload,
                 "expiry_guard": expiry_payload,
                 "reprice": reprice_payload,
-                "chat_redirect": chat_payload,
+                "auto_reactivation": reactivation_payload,
                 "quota_and_low_balance": maint_payload,
                 "errors": errors,
             },

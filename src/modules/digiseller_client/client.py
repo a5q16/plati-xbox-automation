@@ -11,12 +11,15 @@ emergency listing pauses always execute.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import contextvars
 import inspect
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import PurePosixPath
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Iterator, Optional, Sequence
 from urllib.parse import urlparse
 
 import httpx
@@ -39,7 +42,134 @@ _CONFIRMED_OR_DELIVERED_UNIQUE_CODE_STATES = frozenset({2, 3})
 CATALOGUER_GAMES_ROOT_ID = 33177
 DEFAULT_XBOX_PLATFORM_ATTR = (37799, 80935)
 DEFAULT_KEYS_TYPE_ATTR = (37800, 80939)
-_QUEUE_LIMIT_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 4.0, 6.0)
+_QUEUE_LIMIT_BACKOFF_SECONDS: tuple[float, ...] = (3.0, 6.0, 10.0, 15.0)
+ASYNC_QUEUE_MIN_INTERVAL_SECONDS: float = 1.0
+SALES_FINISH_BUFFER_HOURS: int = 1
+DEFAULT_SALES_LOOKBACK_HOURS: int = 24
+# Verified against official Digiseller Seller API docs (api_goods.asp & api_content.asp):
+#   - POST /api/product/edit/V2/status only supports new_status in {"enabled", "disabled"}.
+#   - /api/product/content/delete only deletes inner text/file content items, NOT products.
+#   - GET /api/products/{id}/data, POST /api/products/list2, and POST /api/seller-goods
+#     do NOT expose per-product page views count (cnt_views / views).
+SUPPORTS_REMOTE_PRODUCT_DELETE: bool = False
+SUPPORTS_LIVE_PRODUCT_VIEWS: bool = False
+
+_active_write_deadline_mono: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "_active_write_deadline_mono", default=None
+)
+
+
+def _queue_monotonic() -> float:
+    """Return monotonic wall-clock seconds for Digiseller async queue pacing."""
+    return time.monotonic()
+
+
+@contextmanager
+def digiseller_write_budget(budget_seconds: Optional[float]) -> Iterator[Optional[float]]:
+    """Bind a monotonic wall-clock deadline for Digiseller queue-limit retries."""
+    if budget_seconds is None or budget_seconds <= 0:
+        yield None
+        return
+    deadline = _queue_monotonic() + float(budget_seconds)
+    token = _active_write_deadline_mono.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _active_write_deadline_mono.reset(token)
+
+
+def extract_product_views(payload: Any) -> Optional[int]:
+    """
+    Extract per-product views count when present in a Digiseller payload or test double.
+
+    Note: Live Digiseller Seller API endpoints (``GET /api/products/{id}/data``,
+    ``POST /api/products/list2``, ``POST /api/seller-goods``) do NOT expose per-product
+    page views, so this returns ``None`` on live payloads unless views are present.
+    """
+    if payload is None:
+        return None
+    if hasattr(payload, "views_count"):
+        raw_attr = getattr(payload, "views_count", None)
+        if raw_attr is not None:
+            try:
+                val = int(raw_attr)
+                return val if val >= 0 else None
+            except (TypeError, ValueError):
+                return None
+    if not isinstance(payload, dict):
+        return None
+    prod = payload.get("product") if isinstance(payload.get("product"), dict) else payload
+    stats = prod.get("statistics") if isinstance(prod.get("statistics"), dict) else {}
+    for raw in (
+        stats.get("views"),
+        stats.get("cnt_views"),
+        prod.get("cnt_views"),
+        prod.get("views_count"),
+        prod.get("views"),
+        payload.get("cnt_views"),
+        payload.get("views_count"),
+        payload.get("views"),
+    ):
+        if raw is not None and not isinstance(raw, (dict, list, bool)):
+            try:
+                val = int(float(str(raw).strip()))
+                if val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def format_digiseller_msk_window(
+    *,
+    date_start: Optional[datetime] = None,
+    date_finish: Optional[datetime] = None,
+    now: Optional[datetime] = None,
+    lookback_hours: int = DEFAULT_SALES_LOOKBACK_HOURS,
+    finish_buffer_hours: int = SALES_FINISH_BUFFER_HOURS,
+) -> tuple[str, str]:
+    """
+    Format ``(date_start_str, date_finish_str)`` strictly in Moscow Time (``MSK``, ``UTC+3``)
+    for ``POST /api/seller-sells/v2``.
+
+    When ``date_finish`` is omitted, applies ``now_msk + timedelta(hours=finish_buffer_hours)``
+    (+1h safety buffer) so brand-new sales paid seconds ago in MSK are never excluded by
+    UTC/MSK offsets or minor server clock drift.
+    """
+    if now is not None:
+        ref_utc = (
+            now.replace(tzinfo=timezone.utc)
+            if now.tzinfo is None
+            else now.astimezone(timezone.utc)
+        )
+    else:
+        ref_utc = datetime.now(timezone.utc)
+    now_msk = ref_utc.astimezone(_MSK_TZ)
+
+    if date_start is not None:
+        start_dt = (
+            date_start.replace(tzinfo=timezone.utc)
+            if date_start.tzinfo is None
+            else date_start
+        )
+        start_msk = start_dt.astimezone(_MSK_TZ)
+    else:
+        start_msk = now_msk - timedelta(hours=max(1, int(lookback_hours)))
+
+    if date_finish is not None:
+        finish_dt = (
+            date_finish.replace(tzinfo=timezone.utc)
+            if date_finish.tzinfo is None
+            else date_finish
+        )
+        finish_msk = finish_dt.astimezone(_MSK_TZ)
+    else:
+        finish_msk = now_msk + timedelta(hours=max(0, int(finish_buffer_hours)))
+
+    return (
+        start_msk.strftime("%Y-%m-%d %H:%M:%S"),
+        finish_msk.strftime("%Y-%m-%d %H:%M:%S"),
+    )
 
 
 def _is_digiseller_queue_limit_error(exc: Exception) -> bool:
@@ -366,6 +496,9 @@ def _extract_list_payload(data: Any, *keys: str) -> list[dict[str, Any]]:
 class DigisellerClient:
     """Async client for verified Digiseller v1 Seller API endpoints."""
 
+    SUPPORTS_REMOTE_PRODUCT_DELETE: bool = SUPPORTS_REMOTE_PRODUCT_DELETE
+    SUPPORTS_LIVE_PRODUCT_VIEWS: bool = SUPPORTS_LIVE_PRODUCT_VIEWS
+
     def __init__(
         self,
         auth: DigisellerAuth,
@@ -373,12 +506,16 @@ class DigisellerClient:
         *,
         panic_checker: Optional[Callable[[], Any]] = None,
         base_url: str = DIGISELLER_API_BASE,
+        min_queue_interval_seconds: float = ASYNC_QUEUE_MIN_INTERVAL_SECONDS,
     ) -> None:
         self._auth = auth
         self._http = http
         self._panic_checker = panic_checker
         self._base_url = base_url.rstrip("/")
         self.last_confirm_error: Optional[str] = None
+        self._async_queue_lock = asyncio.Lock()
+        self._last_queue_write_mono: float = 0.0
+        self._min_queue_interval_s: float = max(0.0, float(min_queue_interval_seconds))
 
     @property
     def auth(self) -> DigisellerAuth:
@@ -1161,7 +1298,78 @@ class DigisellerClient:
     #  Status & Price Management (Mutating)                                #
     # ------------------------------------------------------------------ #
 
-    async def set_product_active(self, product_id: int, is_active: bool) -> None:
+    async def _run_serialized_queue_write(
+        self,
+        action_label: str,
+        send_fn: Callable[[], Awaitable[Any]],
+        *,
+        deadline_mono: Optional[float] = None,
+    ) -> Any:
+        """
+        Serialize Digiseller async-queue writes (``set_product_active`` &
+        ``update_prices_bulk``) behind ``self._async_queue_lock`` with a minimum
+        ``1.0s`` spacing and 4-attempt ``(3.0s, 6.0s, 10.0s, 15.0s)`` backoff on
+        HTTP 400 queue-limit errors while honoring any remaining wall-clock budget.
+        """
+        eff_deadline = (
+            deadline_mono
+            if deadline_mono is not None
+            else _active_write_deadline_mono.get()
+        )
+        async with self._async_queue_lock:
+            if self._last_queue_write_mono > 0.0 and self._min_queue_interval_s > 0.0:
+                now_m = _queue_monotonic()
+                wait_s = round(
+                    self._min_queue_interval_s - (now_m - self._last_queue_write_mono),
+                    4,
+                )
+                if wait_s > 0.0:
+                    if eff_deadline is not None and (now_m + wait_s) >= eff_deadline:
+                        raise DigisellerAPIError(
+                            400,
+                            f"{action_label}: remaining wall-clock budget exhausted before queue spacing ({wait_s:.2f}s needed)",
+                        )
+                    await asyncio.sleep(wait_s)
+
+            for attempt in range(len(_QUEUE_LIMIT_BACKOFF_SECONDS) + 1):
+                try:
+                    result = await send_fn()
+                    self._last_queue_write_mono = _queue_monotonic()
+                    return result
+                except DigisellerAPIError as exc:
+                    self._last_queue_write_mono = _queue_monotonic()
+                    if (
+                        attempt >= len(_QUEUE_LIMIT_BACKOFF_SECONDS)
+                        or not _is_digiseller_queue_limit_error(exc)
+                    ):
+                        raise
+                    delay = _QUEUE_LIMIT_BACKOFF_SECONDS[attempt]
+                    now_after = _queue_monotonic()
+                    if eff_deadline is not None and (now_after + delay) >= eff_deadline:
+                        logger.warning(
+                            "Digiseller task queue limit hit on {}, but remaining wall-clock "
+                            "budget ({:.1f}s) < backoff {:.1f}s; aborting retry.",
+                            action_label,
+                            max(0.0, eff_deadline - now_after),
+                            delay,
+                        )
+                        raise
+                    logger.warning(
+                        "Digiseller task queue limit hit on {}; retrying ({}/{}) after {:.1f}s...",
+                        action_label,
+                        attempt + 1,
+                        len(_QUEUE_LIMIT_BACKOFF_SECONDS),
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+
+    async def set_product_active(
+        self,
+        product_id: int,
+        is_active: bool,
+        *,
+        deadline_mono: Optional[float] = None,
+    ) -> None:
         """
         Enable or pause a listing via POST /api/product/edit/V2/status.
 
@@ -1178,35 +1386,25 @@ class DigisellerClient:
         if self._is_dry_run("set_product_active", payload):
             return None
 
-        for attempt in range(len(_QUEUE_LIMIT_BACKOFF_SECONDS) + 1):
-            try:
-                await self._request(
-                    "POST",
-                    "/api/product/edit/V2/status",
-                    json_body=payload,
-                    context="set_product_active",
-                    allow_non_json_ok=True,
-                )
-                return None
-            except DigisellerAPIError as exc:
-                if (
-                    attempt >= len(_QUEUE_LIMIT_BACKOFF_SECONDS)
-                    or not _is_digiseller_queue_limit_error(exc)
-                ):
-                    raise
-                delay = _QUEUE_LIMIT_BACKOFF_SECONDS[attempt]
-                logger.warning(
-                    "Digiseller task queue limit hit on set_product_active({}, {}); "
-                    "retrying ({}/{}) after {:.1f}s...",
-                    product_id,
-                    is_active,
-                    attempt + 1,
-                    len(_QUEUE_LIMIT_BACKOFF_SECONDS),
-                    delay,
-                )
-                await asyncio.sleep(delay)
+        await self._run_serialized_queue_write(
+            f"set_product_active({product_id}, {is_active})",
+            lambda: self._request(
+                "POST",
+                "/api/product/edit/V2/status",
+                json_body=payload,
+                context="set_product_active",
+                allow_non_json_ok=True,
+            ),
+            deadline_mono=deadline_mono,
+        )
+        return None
 
-    async def update_prices_bulk(self, prices_by_product: dict[int, Decimal]) -> None:
+    async def update_prices_bulk(
+        self,
+        prices_by_product: dict[int, Decimal],
+        *,
+        deadline_mono: Optional[float] = None,
+    ) -> None:
         """
         Bulk-update product prices via POST /api/product/edit/prices.
         """
@@ -1224,13 +1422,18 @@ class DigisellerClient:
         if self._is_dry_run("update_prices_bulk", payload):
             return None
 
-        await self._request(
-            "POST",
-            "/api/product/edit/prices",
-            json_body=payload,
-            context="update_prices_bulk",
-            allow_non_json_ok=True,
+        await self._run_serialized_queue_write(
+            f"update_prices_bulk({len(payload)} items)",
+            lambda: self._request(
+                "POST",
+                "/api/product/edit/prices",
+                json_body=payload,
+                context="update_prices_bulk",
+                allow_non_json_ok=True,
+            ),
+            deadline_mono=deadline_mono,
         )
+        return None
 
     # ------------------------------------------------------------------ #
     #  Sales, Order Chat, Verification & Catalog Queries (Read + Reply)    #
@@ -1245,17 +1448,24 @@ class DigisellerClient:
         returned: int = 0,
         page: int = 1,
         rows: int = 50,
+        now: Optional[datetime] = None,
+        lookback_hours: int = 24 * 7,
+        finish_buffer_hours: int = SALES_FINISH_BUFFER_HOURS,
     ) -> dict[str, Any]:
-        """POST /api/seller-sells/v2"""
-        now_utc = datetime.now(timezone.utc)
-        start_dt = date_start or (now_utc - timedelta(days=7))
-        finish_dt = date_finish or now_utc
-        if start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=timezone.utc)
-        if finish_dt.tzinfo is None:
-            finish_dt = finish_dt.replace(tzinfo=timezone.utc)
-        start_str = start_dt.astimezone(_MSK_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        finish_str = finish_dt.astimezone(_MSK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        """
+        POST /api/seller-sells/v2
+
+        Formats ``date_start`` and ``date_finish`` strictly in Moscow Time (``MSK``, ``UTC+3``),
+        applying a ``+1 hour`` MSK safety buffer when ``date_finish`` is omitted so brand-new
+        sales paid seconds ago in MSK are never excluded.
+        """
+        start_str, finish_str = format_digiseller_msk_window(
+            date_start=date_start,
+            date_finish=date_finish,
+            now=now,
+            lookback_hours=lookback_hours,
+            finish_buffer_hours=finish_buffer_hours,
+        )
 
         payload: dict[str, Any] = {
             "id_seller": self._auth.seller_id,
@@ -1292,13 +1502,24 @@ class DigisellerClient:
         date_finish: Optional[datetime] = None,
         page: int = 1,
         rows: int = 50,
+        now: Optional[datetime] = None,
+        lookback_hours: int = DEFAULT_SALES_LOOKBACK_HOURS,
+        finish_buffer_hours: int = SALES_FINISH_BUFFER_HOURS,
     ) -> dict[str, Any]:
-        """CONTRACTS.md §4.3 alias for get_recent_sales."""
+        """
+        CONTRACTS.md §4.3 seller sales poller query (``POST /api/seller-sells/v2``).
+
+        Defaults ``date_start`` to ``now_msk - 24h`` and ``date_finish`` to
+        ``now_msk + 1h`` (strictly in ``MSK / UTC+3`` with a 1-hour safety buffer).
+        """
         return await self.get_recent_sales(
             date_start=date_start,
             date_finish=date_finish,
             page=page,
             rows=rows,
+            now=now,
+            lookback_hours=lookback_hours,
+            finish_buffer_hours=finish_buffer_hours,
         )
 
     async def get_order_chat_messages(self, invoice_id: str) -> list[dict[str, Any]]:
