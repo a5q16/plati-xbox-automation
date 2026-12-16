@@ -893,22 +893,32 @@ async def _run_fast_sale_expiry_guard(
     session_factory: SessionFactory,
     digiseller_client: DigisellerClient,
     bot: Any,
+    xbox_client: Optional[XboxCatalogClient] = None,
     admin_id: Optional[int] = None,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """
-    Fast DB check on active ``DigisellerListing`` joined with ``XboxGame``:
-    automatically pause any listing whose ``sale_end_at`` is within
-    ``SALE_EXPIRY_SHUTOFF_HOURS`` (or already passed) and alert admin.
+    Fast check on active ``DigisellerListing`` joined with ``XboxGame``:
+    re-fetches live Xbox US metadata for any listing whose ``sale_end_at`` is
+    within ``SALE_EXPIRY_SHUTOFF_MINUTES`` (or already passed), keeps extended
+    or safely price-bumped listings live, and pauses only unviable ones.
     """
-    stats: dict[str, int] = {"checked_listings": 0}
+    stats: dict[str, int] = {
+        "checked_listings": 0,
+        "live_xbox_rechecked": 0,
+        "extended_kept_active": 0,
+        "price_bumped_count": 0,
+    }
     async with session_factory() as session:
         alerts = await check_expiry_and_profit_guard(
             session,
             now=now,
             check_profit_floor=False,
+            xbox_client=xbox_client,
+            digiseller_client=digiseller_client,
             stats_out=stats,
         )
+        await session.commit()
 
     paused_pids: list[int] = []
     failed: list[tuple[int, str]] = []
@@ -923,6 +933,9 @@ async def _run_fast_sale_expiry_guard(
 
     return {
         "checked_listings": stats["checked_listings"],
+        "live_xbox_rechecked": stats.get("live_xbox_rechecked", 0),
+        "extended_kept_active": stats.get("extended_kept_active", 0),
+        "price_bumped_count": stats.get("price_bumped_count", 0),
         "expiring_count": len(alerts),
         "paused_product_ids": paused_pids,
         "failed_product_ids": [pid for pid, _ in failed],
@@ -1090,12 +1103,13 @@ async def cron_fast(
             errors.append(f"chat_redirect: {exc}")
             chat_payload = {"error": str(exc)}
 
-        # STEP 2: Fast DB Sale Expiry Guard (batch-capped <= 6 pauses)
+        # STEP 2: Fast Sale Expiry Guard (live Xbox re-check + batch-capped <= 6 pauses)
         try:
             expiry_payload = await _run_fast_sale_expiry_guard(
                 session_factory=sf,
                 digiseller_client=digi_client,
                 bot=bot,
+                xbox_client=xbox_client,
                 admin_id=settings.TELEGRAM_ADMIN_ID,
             )
         except Exception as exc:

@@ -1150,12 +1150,12 @@ class TestScannerService:
     @pytest.mark.asyncio
     async def test_expiry_guard_flags_listing_2h_before_sale_end(self, db):
         """
-        Sale expiry guard MUST flag an active listing 2 hours before sale_end_at
-        (inside SALE_EXPIRY_SHUTOFF_HOURS=3), while leaving a 6-hour listing alone.
+        Sale expiry guard MUST flag an active listing 30m before sale_end_at
+        (inside SALE_EXPIRY_SHUTOFF_MINUTES=45), while leaving a 2-hour listing alone.
         """
         now = datetime(2026, 11, 29, 20, 0, 0, tzinfo=timezone.utc)
+        ends_in_30m = (now + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
         ends_in_2h = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        ends_in_6h = (now + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         async with db() as session:
             # Existing active games & listings
@@ -1168,7 +1168,7 @@ class TestScannerService:
                         us_list_price_usd=59.99,
                         us_sale_price_usd=19.99,
                         is_on_sale=True,
-                        sale_end_at=now + timedelta(hours=2),
+                        sale_end_at=now + timedelta(minutes=30),
                     ),
                     XboxGame(
                         product_id="9NSAFE6HOURS",
@@ -1177,7 +1177,7 @@ class TestScannerService:
                         us_list_price_usd=59.99,
                         us_sale_price_usd=19.99,
                         is_on_sale=True,
-                        sale_end_at=now + timedelta(hours=6),
+                        sale_end_at=now + timedelta(hours=2),
                     ),
                     XboxGame(
                         product_id="9NPRICERISE1",
@@ -1241,14 +1241,14 @@ class TestScannerService:
                                 title="Expiring Game",
                                 list_price=19.99,
                                 msrp=59.99,
-                                end_date=ends_in_2h,
+                                end_date=ends_in_30m,
                             ),
                             make_dc_product(
                                 product_id="9NSAFE6HOURS",
                                 title="Safe Sale Game",
                                 list_price=19.99,
                                 msrp=59.99,
-                                end_date=ends_in_6h,
+                                end_date=ends_in_2h,
                             ),
                             make_dc_product(
                                 product_id="9NPRICERISE1",
@@ -4607,7 +4607,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
                     us_list_price_usd=99.99,
                     us_sale_price_usd=39.99,
                     is_on_sale=True,
-                    sale_end_at=now + timedelta(hours=2),  # initially < 3h shutoff
+                    sale_end_at=now + timedelta(minutes=30),  # initially < 45m shutoff
                 ),
                 XboxGame(
                     product_id="9NSHORT6H002",
@@ -4616,7 +4616,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
                     us_list_price_usd=59.99,
                     us_sale_price_usd=20.00,
                     is_on_sale=True,
-                    sale_end_at=now + timedelta(hours=4),  # <= 6h
+                    sale_end_at=now + timedelta(hours=1),  # <= 2h
                 ),
                 XboxGame(
                     product_id="9NLOWBAL0003",
@@ -4632,7 +4632,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
                     title="Thin Margin Game",
                     edition="Standard",
                     us_list_price_usd=59.99,
-                    us_sale_price_usd=30.00,  # cost $21 -> sell $23 * 0.95 = $21.85 -> profit $0.85 < $1.50
+                    us_sale_price_usd=30.00,  # cost $21 -> sell $22.40 * 0.95 = $21.28 -> profit $0.28 < $0.75
                     is_on_sale=True,
                     sale_end_at=now + timedelta(hours=48),
                 ),
@@ -4682,7 +4682,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
                 DigisellerListing(
                     digiseller_product_id=6496213,
                     xbox_product_id="9NTHINMRG004",
-                    current_price_usd=23.00,
+                    current_price_usd=22.40,
                     is_active=False,
                     fulfillment_mode="on_demand",
                 ),
@@ -4712,7 +4712,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
             session, 6496213, reason="sale_expired", xbox_product_id="9NTHINMRG004", paused_at=now
         )
         await save_listing_pause_reason(
-            session, 6496214, reason="negative_margin", xbox_product_id="9NNEGMARG005", paused_at=now
+            session, 6496214, reason="retired_dead", xbox_product_id="9NNEGMARG005", paused_at=now
         )
         await session.commit()
 
@@ -4756,7 +4756,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
             us_list_price_usd=Decimal("59.99"),
             us_sale_price_usd=Decimal("20.00"),
             is_on_sale=True,
-            sale_end_at=now + timedelta(hours=4),  # <= 6h runway fails Gate 1
+            sale_end_at=now + timedelta(hours=1),  # <= 2h runway fails Gate 1
             is_giftable=True,
         ),
         "9NLOWBAL0003": XboxGameData(
@@ -4774,7 +4774,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
             title="Thin Margin Game",
             edition="Standard",
             us_list_price_usd=Decimal("59.99"),
-            us_sale_price_usd=Decimal("30.00"),  # Net profit $0.85 < $1.50 fails Gate 3
+            us_sale_price_usd=Decimal("30.00"),  # Net profit $0.28 < $0.75 fails Gate 3
             is_on_sale=True,
             sale_end_at=now + timedelta(hours=48),
             is_giftable=True,
@@ -4787,6 +4787,9 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
     )
     mock_digi = MagicMock()
     mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+    mock_digi.update_prices_bulk = None
+    mock_digi.get_bulk_products_info = AsyncMock(return_value={})
+    mock_digi.list_seller_products = None
     mock_bot = MagicMock()
     mock_bot.send_message = AsyncMock()
     monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
@@ -4801,7 +4804,7 @@ async def test_pause_reason_persistence_and_auto_reactivation(db, monkeypatch):
         )
         await session.commit()
 
-    assert summary["checked_count"] == 4  # ignores negative_margin (6496214) and manual (6496215)
+    assert summary["checked_count"] == 4  # ignores retired_dead (6496214) and manual (6496215)
     assert summary["reactivated_product_ids"] == [6496210]
     mock_digi.set_product_active.assert_awaited_once_with(6496210, True)
     mock_bot.send_message.assert_awaited_once()
@@ -6041,5 +6044,696 @@ async def test_cleanup_sleeping_listings_retires_dead_skips_protected_and_blocks
         xbox_catalog=mock_xbox,
     )
     assert any("Reactivated: 0" in r for r in unpause_replies)
+    mock_digi.set_product_active.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_expiry_guard_live_recheck_skips_pause_when_xbox_extended_or_active(
+    db, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Upgrade 1: Before emitting sale_expiring_soon or sale_expired, expiry guard MUST
+    re-fetch live Xbox US metadata and update XboxGame in DB first. If Xbox already
+    extended sale_end_at beyond 45 minutes or kept the discounted price with no expiry,
+    DO NOT pause the listing; pause only when live Xbox confirms expiry <= 45m.
+    """
+    monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_MINUTES", 45)
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.schemas import XboxGameData
+    from src.modules.market_scanner.scanner_service import check_expiry_and_profit_guard
+
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="extended_check@live.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://proxy:1080",
+                balance_usd=80.0,
+                funding_rate=0.70,
+                gifts_sent_24h=0,
+                gifts_sent_14d=0,
+                status="active",
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NFC27STD070",
+                    title="FC 27 Standard",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=27.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(minutes=20),  # stale DB says <= 45m!
+                ),
+                XboxGame(
+                    product_id="9NKEEPDISC71",
+                    title="Continued Discount Game",
+                    edition="Standard",
+                    us_list_price_usd=49.99,
+                    us_sale_price_usd=19.99,
+                    is_on_sale=True,
+                    sale_end_at=now - timedelta(minutes=10),  # stale DB thought expired!
+                ),
+                XboxGame(
+                    product_id="9NREALEXP072",
+                    title="Truly Expiring Soon",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=24.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(minutes=25),
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=6445070,
+                    xbox_product_id="9NFC27STD070",
+                    current_price_usd=21.90,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445071,
+                    xbox_product_id="9NKEEPDISC71",
+                    current_price_usd=17.50,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445072,
+                    xbox_product_id="9NREALEXP072",
+                    current_price_usd=21.00,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await session.commit()
+
+    extended_end = now + timedelta(days=3)
+    live_xbox = {
+        "9NFC27STD070": XboxGameData(
+            product_id="9NFC27STD070",
+            title="FC 27 Standard",
+            edition="Standard",
+            us_list_price_usd=Decimal("69.99"),
+            us_sale_price_usd=Decimal("27.99"),
+            is_on_sale=True,
+            sale_end_at=extended_end,
+            is_giftable=True,
+        ),
+        "9NKEEPDISC71": XboxGameData(
+            product_id="9NKEEPDISC71",
+            title="Continued Discount Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("49.99"),
+            us_sale_price_usd=Decimal("19.99"),
+            is_on_sale=True,
+            sale_end_at=None,  # active discount without imminent expiry
+            is_giftable=True,
+        ),
+        "9NREALEXP072": XboxGameData(
+            product_id="9NREALEXP072",
+            title="Truly Expiring Soon",
+            edition="Standard",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("24.99"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(minutes=25),
+            is_giftable=True,
+        ),
+    }
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        side_effect=lambda pid: live_xbox.get(pid)
+    )
+
+    stats: dict[str, int] = {}
+    async with db() as session:
+        alerts = await check_expiry_and_profit_guard(
+            session,
+            now=now,
+            check_profit_floor=False,
+            xbox_client=mock_xbox,
+            stats_out=stats,
+        )
+        await session.commit()
+
+        g_fc = await session.get(XboxGame, "9NFC27STD070")
+        g_keep = await session.get(XboxGame, "9NKEEPDISC71")
+        assert g_fc is not None
+        assert g_fc.sale_end_at.replace(tzinfo=timezone.utc) == extended_end
+        assert g_keep is not None
+        assert g_keep.sale_end_at is None
+
+    assert [a.digiseller_product_id for a in alerts] == [6445072]
+    assert alerts[0].reason == "sale_expiring_soon"
+    assert stats["live_xbox_rechecked"] == 3
+    assert stats["extended_kept_active"] == 2
+    assert mock_xbox.fetch_product_metadata_relaxed.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_expiry_guard_sale_expired_auto_bumps_safe_floor_or_pauses_uncovered(
+    db, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Upgrade 1: When a sale truly expires (regular_list_price takes over):
+    - If an active MS account covers the regular price AND raising to safe_floor is
+      profitable, raise price on Digiseller & keep listing active (no pause alert).
+    - If the regular price exceeds all active MS account balances, pause it.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.ops_log import load_ops_activity_log
+    from src.core.schemas import XboxGameData
+    from src.modules.market_scanner.scanner_service import (
+        check_expiry_and_profit_guard,
+        compute_safe_floor_price,
+    )
+
+    monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_MINUTES", 45)
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="expiry_bump@live.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://proxy:1080",
+                balance_usd=50.0,
+                funding_rate=0.70,
+                gifts_sent_24h=0,
+                gifts_sent_14d=0,
+                status="active",
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NBUMPABLE00",
+                    title="Bumpable Regular Price Game",
+                    edition="Standard",
+                    us_list_price_usd=39.99,
+                    us_sale_price_usd=20.00,
+                    is_on_sale=True,
+                    sale_end_at=now - timedelta(minutes=5),
+                ),
+                XboxGame(
+                    product_id="9NTOOEXP0101",
+                    title="Uncovered Regular Price Game",
+                    edition="Standard",
+                    us_list_price_usd=69.99,  # > $50.00 MS balance
+                    us_sale_price_usd=25.00,
+                    is_on_sale=True,
+                    sale_end_at=now - timedelta(minutes=5),
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=6445100,
+                    xbox_product_id="9NBUMPABLE00",
+                    current_price_usd=21.90,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445101,
+                    xbox_product_id="9NTOOEXP0101",
+                    current_price_usd=22.50,
+                    is_active=True,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await session.commit()
+
+    live_xbox = {
+        "9NBUMPABLE00": XboxGameData(
+            product_id="9NBUMPABLE00",
+            title="Bumpable Regular Price Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("39.99"),
+            us_sale_price_usd=Decimal("39.99"),
+            is_on_sale=False,
+            sale_end_at=None,
+            is_giftable=True,
+        ),
+        "9NTOOEXP0101": XboxGameData(
+            product_id="9NTOOEXP0101",
+            title="Uncovered Regular Price Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("69.99"),
+            us_sale_price_usd=Decimal("69.99"),
+            is_on_sale=False,
+            sale_end_at=None,
+            is_giftable=True,
+        ),
+    }
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        side_effect=lambda pid: live_xbox.get(pid)
+    )
+    mock_digi = MagicMock()
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+
+    _, _, expected_safe_floor = compute_safe_floor_price(
+        Decimal("39.99"),
+        Decimal("0.70"),
+        settings.total_fee_decimal,
+        reference_price_usd=Decimal("21.90"),
+    )
+
+    stats: dict[str, int] = {}
+    async with db() as session:
+        alerts = await check_expiry_and_profit_guard(
+            session,
+            now=now,
+            check_profit_floor=False,
+            xbox_client=mock_xbox,
+            digiseller_client=mock_digi,
+            stats_out=stats,
+        )
+        await session.commit()
+
+        from sqlalchemy import select as sa_select
+
+        l_bumped = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445100)
+        )
+        assert l_bumped is not None
+        assert Decimal(str(l_bumped.current_price_usd)) == expected_safe_floor
+        assert l_bumped.is_active is True
+
+        ops_entries = await load_ops_activity_log(session)
+        assert any(
+            e.get("category") == "expiry_guard" and "6445100" in str(e.get("message", ""))
+            for e in ops_entries
+        )
+
+    mock_digi.update_prices_bulk.assert_awaited_once_with({6445100: expected_safe_floor})
+    assert [a.digiseller_product_id for a in alerts] == [6445101]
+    assert alerts[0].reason == "sale_expired"
+    assert stats["price_bumped_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reactivation_rescues_impulse_bracket_and_auto_bumps_underfloor(
+    db, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Upgrade 2: Smart Auto-Reactivation + Auto-Price-Rescue:
+    - #6445070 (FC 27 Standard, cost $27.99 * 0.70 = $19.593, sell $21.90 -> +$1.21)
+      passes the lowered <$35 ($0.75) bracket and reactivates WITHOUT needing a bump.
+    - #6445075 (paused with negative_margin, cost $30.00 * 0.70 = $21.00, old sell $21.50
+      -> -$0.58) is rescued automatically via update_prices_bulk + set_product_active(True),
+      with the bump logged to OPS_ACTIVITY_LOG.
+    - #6445076 (under-floor, REPRICE_PAUSED=true) respects the repricer lock and stays paused.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.ops_log import load_ops_activity_log
+    from src.core.schemas import XboxGameData
+    from src.db.models import SystemSetting
+    from src.modules.market_scanner.scanner_service import (
+        check_and_reactivate_paused_listings,
+        compute_safe_floor_price,
+        save_listing_pause_reason,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="rescue_acc@live.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://proxy:1080",
+                balance_usd=100.0,
+                funding_rate=0.70,
+                gifts_sent_24h=0,
+                gifts_sent_14d=0,
+                status="active",
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NFC27STD070",
+                    title="FC 27 Standard",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=27.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=5),
+                ),
+                XboxGame(
+                    product_id="9NRESCUEBUMP",
+                    title="Auto Price Rescue Game",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=30.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=4),
+                ),
+                XboxGame(
+                    product_id="9NREPRICEBLK",
+                    title="Reprice Paused Locked Game",
+                    edition="Standard",
+                    us_list_price_usd=59.99,
+                    us_sale_price_usd=30.00,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=4),
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=6445070,
+                    xbox_product_id="9NFC27STD070",
+                    current_price_usd=21.90,  # +$1.21 net profit -> passes >= $0.75 (<$35)
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445075,
+                    xbox_product_id="9NRESCUEBUMP",
+                    current_price_usd=21.50,  # -$0.58 -> auto-bumped to rescue_price
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445076,
+                    xbox_product_id="9NREPRICEBLK",
+                    current_price_usd=21.50,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await save_listing_pause_reason(
+            session, 6445070, reason="sale_expiring_soon", xbox_product_id="9NFC27STD070", paused_at=now - timedelta(hours=1)
+        )
+        await save_listing_pause_reason(
+            session, 6445075, reason="negative_margin", xbox_product_id="9NRESCUEBUMP", paused_at=now - timedelta(hours=1)
+        )
+        await save_listing_pause_reason(
+            session, 6445076, reason="sale_expired", xbox_product_id="9NREPRICEBLK", paused_at=now - timedelta(hours=1)
+        )
+        session.add(SystemSetting(key="REPRICE_PAUSED:6445076", value="true"))
+        await session.commit()
+
+    live_xbox = {
+        "9NFC27STD070": XboxGameData(
+            product_id="9NFC27STD070",
+            title="FC 27 Standard",
+            edition="Standard",
+            us_list_price_usd=Decimal("69.99"),
+            us_sale_price_usd=Decimal("27.99"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=5),
+            is_giftable=True,
+        ),
+        "9NRESCUEBUMP": XboxGameData(
+            product_id="9NRESCUEBUMP",
+            title="Auto Price Rescue Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("30.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=4),
+            is_giftable=True,
+        ),
+        "9NREPRICEBLK": XboxGameData(
+            product_id="9NREPRICEBLK",
+            title="Reprice Paused Locked Game",
+            edition="Standard",
+            us_list_price_usd=Decimal("59.99"),
+            us_sale_price_usd=Decimal("30.00"),
+            is_on_sale=True,
+            sale_end_at=now + timedelta(days=4),
+            is_giftable=True,
+        ),
+    }
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(
+        side_effect=lambda pid: live_xbox.get(pid)
+    )
+    mock_digi = MagicMock()
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+    mock_digi.update_prices_bulk = AsyncMock(return_value={"retval": 0})
+    mock_digi.get_bulk_products_info = AsyncMock(return_value={})
+    mock_digi.list_seller_products = None
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+
+    _, _, expected_rescue = compute_safe_floor_price(
+        Decimal("30.00"),
+        Decimal("0.70"),
+        settings.total_fee_decimal,
+        reference_price_usd=Decimal("21.50"),
+    )
+
+    async with db() as session:
+        summary = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=mock_bot,
+            now=now,
+            force=True,
+        )
+        await session.commit()
+
+        from sqlalchemy import select as sa_select
+
+        l_fc = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445070)
+        )
+        l_res = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445075)
+        )
+        l_blk = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445076)
+        )
+        assert l_fc is not None and l_fc.is_active is True
+        assert Decimal(str(l_fc.current_price_usd)) == Decimal("21.90")
+        assert l_res is not None and l_res.is_active is True
+        assert Decimal(str(l_res.current_price_usd)) == expected_rescue
+        assert l_blk is not None and l_blk.is_active is False
+
+        ops_entries = await load_ops_activity_log(session)
+        assert any(
+            e.get("category") == "reactivation"
+            and 6445075 in (e.get("details") or {}).get("price_rescued_product_ids", [])
+            for e in ops_entries
+        )
+
+    assert summary["reactivated_product_ids"] == [6445070, 6445075]
+    assert summary["price_rescued_product_ids"] == [6445075]
+    assert "profit_below_min" in summary["skipped_reasons"][6445076]
+    mock_digi.update_prices_bulk.assert_awaited_once_with({6445075: expected_rescue})
+    mock_digi.set_product_active.assert_any_await(6445070, True)
+    mock_digi.set_product_active.assert_any_await(6445075, True)
+    assert mock_digi.set_product_active.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_reactivation_syncs_manual_digiseller_reenables_to_db(
+    db, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Upgrade 3: When a DB-paused listing (excluding 'retired_dead') is ALREADY ON in
+    Digiseller (manual owner reactivation) and passes breakeven + balance safety:
+    - Sync listing.is_active = True and clear LISTING_PAUSE_REASON:{pid} in Supabase.
+    - Do NOT redundantly call set_product_active.
+    - Keep 'retired_dead' and unsafe (below breakeven) manual-ON listings out of sync.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+    from src.core.schemas import XboxGameData
+    from src.db.models import SystemSetting
+    from src.modules.market_scanner.scanner_service import (
+        check_and_reactivate_paused_listings,
+        listing_pause_reason_key,
+        save_listing_pause_reason,
+    )
+
+    monkeypatch.setattr(settings, "DRY_RUN", False)
+    monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", True)
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    async with db() as session:
+        session.add(
+            MSAccount(
+                email="manual_sync@live.com",
+                encrypted_password="enc",
+                encrypted_totp_secret="enc",
+                proxy_url="socks5://proxy:1080",
+                balance_usd=60.0,
+                funding_rate=0.70,
+                gifts_sent_24h=0,
+                gifts_sent_14d=0,
+                status="active",
+            )
+        )
+        session.add_all(
+            [
+                XboxGame(
+                    product_id="9NMANSYNC080",
+                    title="Manual Re-Enabled With Reason",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=27.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=3),
+                ),
+                XboxGame(
+                    product_id="9NMANNOPRS81",
+                    title="Manual Re-Enabled No Reason",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=27.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=3),
+                ),
+                XboxGame(
+                    product_id="9NMANRETIR82",
+                    title="Retired Dead Game",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=27.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=3),
+                ),
+                XboxGame(
+                    product_id="9NMANUNSAF83",
+                    title="Manual ON Below Breakeven",
+                    edition="Standard",
+                    us_list_price_usd=69.99,
+                    us_sale_price_usd=27.99,
+                    is_on_sale=True,
+                    sale_end_at=now + timedelta(days=3),
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                DigisellerListing(
+                    digiseller_product_id=6445080,
+                    xbox_product_id="9NMANSYNC080",
+                    current_price_usd=22.00,  # safe breakeven
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445081,
+                    xbox_product_id="9NMANNOPRS81",
+                    current_price_usd=22.00,  # safe breakeven, manual pause (no reason)
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445082,
+                    xbox_product_id="9NMANRETIR82",
+                    current_price_usd=25.00,
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+                DigisellerListing(
+                    digiseller_product_id=6445083,
+                    xbox_product_id="9NMANUNSAF83",
+                    current_price_usd=18.00,  # below breakeven -$2.49
+                    is_active=False,
+                    fulfillment_mode="on_demand",
+                ),
+            ]
+        )
+        await save_listing_pause_reason(
+            session, 6445080, reason="sale_expiring_soon", xbox_product_id="9NMANSYNC080", paused_at=now - timedelta(hours=1)
+        )
+        await save_listing_pause_reason(
+            session, 6445082, reason="retired_dead", xbox_product_id="9NMANRETIR82", paused_at=now - timedelta(days=5)
+        )
+        await save_listing_pause_reason(
+            session, 6445083, reason="negative_margin", xbox_product_id="9NMANUNSAF83", paused_at=now - timedelta(hours=1)
+        )
+        await session.commit()
+
+    live_xbox_item = XboxGameData(
+        product_id="9NMANSYNC080",
+        title="Manual Re-Enabled",
+        edition="Standard",
+        us_list_price_usd=Decimal("69.99"),
+        us_sale_price_usd=Decimal("27.99"),
+        is_on_sale=True,
+        sale_end_at=now + timedelta(days=3),
+        is_giftable=True,
+    )
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(return_value=live_xbox_item)
+
+    mock_digi = MagicMock()
+    mock_digi.get_bulk_products_info = AsyncMock(
+        return_value={
+            6445080: {"is_active": True, "price": 22.00},
+            6445081: {"is_active": True, "price": 22.00},
+            6445082: {"is_active": True, "price": 25.00},
+            6445083: {"is_active": True, "price": 18.00},
+        }
+    )
+    mock_digi.list_seller_products = None
+    mock_digi.set_product_active = AsyncMock(return_value={"retval": 0})
+    mock_digi.update_prices_bulk = None
+
+    async with db() as session:
+        summary = await check_and_reactivate_paused_listings(
+            session,
+            digiseller_client=mock_digi,
+            xbox_client=mock_xbox,
+            bot=None,
+            now=now,
+            force=True,
+        )
+        await session.commit()
+
+        from sqlalchemy import select as sa_select
+
+        l0 = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445080)
+        )
+        l1 = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445081)
+        )
+        l2 = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445082)
+        )
+        l3 = await session.scalar(
+            sa_select(DigisellerListing).where(DigisellerListing.digiseller_product_id == 6445083)
+        )
+        assert l0 is not None and l0.is_active is True
+        assert await session.get(SystemSetting, listing_pause_reason_key(6445080)) is None
+        assert l1 is not None and l1.is_active is True
+        assert l2 is not None and l2.is_active is False
+        assert l3 is not None and l3.is_active is False
+
+    assert sorted(summary["synced_live_product_ids"]) == [6445080, 6445081]
+    assert sorted(summary["reactivated_product_ids"]) == [6445080, 6445081]
+    assert sorted(summary["skipped_write_product_ids"]) == [6445080, 6445081]
     mock_digi.set_product_active.assert_not_awaited()
 

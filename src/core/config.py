@@ -86,7 +86,9 @@ class Settings(BaseSettings):
     MAX_GIFTS_PER_ACCOUNT_24H: int = 3
     MAX_GIFTS_PER_ACCOUNT_14D: int = 8
 
-    # Hours before sale_end_at at which listing is shut off automatically
+    # Minutes before sale_end_at at which listing is shut off automatically
+    SALE_EXPIRY_SHUTOFF_MINUTES: int = 45
+    # Legacy hours setting kept for Winner Finder runway & backwards compatibility
     SALE_EXPIRY_SHUTOFF_HOURS: int = 3
 
     # ------------------------------------------------------------------ #

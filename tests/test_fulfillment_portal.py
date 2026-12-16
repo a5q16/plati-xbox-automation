@@ -900,7 +900,7 @@ async def test_cron_fast_sale_expiry_guard_pauses_expiring_and_expired_listings(
     monkeypatch.setattr(settings, "CRON_SECRET", "cron-expiry-secret")
     monkeypatch.setattr(settings, "DRY_RUN", False)
     monkeypatch.setattr(settings, "TELEGRAM_QUIET_MODE", False)
-    monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_HOURS", 3)
+    monkeypatch.setattr(settings, "SALE_EXPIRY_SHUTOFF_MINUTES", 45)
     monkeypatch.setattr(settings, "DIGISELLER_SELLER_ID", 1460977)
 
     now_utc = datetime.now(tz=timezone.utc)
@@ -909,18 +909,18 @@ async def test_cron_fast_sale_expiry_guard_pauses_expiring_and_expired_listings(
             [
                 XboxGame(
                     product_id="9NSOONEXP001",
-                    title="Expiring Within 2h",
+                    title="Expiring Within 25m",
                     edition="Standard",
                     us_list_price_usd=59.99,
                     us_sale_price_usd=20.00,
                     is_on_sale=True,
-                    sale_end_at=now_utc + timedelta(hours=2),
+                    sale_end_at=now_utc + timedelta(minutes=25),
                 ),
                 XboxGame(
                     product_id="9NALREADYEXP",
                     title="Already Expired Sale",
                     edition="Standard",
-                    us_list_price_usd=49.99,
+                    us_list_price_usd=129.99,
                     us_sale_price_usd=18.00,
                     is_on_sale=True,
                     sale_end_at=now_utc - timedelta(minutes=30),
@@ -1000,12 +1000,15 @@ async def test_cron_fast_sale_expiry_guard_pauses_expiring_and_expired_listings(
 
     async with httpx.AsyncClient() as http_client:
         analyzer = RecordingAnalyzer(http_client, min_delay_s=0.0)
+        mock_xbox = MagicMock()
+        mock_xbox.fetch_product_metadata_relaxed = AsyncMock(return_value=None)
         bot = RecordingBot()
         app = create_app(
             session_factory=db_setup,
             digiseller_client=digiseller,
             bot=bot,
             plati_analyzer=analyzer,
+            xbox_catalog=mock_xbox,
         )
 
         async with httpx.AsyncClient(
@@ -1036,7 +1039,7 @@ async def test_cron_fast_sale_expiry_guard_pauses_expiring_and_expired_listings(
         assert l2 is not None and l2.is_active is False
         assert l3 is not None and l3.is_active is True
 
-    assert any("Expiring Within 2h" in msg and "sale_expiring_soon" in msg for msg in bot.sent_messages)
+    assert any("Expiring Within 25m" in msg and "sale_expiring_soon" in msg for msg in bot.sent_messages)
     assert any("Already Expired Sale" in msg and "sale_expired" in msg for msg in bot.sent_messages)
 
 
@@ -1726,7 +1729,7 @@ async def test_cron_fast_executes_orders_poller_first_and_cron_orders_lightweigh
                 us_list_price_usd=49.99,
                 us_sale_price_usd=14.99,
                 is_on_sale=True,
-                sale_end_at=now_utc + timedelta(hours=1),  # expiring within 3h!
+                sale_end_at=now_utc + timedelta(minutes=25),  # expiring within 45m!
             )
         )
         await session.flush()
@@ -1817,11 +1820,14 @@ async def test_cron_fast_executes_orders_poller_first_and_cron_orders_lightweigh
 
     monkeypatch.setattr(routes_mod, "check_and_reactivate_paused_listings", _spy_reactivate)
 
+    mock_xbox = MagicMock()
+    mock_xbox.fetch_product_metadata_relaxed = AsyncMock(return_value=None)
     bot = RecordingBot()
     app = create_app(
         session_factory=db_setup,
         digiseller_client=digiseller,
         bot=bot,
+        xbox_catalog=mock_xbox,
     )
     app.state.repricer_service = repricer_svc
 

@@ -1859,12 +1859,18 @@ class DigisellerClient:
                 )
                 price_usd = _to_decimal_2dp(raw_price) or Decimal("0.00")
 
-                status_val = _first_not_none(
-                    item.get("is_active"),
-                    item.get("enabled"),
-                    item.get("is_available"),
-                )
-                is_active = status_val not in (0, "0", False, "false", "disabled", "inactive")
+                is_active = True
+                for flag_key in ("is_active", "enabled", "is_available", "in_stock"):
+                    if flag_key in item and item[flag_key] in (
+                        0,
+                        "0",
+                        False,
+                        "false",
+                        "disabled",
+                        "inactive",
+                    ):
+                        is_active = False
+                        break
                 state_str = str(item.get("status") or item.get("state") or "").strip().lower()
                 if state_str in {"disabled", "inactive", "hidden", "off"}:
                     is_active = False

@@ -5600,11 +5600,11 @@ async def _evaluate_listing_for_unpause(
                 if game_sale_end.tzinfo is None
                 else game_sale_end.astimezone(timezone.utc)
             )
-            if end_utc <= now_utc + timedelta(hours=settings.SALE_EXPIRY_SHUTOFF_HOURS):
+            if end_utc <= now_utc + timedelta(minutes=settings.SALE_EXPIRY_SHUTOFF_MINUTES):
                 return (
                     False,
                     "sale_expiring_soon",
-                    f"❌ Cannot unpause #{digi_pid} ({game.title}): Xbox sale ends within {settings.SALE_EXPIRY_SHUTOFF_HOURS}h.",
+                    f"❌ Cannot unpause #{digi_pid} ({game.title}): Xbox sale ends within {settings.SALE_EXPIRY_SHUTOFF_MINUTES}m.",
                     None,
                 )
 
@@ -5771,9 +5771,9 @@ async def _unpause_listing_core(
             else game_sale_end.astimezone(timezone.utc)
         )
         lines.append(f"• Xbox Sale Ends: {end_utc.strftime('%Y-%m-%d %H:%M UTC')}")
-        if end_utc <= now_utc + timedelta(hours=settings.SALE_EXPIRY_SHUTOFF_HOURS):
+        if end_utc <= now_utc + timedelta(minutes=settings.SALE_EXPIRY_SHUTOFF_MINUTES):
             lines.append(
-                f"⚠️ Note: Xbox sale ends within {settings.SALE_EXPIRY_SHUTOFF_HOURS}h shutoff window."
+                f"⚠️ Note: Xbox sale ends within {settings.SALE_EXPIRY_SHUTOFF_MINUTES}m shutoff window."
             )
     if net_profit < min_profit:
         lines.append(

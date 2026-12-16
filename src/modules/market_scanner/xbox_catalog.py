@@ -1225,7 +1225,15 @@ class XboxCatalogClient:
         if not products or not isinstance(products[0], dict):
             return None
 
-        raw_prod = products[0]
+        raw_prod = next(
+            (
+                p
+                for p in products
+                if isinstance(p, dict)
+                and str(p.get("ProductId") or "").strip().upper() == pid
+            ),
+            products[0],
+        )
         strict = parse_displaycatalog_product(raw_prod)
         if strict is not None:
             return strict
